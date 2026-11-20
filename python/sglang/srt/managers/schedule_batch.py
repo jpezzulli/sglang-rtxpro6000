@@ -1955,7 +1955,7 @@ class Req(ReqDllmMixin):
             "disagg_prefill_dp_rank": self.disagg_prefill_dp_rank,
         }
 
-    def log_time_stats(self):
+    def log_time_stats(self, storage_backend: Optional[str] = None):
         # If overlap schedule, we schedule one decode batch ahead so this gets called twice.
         if self.has_log_time_stats:
             return
@@ -1972,10 +1972,48 @@ class Req(ReqDllmMixin):
             f"cached_input_len={self.cached_tokens}, "
             f"output_len={len(self.output_ids)}, "
             f"attempts={self.prefill_attempt_count}, "
-            f"type={self.time_stats.disagg_mode_str()})"
+            f"type={self.time_stats.disagg_mode_str()}"
+            f"{self.cached_tier_log_fields(storage_backend)})"
         )
         logger.info(f"{prefix}: {self.time_stats.convert_to_duration()}")
         self.has_log_time_stats = True
+
+    def cached_tier_log_fields(self, storage_backend: Optional[str] = None) -> str:
+        """The per-request cache tiers behind ``cached_input_len``, as log fields.
+
+        Reports only what the admitted prefix consumed, the state the API
+        publishes as ``cached_tokens_details``, so a load that was never restored
+        reads as ``cached_storage_len=0`` beside ``storage_loaded_len=N`` rather
+        than as a hit. Device-tier-only requests add nothing: the total already
+        says it, which leaves a non-HiCache line as it was. A retraction freezes
+        the split (reported here as in the API) but not the load count, so it
+        claims no shortfall; and no per-request record survives of what a storage
+        *query* discovered before anything loaded, so none is claimed either.
+        """
+        unused_loaded = (
+            not self.retracted_stain
+            and self.storage_hit_length > self.cached_tokens_storage
+        )
+        if (
+            self.cached_tokens_host <= 0
+            and self.cached_tokens_storage <= 0
+            and not unused_loaded
+        ):
+            return ""
+        fields = [
+            f"cached_device_len={self.cached_tokens_device}",
+            f"cached_host_len={self.cached_tokens_host}",
+            f"cached_storage_len={self.cached_tokens_storage}",
+        ]
+        if unused_loaded:
+            # L3 tokens this request loaded into host at admission. The rest of
+            # the split covers only what the admitted prefix used, so the gap is
+            # an L3 tail the prefix no longer reaches: evicted, declined
+            # load-back, or an admission shortfall.
+            fields.append(f"storage_loaded_len={self.storage_hit_length}")
+        if storage_backend and storage_backend != "none":
+            fields.append(f"storage_backend={storage_backend}")
+        return ", " + ", ".join(fields)
 
     def set_finish_with_abort(
         self,

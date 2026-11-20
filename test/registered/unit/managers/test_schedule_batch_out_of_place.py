@@ -2,7 +2,7 @@ import dataclasses
 import types
 import unittest
 from array import array
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -11,11 +11,17 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers import schedule_batch  # noqa: E402
 from sglang.srt.managers.schedule_batch import (  # noqa: E402
+    Req,
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )
+from sglang.srt.managers.scheduler_components.output_streamer import (  # noqa: E402
+    SchedulerOutputStreamer,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardMode  # noqa: E402
+from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.utils.common import Range  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -132,6 +138,114 @@ class TestCachedPrefixTierAttribution(unittest.TestCase):
         for kwargs, expected in cases:
             with self.subTest(**kwargs):
                 self.assertEqual(split_cached_prefix_by_tier(**kwargs), expected)
+
+
+class TestPerRequestTierLogging(unittest.TestCase):
+    """The optional per-request timing log reports the cache tiers behind the
+    total it already reported, from the same authoritative state the API's
+    ``cached_tokens_details`` publishes."""
+
+    _OUTPUT_STREAMER = "sglang.srt.managers.scheduler_components.output_streamer"
+
+    def _req(self, **state) -> Req:
+        req = Req("rid", "", array("q", range(16)), SamplingParams())
+        req.cached_tokens = req.cached_tokens_device = 60
+        for name, value in state.items():
+            setattr(req, name, value)
+        return req
+
+    def _fields(self, **state) -> str:
+        backend = state.pop("backend", None)
+        return self._req(**state).cached_tier_log_fields(backend)
+
+    def test_a_hit_on_every_tier_is_reported_by_tier(self):
+        self.assertEqual(
+            self._fields(
+                cached_tokens_device=10,
+                cached_tokens_host=20,
+                cached_tokens_storage=30,
+                storage_hit_length=30,
+                backend="HiCacheFile",
+            ),
+            ", cached_device_len=10, cached_host_len=20, cached_storage_len=30,"
+            " storage_backend=HiCacheFile",
+        )
+
+    def test_a_cache_hit_that_restored_nothing_reports_no_tiers(self):
+        # Nothing cached at all, and a device-only hit (no HiCache at all): the
+        # total alone is the whole truth, so the line stays as it was.
+        self.assertEqual(self._fields(), "")
+        self.assertEqual(self._fields(backend="HiCacheFile"), "")
+
+    def test_a_loaded_span_the_prefix_does_not_reach_reports_its_shortfall(self):
+        """An L3 prefetch that loaded tokens the admitted prefix never used is a
+        fetched-but-unused hit, not a restore."""
+        self.assertEqual(
+            self._fields(cached_tokens_device=60, storage_hit_length=20),
+            ", cached_device_len=60, cached_host_len=0, cached_storage_len=0,"
+            " storage_loaded_len=20",
+        )
+        self.assertIn(
+            " storage_loaded_len=20",
+            self._fields(
+                cached_tokens_host=20,
+                cached_tokens_storage=10,
+                storage_hit_length=20,
+            ),
+        )
+        # The loaded count is not frozen with a retraction's first-attempt split,
+        # so a retracted request claims no shortfall it cannot attribute.
+        self.assertNotIn(
+            "storage_loaded_len",
+            self._fields(
+                cached_tokens_host=20,
+                cached_tokens_storage=10,
+                storage_hit_length=500,
+                retracted_stain=True,
+            ),
+        )
+
+    def test_the_tier_detail_extends_the_existing_prefix(self):
+        req = self._req(cached_tokens_device=55, cached_tokens_host=5)
+        with self.assertLogs(schedule_batch.logger, level="INFO") as captured:
+            req.log_time_stats("HiCacheFile")
+        [line] = captured.output
+        # The new keys append inside the existing parentheses, after the last
+        # field the line has always ended with, so old readers still match.
+        self.assertIn(
+            "ReqTimeStats(rid=rid, input_len=16, cached_input_len=60,"
+            " output_len=0, attempts=0, type=",
+            line,
+        )
+        self.assertIn(
+            ", cached_device_len=55, cached_host_len=5, cached_storage_len=0,"
+            " storage_backend=HiCacheFile):",
+            line,
+        )
+
+    def test_the_streamer_names_only_an_attached_backend(self):
+        for backend, attached, expected in (
+            ("HiCacheFile", True, "HiCacheFile"),
+            ("HiCacheFile", False, None),
+        ):
+            with self.subTest(attached=attached):
+                reported = []
+                streamer = types.SimpleNamespace(
+                    ps=types.SimpleNamespace(attn_tp_rank=0),
+                    _get_storage_backend_type=lambda: backend,
+                    enable_hicache_storage=lambda: attached,
+                )
+                req = types.SimpleNamespace(
+                    finished=lambda: True, log_time_stats=reported.append
+                )
+                with patch(
+                    f"{self._OUTPUT_STREAMER}.get_observability",
+                    return_value=types.SimpleNamespace(
+                        enable_request_time_stats_logging=True
+                    ),
+                ):
+                    SchedulerOutputStreamer._maybe_log_time_stats(streamer, req=req)
+                self.assertEqual(reported, [expected])
 
 
 def make_schedule_batch(bs: int, **overrides) -> ScheduleBatch:
