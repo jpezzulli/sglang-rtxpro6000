@@ -100,6 +100,12 @@ def _mtp_fc_gemv_supported(
 
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+
+    # The inherited load_weights drops every checkpoint key whose name does not
+    # contain "mtp", so the loader can skip whole shards whose own header holds
+    # no such key (DefaultModelLoader.Source.init_new).
+    load_key_hints = ("mtp",)
+
     def __init__(
         self,
         config: PretrainedConfig,

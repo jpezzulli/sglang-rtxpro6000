@@ -27,6 +27,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -751,6 +752,50 @@ def filter_duplicate_safetensors_files(
     # Filter out any fields that are not found in the index file.
     hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
     return hf_weights_files
+
+
+def filter_safetensors_files_by_key_hints(
+    hf_weights_files: List[str],
+    key_hints: Sequence[str],
+) -> List[str]:
+    """Narrow sharded safetensors files to those whose own header holds hint keys.
+
+    Some weight consumers structurally ignore most of a checkpoint (e.g. an MTP /
+    NextN draft that only reads its own branch's keys) and should not have to open
+    every shard to find out. Reading each candidate file's header -- metadata
+    only, no tensor is constructed -- answers which files can matter. The file
+    headers, not the checkpoint index, are authoritative for file contents, so
+    keys a stale or partial index omits still keep their shard in scope. Note a
+    malformed index already fails loudly in ``_prepare_weights`` via
+    ``filter_duplicate_safetensors_files``; nothing here masks that. Everything
+    else keeps the current full-scan behavior:
+      * Files whose header cannot be read are kept, so the regular load path
+        raises the same error it would have raised.
+      * If no file matches a hint (or every file does), the input files are
+        returned unchanged.
+      * Input order is preserved.
+    """
+    selected = []
+    for path in hf_weights_files:
+        try:
+            with safetensors.safe_open(path, framework="pt", device="cpu") as f:
+                keys = f.keys()
+        except Exception:
+            # Unreadable header: keep the file so the normal load path surfaces
+            # the real error instead of silently losing its weights.
+            selected.append(path)
+            continue
+        if any(any(hint in key for hint in key_hints) for key in keys):
+            selected.append(path)
+    if not selected or len(selected) == len(hf_weights_files):
+        return hf_weights_files
+    logger.info(
+        "Key-hint shard selection (%s): loading %d of %d safetensors files",
+        ",".join(key_hints),
+        len(selected),
+        len(hf_weights_files),
+    )
+    return selected
 
 
 def maybe_add_mtp_safetensors(
