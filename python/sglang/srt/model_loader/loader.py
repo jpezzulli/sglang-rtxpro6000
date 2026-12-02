@@ -24,6 +24,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, suppress
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -120,6 +121,7 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_add_mtp_safetensors,
     multi_thread_pt_weights_iterator,
     np_cache_weights_iterator,
+    partition_safetensors_files_by_key_hints,
     pt_weights_iterator,
     safetensors_weights_iterator,
     set_runai_streamer_env,
@@ -364,9 +366,17 @@ class DefaultModelLoader(BaseModelLoader):
         matching any hint are not opened (see
         ``filter_safetensors_files_by_key_hints``)."""
 
+        host_ram_key_hints: Optional[Tuple[str, ...]] = None
+        """Checkpoint key substrings from ``model.host_ram_key_hints``, if the model
+        declares them. Files whose header holds such a key are read by the
+        ordinary CPU reader instead of FastSafetensors, because the model stores
+        those tensors in pinned host RAM and would copy them straight back off
+        the GPU (see ``partition_safetensors_files_by_key_hints``)."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             hints = getattr(model, "load_key_hints", None)
+            host_ram_hints = getattr(model, "host_ram_key_hints", None)
             return cls(
                 model_config.model_path,
                 model_config.revision,
@@ -374,6 +384,7 @@ class DefaultModelLoader(BaseModelLoader):
                 fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True),
                 model_config=model_config,
                 load_key_hints=tuple(hints) if hints else None,
+                host_ram_key_hints=tuple(host_ram_hints) if host_ram_hints else None,
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -545,6 +556,41 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
+    def _cpu_weights_iterator(
+        self,
+        hf_weights_files: List[str],
+        *,
+        use_multithread: bool,
+        disable_mmap: bool,
+        prefetch: bool = False,
+        prefetch_num_threads: int = 0,
+        drop_cache_after_load: bool = False,
+    ) -> Generator[Tuple[str, torch.Tensor], None, None]:
+        """The ordinary CPU reader for these files, with the usual settings.
+
+        Shared by the safetensors load format and by the files the
+        FastSafetensors route hands over, so threading, mmap and cache-drop
+        policy is decided in one place.
+        """
+        if use_multithread:
+            return buffered_multi_thread_safetensors_weights_iterator(
+                hf_weights_files,
+                max_workers=self.load_config.model_loader_extra_config.get(
+                    "num_threads", self.DEFAULT_NUM_THREADS
+                ),
+                disable_mmap=disable_mmap,
+                prefetch=prefetch,
+                prefetch_num_threads=prefetch_num_threads,
+                drop_cache_after_load=drop_cache_after_load,
+            )
+        return safetensors_weights_iterator(
+            hf_weights_files,
+            disable_mmap=disable_mmap,
+            prefetch=prefetch,
+            prefetch_num_threads=prefetch_num_threads,
+            drop_cache_after_load=drop_cache_after_load,
+        )
+
     def _get_weights_iterator(
         self,
         source: Source,
@@ -630,25 +676,55 @@ class DefaultModelLoader(BaseModelLoader):
 
             if self.load_config.load_format == LoadFormat.FASTSAFETENSORS:
                 enable_gds = extra_config.get("enable_gds", True)
-                weights_iterator = fastsafetensors_weights_iterator(
-                    hf_weights_files,
-                    enable_gds=enable_gds,
-                    drop_cache_after_load=weight_loader_drop_cache_after_load,
-                )
-            elif use_multithread:
-                weights_iterator = buffered_multi_thread_safetensors_weights_iterator(
-                    hf_weights_files,
-                    max_workers=extra_config.get(
-                        "num_threads", self.DEFAULT_NUM_THREADS
-                    ),
-                    disable_mmap=weight_loader_disable_mmap,
-                    prefetch=start_iterator_prefetch,
-                    prefetch_num_threads=prefetch_num_threads,
-                    drop_cache_after_load=weight_loader_drop_cache_after_load,
+                # Weights a model keeps in host RAM (the offloaded Flash-Next
+                # PLE n-gram table) must not be staged on the GPU first: the
+                # model copies them straight back. Those files go to the same CPU
+                # reader the ordinary load format picks, with the same settings,
+                # and everything else stays on FastSafetensors. Classifying by
+                # shard header keeps each file with one reader, mixed weights
+                # included, and splitting a canonical order keeps the runs the
+                # same on every rank even where the staggered order is not, so
+                # the FastSafetensors collectives cannot diverge. Prefetch stays
+                # off as it is today: mmap reads these files once, in order.
+                host_ram_hints = getattr(source, "host_ram_key_hints", None)
+                if host_ram_hints:
+                    runs = partition_safetensors_files_by_key_hints(
+                        sorted(hf_weights_files), host_ram_hints
+                    )
+                else:
+                    runs = [(False, hf_weights_files)]
+                host_ram_files = [
+                    path for holds, paths in runs if holds for path in paths
+                ]
+                if host_ram_files:
+                    logger.info(
+                        "Loading %d host-RAM weight file(s) (%.2f GiB) with the CPU "
+                        "safetensors reader instead of FastSafetensors",
+                        len(host_ram_files),
+                        sum(os.path.getsize(p) for p in host_ram_files) / GIB_BYTES,
+                    )
+                weights_iterator = chain.from_iterable(
+                    (
+                        self._cpu_weights_iterator(
+                            paths,
+                            use_multithread=use_multithread,
+                            disable_mmap=weight_loader_disable_mmap,
+                            prefetch_num_threads=prefetch_num_threads,
+                            drop_cache_after_load=weight_loader_drop_cache_after_load,
+                        )
+                        if holds
+                        else fastsafetensors_weights_iterator(
+                            paths,
+                            enable_gds=enable_gds,
+                            drop_cache_after_load=weight_loader_drop_cache_after_load,
+                        )
+                    )
+                    for holds, paths in runs
                 )
             else:
-                weights_iterator = safetensors_weights_iterator(
+                weights_iterator = self._cpu_weights_iterator(
                     hf_weights_files,
+                    use_multithread=use_multithread,
                     disable_mmap=weight_loader_disable_mmap,
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
