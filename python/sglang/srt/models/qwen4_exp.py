@@ -2262,6 +2262,31 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         return model_output
 
 
+def _expert_params_mapping_lookup(
+    name: str,
+    expert_weight_name_to_mapping: dict,
+) -> Optional[Tuple[str, str, int, str]]:
+    """Index hit for an ordinary checkpoint expert weight name.
+
+    Stock loading linearly scans FusedMoE.make_expert_params_mapping for the
+    first entry whose weight_name ("experts.<id>.<weight>.") is a substring of
+    the incoming name. When the name contains exactly one "experts."
+    occurrence, at most one entry can match (every key has one "experts."
+    too), so parse that substring and look it up in O(1). Returns None for
+    ambiguous or unusual names so callers fall back to the stock scan.
+    """
+    if name.count("experts.") != 1:
+        return None
+    start = name.index("experts.")
+    id_end = name.find(".", start + len("experts."))
+    if id_end == -1:
+        return None
+    weight_end = name.find(".", id_end + 1)
+    if weight_end == -1:
+        return None
+    return expert_weight_name_to_mapping.get(name[start : weight_end + 1])
+
+
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
@@ -2405,6 +2430,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if num_experts is not None
             else []
         )
+        # weight_name -> mapping tuple (keys are unique); lets the expert
+        # branch below index the stock table instead of scanning it per weight.
+        expert_weight_name_to_mapping = {
+            mapping[1]: mapping for mapping in expert_params_mapping
+        }
         fused_expert_params_mapping = [
             ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
             ("experts.w2_weight", "experts.down_proj", 0, "w2"),
@@ -2630,6 +2660,15 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     if is_fused_expert
                     else expert_params_mapping
                 )
+                if not is_fused_expert:
+                    mapping = _expert_params_mapping_lookup(
+                        name, expert_weight_name_to_mapping
+                    )
+                    if mapping is not None:
+                        # Only entry that can match (single "experts."
+                        # occurrence); the loop below still applies the
+                        # visual/encoder_only and ignore_suffixes guards.
+                        current_expert_params_mapping = (mapping,)
                 for mapping in current_expert_params_mapping:
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:
