@@ -318,6 +318,9 @@ class TestPrefetchCheckpoints(CustomTestCase):
                 test_case.assertEqual(name, "weight")
                 return torch.tensor([1.0])
 
+            def close(self):
+                events.append("buffer-close")
+
         class FakeLoader:
             def __init__(self, group, device, nogds):
                 test_case.assertIsInstance(group, FakeGroup)
@@ -334,7 +337,7 @@ class TestPrefetchCheckpoints(CustomTestCase):
                 return FakeBuffer()
 
             def close(self):
-                events.append("close")
+                events.append("loader-close")
 
         with (
             patch(
@@ -358,7 +361,10 @@ class TestPrefetchCheckpoints(CustomTestCase):
             )
 
         torch.testing.assert_close(loaded[0][1], torch.tensor([1.0]))
-        self.assertEqual(events, ["close", "drop:model.safetensors"])
+        self.assertEqual(
+            events,
+            ["buffer-close", "loader-close", "drop:model.safetensors"],
+        )
 
 
 class TestPrefetchDispatch(CustomTestCase):
