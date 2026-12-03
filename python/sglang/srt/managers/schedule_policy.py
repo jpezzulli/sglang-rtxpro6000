@@ -1371,7 +1371,12 @@ class PrefillAdder:
                         req=req,
                     )
                 )
-                req.host_loaded_length = len(new_indices)
+                # The unified tree re-surfaces device-resident FULL indices
+                # in new_indices (an all-component match can load only aux
+                # state); credit the committed FULL transfer, not the span.
+                req.host_loaded_length = self.tree_cache.last_load_back_full_tokens(
+                    len(new_indices)
+                )
                 req.prefix_indices = torch.cat([req.prefix_indices, new_indices])
                 prefix_len = len(req.prefix_indices)
                 req.cache_protected_len = prefix_len

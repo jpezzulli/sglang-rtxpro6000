@@ -3573,7 +3573,10 @@ class Scheduler(
                     req.storage_hit_length = held_tokens
                     req.storage_hit_start = len(req.prefix_indices)
                     req.host_hit_is_storage = True
-                elif not (req.host_hit_is_storage and req.host_loaded_length > 0):
+                else:
+                    # No live hold: a fresh all-GPU rematch is a device hit at
+                    # this admission, so any prior-attempt FILE attribution
+                    # (including one whose load-back already went H2D) clears.
                     req.storage_hit_length = 0
                     req.storage_hit_start = None
                     req.host_hit_is_storage = False

@@ -215,9 +215,13 @@ def split_cached_prefix_by_tier(
 ) -> tuple[int, int, int]:
     """Split a request's cached prefix into (device, host, storage) tokens.
 
-    ``host_hit_len`` is the materialized host hit. An exact L3-loaded span is
-    preserved after H2D promotion, while an evicted tail is clipped by
-    ``prefix_len``. In buffer mode host memory is only L3 staging.
+    ``host_hit_len`` is the materialized host hit: tier credit is limited to
+    what this request actually restored at this admission. In cache mode the
+    recorded FILE span is enqueue-time provenance and may predate device-side
+    warming (retries), so only its intersection with the materialized host
+    region counts as storage; an evicted tail is clipped by ``prefix_len``.
+    In buffer mode host memory is only L3 staging and the span is recomputed
+    at admission, so the admitted span overlap itself is the FILE credit.
     """
     host_hit_len = min(prefix_len, host_hit_len)
     host_start = prefix_len - host_hit_len
@@ -230,15 +234,18 @@ def split_cached_prefix_by_tier(
             host = host_hit_len - storage
     else:
         storage_end = storage_hit_start + storage_hit_len
-        storage = max(
-            0,
-            min(prefix_len, storage_end) - max(0, storage_hit_start),
-        )
-        storage_in_host = max(
-            0,
-            min(prefix_len, storage_end) - max(host_start, storage_hit_start),
-        )
-        host = 0 if host_hit_is_storage else host_hit_len - storage_in_host
+        if host_hit_is_storage:
+            storage = max(
+                0,
+                min(prefix_len, storage_end) - max(0, storage_hit_start),
+            )
+            host = 0
+        else:
+            storage = max(
+                0,
+                min(prefix_len, storage_end) - max(host_start, storage_hit_start),
+            )
+            host = host_hit_len - storage
     device = prefix_len - host - storage
     return device, host, storage
 
@@ -1079,9 +1086,10 @@ class Req(ReqDllmMixin):
         # Tokens loaded from storage backend (L3) during prefetch for this request
         self.storage_hit_length = 0
         self.storage_hit_start: Optional[int] = None
-        # FULL host-hit tokens actually spliced to device by init_load_back at
+        # FULL host-hit tokens actually moved to device by init_load_back at
         # admission; less than host_hit_length when the load-back was declined
-        # or the staged splice dropped (that shortfall is re-prefilled).
+        # or auxiliary-only, or the staged splice dropped (that shortfall is
+        # re-prefilled).
         self.host_loaded_length = 0
         # Buffer-mode host memory is transport staging, not an L2 cache tier.
         self.host_hit_is_storage = False

@@ -72,6 +72,51 @@ class TestCachedPrefixTierAttribution(unittest.TestCase):
                 },
                 (64, 0, 0),
             ),
+            # Warm GPU overlap with a declined load-back: the stale span
+            # overlaps the already-warm prefix, but nothing materialized,
+            # so the overlap stays device (zero transfer, zero FILE).
+            (
+                {
+                    "prefix_len": 96,
+                    "host_hit_len": 0,
+                    "storage_hit_len": 64,
+                    "storage_hit_start": 64,
+                },
+                (96, 0, 0),
+            ),
+            # Mamba-only successful restore: init_load_back re-surfaced the
+            # device-resident FULL span (completed FULL transfer zero, so
+            # host_loaded_length is zero), which credits no KV host/FILE hit.
+            (
+                {
+                    "prefix_len": 128,
+                    "host_hit_len": 0,
+                    "storage_hit_len": 64,
+                    "storage_hit_start": 64,
+                },
+                (128, 0, 0),
+            ),
+            # Genuine restore of the whole FILE span (still host-backed).
+            (
+                {
+                    "prefix_len": 128,
+                    "host_hit_len": 64,
+                    "storage_hit_len": 64,
+                    "storage_hit_start": 64,
+                },
+                (64, 0, 64),
+            ),
+            # Mixed range: only the tail materialized through host; the
+            # span's device-resident head stays a device hit.
+            (
+                {
+                    "prefix_len": 128,
+                    "host_hit_len": 32,
+                    "storage_hit_len": 64,
+                    "storage_hit_start": 64,
+                },
+                (96, 0, 32),
+            ),
             # Staged FILE range spliced onto a device prefix (buffer mode).
             (
                 {
