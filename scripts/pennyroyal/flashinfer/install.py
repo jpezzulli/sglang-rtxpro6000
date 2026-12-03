@@ -231,26 +231,48 @@ def require_accepted_pin(source: dict, package: Path) -> str:
 def require_aligned_jit_cache(source: dict, package: Path) -> None:
     """Stop a stale JIT-cache shim before the build imports FlashInfer.
 
-    flashinfer-python 0.7.0.post1 checks the flashinfer-jit-cache shim against
-    its own version while importing flashinfer.jit.env, so the 0.6.17+cu130
-    wheel that a v2.5.x environment keeps beside it aborts the compile with a
-    version error from inside the build. The provider wheels only get skipped
-    with a warning, so only the shim is refused here; it is genuinely optional,
-    and without it FlashInfer compiles the other kernels on first use.
+    flashinfer-python checks the flashinfer-jit-cache shim against its own
+    version while importing flashinfer.jit.env, so the 0.6.17+cu130 wheel that a
+    v2.5.x environment keeps beside it would abort the compile with a version
+    error from inside the build. Upstream treats a mismatched *shim or provider*
+    as a warning and falls back to JIT-compiling that kernel, while a mismatched
+    flashinfer-cubin raises at import; and this runtime defaults
+    FLASHINFER_DISABLE_VERSION_CHECK=1, which silences both. The checks are
+    therefore made here, against the accepted pin, rather than inherited from an
+    import that may be told to look away, and the same goes for the cubin wheel
+    through the pruner's own version gate. Every JIT-cache distribution that is
+    installed -- the shim and each architecture provider -- has to carry the
+    version the baseline records, because the skip upstream performs on a
+    mismatched provider is exactly the silent downgrade this preflight exists to
+    refuse when that provider is the one holding this GPU family's kernels.
+    Omission stays allowed for all of them, and FlashInfer then compiles or
+    downloads what it needs on first use.
     """
-    pin = source["flashinfer_python"]
-    for info in sorted(package.parent.glob("flashinfer_jit_cache-*.dist-info")):
+    family = source["flashinfer_jit_cache"]
+    for info in sorted(package.parent.glob("flashinfer_jit_cache*.dist-info")):
+        name = info.name.removesuffix(".dist-info").rsplit("-", 1)[0]
+        distribution = name.replace("_", "-")
         version = info.name.removesuffix(".dist-info").rsplit("-", 1)[1]
-        if version == pin or version.startswith(f"{pin}+"):
+        if version == family:
             continue
+        # The shim mismatch is the one FlashInfer itself turns into an import
+        # error; a provider mismatch is only a warning, and a *silent* one under
+        # this runtime's FLASHINFER_DISABLE_VERSION_CHECK default, even when the
+        # provider is the one carrying this GPU family's kernels.
+        consequence = (
+            "which flashinfer-python refuses at import time"
+            if name == "flashinfer_jit_cache"
+            else f"which is not the recorded native family: FlashInfer skips an "
+            f"incompatible provider and {distribution} is the wheel this profile's "
+            "prebuilt kernels come from"
+        )
         raise fail(
-            f"{info} is flashinfer-jit-cache {version}, which "
-            f"flashinfer-python {pin} refuses at import time; install "
-            f"'flashinfer-jit-cache=={source['flashinfer_jit_cache']}' and "
-            f"'flashinfer-jit-cache-sm120f=={source['flashinfer_jit_cache']}' "
-            "with --no-deps from https://flashinfer.ai/whl/cu130 as in the update "
-            "block of BUILD.md, "
-            "or uninstall it to compile the other kernels on first use"
+            f"{info} is {distribution} {version}, {consequence}; install "
+            f"'{distribution}=={family}' with --no-deps from "
+            "https://flashinfer.ai/whl/cu130 as in the update block of BUILD.md, "
+            "or uninstall it -- the shim and the architecture providers are both "
+            "optional, and without them FlashInfer compiles or downloads what it "
+            "needs on first use"
         )
 
 

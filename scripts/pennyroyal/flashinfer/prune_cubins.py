@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Remove the pinned, proven-unsupported prebuilt cubins from flashinfer-cubin.
 
-The accepted flashinfer-cubin 0.7.0.post1 wheel ships ~6.2 GiB of trtllm-gen
+The accepted flashinfer-cubin 0.7.5.post1 wheel ships the same trtllm-gen
 binaries for datacenter Blackwell and Rubin only. The pinned sources prove the
 RTX targets (SM86/89/120) never load them:
 
@@ -61,7 +61,7 @@ from pathlib import Path
 
 PREFIX = "FlashInfer cubin pruning"
 PACKAGE = "flashinfer_cubin"
-PINNED_VERSION = "0.7.0.post1"
+PINNED_VERSION = "0.7.5.post1"
 
 # One file directly under one of the three trtllm-gen payload trees of one
 # pinned commit directory of the package (paths as RECORD records them).

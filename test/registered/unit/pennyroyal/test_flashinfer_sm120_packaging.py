@@ -209,12 +209,12 @@ def raises(call, needle: str) -> None:
 
 def test_carried_mailboxes_are_the_accepted_source():
     source = source_manifest()
-    assert source["flashinfer_python"] == "0.7.0.post1"
-    assert source["flashinfer_jit_cache"] == "0.7.0.post1+cu130"
+    assert source["flashinfer_python"] == "0.7.5.post1"
+    assert source["flashinfer_jit_cache"] == "0.7.5.post1+cu130"
     assert source["cuda_arch_list"] == "12.0f"
     assert source["aot_path"] == "data/aot/fused_moe_120/fused_moe_120.so"
     assert (
-        source["flashinfer_base_commit"] == "946200de1ae94fc93fdd0926f0a13afd1fa7f0f1"
+        source["flashinfer_base_commit"] == "61f84d72101563f78f51598dc4d9d82c24197055"
     )
     expected = {
         "patches/moe-source.patch": {
@@ -436,7 +436,7 @@ def test_installed_check_needs_the_accepted_source_and_the_package_local_module(
     installed.parent.mkdir(parents=True)
     installed.write_bytes(b"stock provider bytes")
 
-    # Stock source with the provider wheel: what an ordinary 0.7.0.post1 install
+    # Stock source with the provider wheel: what an ordinary 0.7.5.post1 install
     # looks like, and what used to satisfy the image check.
     raises(
         lambda: module.check_installed(package, source, [stock_kernel]),
@@ -500,7 +500,7 @@ def test_installed_check_needs_the_accepted_source_and_the_package_local_module(
 
 def test_the_image_check_refuses_an_unpackaged_flashinfer(tmp_path, monkeypatch):
     """docker/pennyroyal/check_install.py must not pass on a stock install."""
-    installed_tree(tmp_path / "site", {"gdn_prefill.py": "# stock\n"}, "0.7.0.post1")
+    installed_tree(tmp_path / "site", {"gdn_prefill.py": "# stock\n"}, "0.7.5.post1")
     spec = importlib.util.spec_from_file_location("penny_container_check", CHECK)
     check = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(check)
@@ -751,12 +751,13 @@ def test_both_installation_paths_run_the_one_step():
 
 
 def test_a_stale_jit_cache_shim_stops_the_upgrade_before_the_build(tmp_path):
-    """The 0.6.17 -> 0.7.0.post1 native sequence, checked on a stand-in site.
+    """The 0.6.17 -> 0.7.5.post1 native sequence, checked on a stand-in site.
 
     flashinfer-python's own metadata does not pull the JIT-cache family, so an
     upgraded environment keeps the old shim, and FlashInfer aborts its import
     over the mismatch. The step has to name that package instead of dying inside
-    the compile.
+    the compile -- and to name a stale provider as well, which upstream only
+    warns about (and not even that when the version check is disabled).
     """
     module = installer()
     source = synthetic_source(tmp_path)
@@ -786,13 +787,28 @@ def test_a_stale_jit_cache_shim_stops_the_upgrade_before_the_build(tmp_path):
         lambda: module.install_accepted_source(package, source),
     ):
         raises(call, "flashinfer-jit-cache 0.6.17+cu130")
-    # The documented remedy: the same pinned family the image installs, which
-    # replaces the old wheel. The provider may stay old -- FlashInfer skips an
-    # incompatible provider with a warning -- because only the shim breaks the
-    # import, and only the shim is refused here.
+    # The documented remedy replaces the whole family, and half of it is not
+    # enough: with the shim current and the SM120f provider left at 0.6.17, the
+    # import survives (FlashInfer merely skips an incompatible provider) and the
+    # prebuilt SM120 kernels silently stop coming from the recorded wheel -- so
+    # the step refuses the stale provider too, naming it.
     shutil.rmtree(site / "flashinfer_jit_cache-0.6.17+cu130.dist-info")
     dist_info("flashinfer_jit_cache", "9.9.9+cu130")
+    raises(
+        lambda: module.check_installed(package, source),
+        "flashinfer-jit-cache-sm120f 0.6.17+cu130",
+    )
+    # Omitting an architecture provider is still fine: it is genuinely optional,
+    # and only its version is ever asserted.
+    shutil.rmtree(site / "flashinfer_jit_cache_sm120f-0.6.17+cu130.dist-info")
     module.check_installed(package, source)
+    # Providers for other architectures are refused on version, not on presence.
+    dist_info("flashinfer_jit_cache_sm100a", "9.9.9+cu130")
+    dist_info("flashinfer_jit_cache_sm90a", "0.6.17+cu130")
+    raises(
+        lambda: module.check_installed(package, source),
+        "flashinfer-jit-cache-sm90a 0.6.17+cu130",
+    )
 
 
 def test_the_documented_update_aligns_the_family_before_the_step():

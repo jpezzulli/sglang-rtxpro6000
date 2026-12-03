@@ -13,7 +13,7 @@ SPEC.loader.exec_module(MODULE)
 # cannot load, and the deferred Humming upgrade. In an image the same Humming
 # finding names the version the checkout derives, so that is tested too.
 OMITTED = (
-    "flashinfer-jit-cache 0.7.0.post1+cu130 requires "
+    "flashinfer-jit-cache 0.7.5.post1+cu130 requires "
     "flashinfer-jit-cache-{arch}, which is not installed."
 )
 HUMMING = (
@@ -59,7 +59,7 @@ class DependencyAuditTests(unittest.TestCase):
         # A baseline whose Humming has moved cannot be waived by the old pair.
         moved = {
             "packages": {
-                "flashinfer-jit-cache": {"version": "0.7.0.post1+cu130"},
+                "flashinfer-jit-cache": {"version": "0.7.5.post1+cu130"},
                 "humming-kernels": {"version": "0.1.11"},
             }
         }
@@ -78,13 +78,13 @@ class DependencyAuditTests(unittest.TestCase):
             "humming-kernels 0.1.10 requires pyelftools, which is not installed.",
             "sglang 0.5.19+gc6a033ad5fcb has requirement humming-kernels[cu13]"
             "==0.1.12, but you have humming-kernels 0.1.9.",
-            "flashinfer-python 0.7.0.post1 has requirement apache-tvm-ffi<0.2,"
+            "flashinfer-python 0.7.5.post1 has requirement apache-tvm-ffi<0.2,"
             ">=0.1.11, but you have apache-tvm-ffi 0.2.0.",
             "sglang requires torch, which is not installed.",
             self.known("sm120f"),
-            self.known().replace("0.7.0.post1", "0.7.1"),
-            "flashinfer-jit-cache 0.7.0.post1+cu130 has requirement "
-            "flashinfer-jit-cache-sm100a==0.7.0.post1+cu130, but you have "
+            self.known().replace("0.7.5.post1", "0.7.6"),
+            "flashinfer-jit-cache 0.7.5.post1+cu130 has requirement "
+            "flashinfer-jit-cache-sm100a==0.7.5.post1+cu130, but you have "
             "flashinfer-jit-cache-sm100a 0.6.17+cu130.",
         ):
             with self.subTest(finding=finding):

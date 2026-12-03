@@ -53,7 +53,7 @@ checkout host has no CUDA toolchain, no GPU and a CPU-only torch.
  1 file changed, 36 insertions(+), 4 deletions(-)
 
 diff --git a/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh b/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
-index cb77222..60ed9b8 100644
+index 90b8c2c..5d40572 100644
 --- a/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
 +++ b/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
 @@ -72,6 +72,8 @@
@@ -153,9 +153,9 @@ index cb77222..60ed9b8 100644
  
      return funcs[expert_log - 1](token_selected_experts, permuted_row_to_unpermuted_row,
                                   unpermuted_row_to_permuted_row, expert_first_token_offset,
--- 
-2.56.0
 
+-- 
+2.56.1
 
 From b9fa8893102dc3bbcec92762230e7f1678644a4e Mon Sep 17 00:00:00 2001
 From: Penny <Pennyroyal@agentmail.to>
@@ -253,10 +253,10 @@ SM120 pytest arms are for the thegrid run.
  2 files changed, 70 insertions(+), 13 deletions(-)
 
 diff --git a/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh b/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
-index 60ed9b8..b43cf5a 100644
+index 5d40572..9d22b1b 100644
 --- a/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
 +++ b/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
-@@ -2408,6 +2408,16 @@ void doGatedActivation(ActivationOutputType* output, GemmOutputType const* gemm_
+@@ -2478,6 +2478,16 @@ void doGatedActivation(ActivationOutputType* output, GemmOutputType const* gemm_
  
  // ============================== Activation =================================
  
@@ -273,7 +273,7 @@ index 60ed9b8..b43cf5a 100644
  template <class T, class GemmOutputType, class ScaleBiasType, class ActFn,
            TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType BlockScalingType,
            bool DISABLE_FP4_QUANT_FAST_MATH = false, typename NVFP4_4OVER6_CONFIG = std::false_type>
-@@ -2417,7 +2427,8 @@ __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivation
+@@ -2487,7 +2497,8 @@ __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivation
      int const* permuted_token_selected_experts, int num_experts_per_node, int64_t inter_size,
      float const* fc2_act_global_scale, bool use_per_expert_act_scale,
      TmaWarpSpecializedGroupedGemmInput::ElementSF* fc2_act_sf_flat, float* fp8_token_dequant_scale,
@@ -283,7 +283,7 @@ index 60ed9b8..b43cf5a 100644
  #ifdef ENABLE_FP4
    constexpr bool IsNVFP4 =
        std::is_same_v<T, Fp4Type> &&
-@@ -2455,6 +2466,20 @@ __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivation
+@@ -2525,6 +2536,20 @@ __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivation
  
    int64_t const num_valid_tokens = expert_first_token_offset[num_experts_per_node];
  
@@ -304,7 +304,7 @@ index 60ed9b8..b43cf5a 100644
  #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
    cudaGridDependencySynchronize();
  #endif
-@@ -2636,7 +2661,8 @@ void doActivation(T* output, GemmOutputType const* gemm_result, float const* fp8
+@@ -2706,7 +2731,8 @@ void doActivation(T* output, GemmOutputType const* gemm_result, float const* fp8
                    QuantParams const& quant_params, bool use_per_expert_act_scale,
                    TmaWarpSpecializedGroupedGemmInput::ElementSF* fc2_act_sf_flat,
                    float* fp8_token_dequant_scale, float const* fp8_expert_residual_scale,
@@ -314,7 +314,7 @@ index 60ed9b8..b43cf5a 100644
    TLLM_CHECK_WITH_INFO(
        (inter_size * std::min(sizeof_bits<T>::value, sizeof_bits<GemmOutputType>::value)) % 128 == 0,
        "inter_size %ld rows are not a multiple of 16B; doActivationKernel requires 16B-aligned rows",
-@@ -2778,7 +2804,7 @@ void doActivation(T* output, GemmOutputType const* gemm_result, float const* fp8
+@@ -2859,7 +2885,7 @@ void doActivation(T* output, GemmOutputType const* gemm_result, float const* fp8
                       expert_first_token_offset, permuted_token_selected_experts,
                       num_experts_per_node, inter_size, quant_params.fp4.fc2.act_global_scale,
                       use_per_expert_act_scale, fc2_act_sf_flat, fp8_token_dequant_scale,
@@ -323,7 +323,7 @@ index 60ed9b8..b43cf5a 100644
  }
  
  // ============================== Lora Add Bias =================================
-@@ -3465,7 +3491,8 @@ void CutlassMoeFCRunner<
+@@ -3555,7 +3581,8 @@ void CutlassMoeFCRunner<
                     ActivationParams fc1_activation_type, float const** alpha_scale_ptr_array,
                     bool bias_is_broadcast, cudaStream_t stream,
                     cutlass_extensions::CutlassGemmConfig config, bool min_latency_mode,
@@ -333,7 +333,7 @@ index 60ed9b8..b43cf5a 100644
    if (fp8_blockscale_gemm_runner) {
      TLLM_CHECK(!min_latency_mode);
      Self::BlockScaleFC1(*fp8_blockscale_gemm_runner, input, output, intermediate_result,
-@@ -3561,7 +3588,7 @@ void CutlassMoeFCRunner<
+@@ -3665,7 +3692,7 @@ void CutlassMoeFCRunner<
          bias_is_broadcast, expert_first_token_offset, permuted_token_selected_experts,
          num_experts_per_node, inter_size, expanded_num_rows, fc1_activation_type, quant_params,
          use_per_expert_act_scale, fc2_fp4_act_flat, fp8_token_dequant_scale,
@@ -342,7 +342,7 @@ index 60ed9b8..b43cf5a 100644
  
      sync_check_cuda_error(stream);
    } else if (use_fp8) {
-@@ -3714,7 +3741,8 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
+@@ -3818,7 +3845,8 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
            bool use_lora, void* fc2_lora, cudaStream_t stream,
            MOEParallelismConfig parallelism_config, bool const enable_alltoall,
            cutlass_extensions::CutlassGemmConfig config, bool min_latency_mode,
@@ -352,7 +352,7 @@ index 60ed9b8..b43cf5a 100644
    int64_t const* total_tokens_including_expert = expert_first_token_offset + 1;
  
    bool const using_tma_ws_gemm2 = gemm_runner.isTmaWarpSpecialized(config);
-@@ -3746,8 +3774,11 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
+@@ -3850,8 +3878,11 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
        //
        // This also means it is included in the timing for the profiler, which is probably more
        // representative until we can overlap it
@@ -366,7 +366,7 @@ index 60ed9b8..b43cf5a 100644
      }
    } else if (use_fp8) {
      alpha_scale_ptr_array = computeFP8DequantScale(alpha_scale_ptr_array, num_experts_per_node,
-@@ -3800,7 +3831,7 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
+@@ -3904,7 +3935,7 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
                        static_cast<ScaleBiasType const*>(fc2_lora), false, expert_first_token_offset,
                        /*permuted_token_selected_experts=*/nullptr, num_experts_per_node,
                        hidden_size, expanded_num_rows, ActivationParams(ActivationType::Identity),
@@ -375,7 +375,7 @@ index 60ed9b8..b43cf5a 100644
      sync_check_cuda_error(stream);
    }
  
-@@ -4392,6 +4423,26 @@ void CutlassMoeFCRunner<
+@@ -4509,6 +4540,26 @@ void CutlassMoeFCRunner<
                               num_valid_tokens_ptr, expanded_num_rows, hidden_size, use_awq, stream);
      }
      sync_check_cuda_error(stream);
@@ -399,10 +399,10 @@ index 60ed9b8..b43cf5a 100644
 +      }
 +    }
 +
-     Self::gemm1(moe_gemm_runner_, blockscale_gemm_runner, gemm1_input, fc1_result_,
+     Self::gemm1(moe_gemm_runner_, blockscale_gemm_runner, gemm1_input, gemm1_result,
                  glu_inter_result_, expert_first_token_offset_,
                  humming_permuted_token_selected_experts, gemm1_tma_ws_input, fc1_expert_weights,
-@@ -4400,7 +4451,7 @@ void CutlassMoeFCRunner<
+@@ -4517,7 +4568,7 @@ void CutlassMoeFCRunner<
                  fc1_fp4_act_scale_, fc2_fp4_act_scale_, quant_params, num_rows, expanded_num_rows,
                  hidden_size, inter_size, num_experts_per_node, fc1_activation_type,
                  alpha_scale_ptr_array_fc1_, !use_lora, stream, *gemm1_config_, false, nullptr,
@@ -411,7 +411,7 @@ index 60ed9b8..b43cf5a 100644
      sync_check_cuda_error(stream);
  
      if (use_lora) {
-@@ -4421,7 +4472,8 @@ void CutlassMoeFCRunner<
+@@ -4538,7 +4589,8 @@ void CutlassMoeFCRunner<
          permuted_row_to_unpermuted_row_, token_selected_experts, num_valid_tokens_ptr, num_rows,
          expanded_num_rows, hidden_size, unpadded_hidden_size, inter_size, num_experts_per_node,
          experts_per_token, alpha_scale_ptr_array_fc2_, use_lora, lora_fc2_result_, stream,
@@ -422,10 +422,10 @@ index 60ed9b8..b43cf5a 100644
    }
  }
 diff --git a/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h b/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h
-index 360ecf6..4324770 100644
+index 9a6e12e..8f48c06 100644
 --- a/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h
 +++ b/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h
-@@ -733,7 +733,10 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
+@@ -746,7 +746,10 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
                      ActivationParams fc1_activation_type, float const** alpha_scale_ptr_array,
                      bool bias_is_broadcast, cudaStream_t stream,
                      cutlass_extensions::CutlassGemmConfig config, bool min_latency_mode,
@@ -437,7 +437,7 @@ index 360ecf6..4324770 100644
  
    static void gemm2(
        MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX, Sm90Wfp4Afp8Mode>&
-@@ -755,7 +758,9 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
+@@ -768,7 +771,9 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
        void* fc2_lora, cudaStream_t stream, MOEParallelismConfig parallelism_config,
        bool const enable_alltoall, cutlass_extensions::CutlassGemmConfig config,
        bool min_latency_mode, int* num_active_experts_per, int* active_expert_global_ids,
@@ -448,9 +448,9 @@ index 360ecf6..4324770 100644
  
    // Overrides to allow us to forward on to the internal functions with the pointers using the
    // correct type
--- 
-2.56.0
 
+-- 
+2.56.1
 
 From 2a4d8d3a9501bf3b3fe3b78d7c6bad38bfc76064 Mon Sep 17 00:00:00 2001
 From: Penny <Pennyroyal@agentmail.to>
@@ -579,10 +579,10 @@ fails on b9fa889, where the kernel and the switch do not exist.
  2 files changed, 415 insertions(+), 15 deletions(-)
 
 diff --git a/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh b/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
-index b43cf5a..d3931c8 100644
+index 9d22b1b..820cd06 100644
 --- a/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
 +++ b/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
-@@ -1571,6 +1571,334 @@ __host__ __device__ constexpr static U arrayConvert(T const& input) {
+@@ -1592,6 +1592,340 @@ __host__ __device__ constexpr static U arrayConvert(T const& input) {
  // (k-1)*rows_in_input all map to row 0 in the original matrix. Thus, to know where to read in the
  // source matrix, we simply take the modulus of the expanded index.
  
@@ -875,8 +875,14 @@ index b43cf5a..d3931c8 100644
 +      req.expand_act_sf_flat != nullptr && req.expand_hidden_size > 0 &&
 +      req.expand_hidden_size % (CVT_ELTS_PER_THREAD * BLOCK_SIZE) == 0 &&
 +      elems_per_row / BLOCK_SIZE <= G2_EXPAND_MAX_CHUNKS &&
-+      // the kernel hard-codes the default quantiser tags to keep one instantiation
-+      !tensorrt_llm::common::getEnvNVFP4Use4Over6() &&
++      // The fused kernel carries a single quantiser instantiation, so it may only take the offer
++      // when the *effective per-call* recipe is the standard one: an explicit code, or the legacy
++      // request that the FROM_ENV code resolves to, must keep the standalone expandInputRowsKernel
++      // launch below, which dispatches that recipe through dispatchNVFP44Over6Config. Gating on the
++      // environment alone would fuse GEMM1 with the wrong quantization while GEMM2 honoured the
++      // recipe that was actually requested.
++      !tensorrt_llm::kernels::resolveNVFP4Recipe(req.expand_nvfp4_4over6_code).use4Over6 &&
++      // Fast math stays the separate environment knob the stock dispatch also reads.
 +      !tensorrt_llm::common::getEnvDisableFP4QuantFastMath();
 +  if (!fuse_expand) {
 +    return false;
@@ -917,7 +923,7 @@ index b43cf5a..d3931c8 100644
  constexpr static int EXPAND_THREADS_PER_BLOCK = 256;
  
  template <class InputActivationsType, class ExpandedActivationsType,
-@@ -4329,13 +4657,49 @@ void CutlassMoeFCRunner<
+@@ -4433,13 +4761,50 @@ void CutlassMoeFCRunner<
      sync_check_cuda_error(stream);
    } else {
      bool fused_prologue_result = false;
@@ -957,6 +963,7 @@ index b43cf5a..d3931c8 100644
 +        fused_prologue.expand_use_per_expert_act_scale =
 +            use_fp4 ? quant_params.fp4.fc1.use_per_expert_act_scale : false;
 +        fused_prologue.expand_hidden_size = hidden_size;
++        fused_prologue.expand_nvfp4_4over6_code = quant_params.fp4.nvfp4_4over6_code;
 +      }
 +
 +      fused_prologue_result = tryFusedPrologueAndExpand<T, InputType>(
@@ -973,7 +980,7 @@ index b43cf5a..d3931c8 100644
      }
  
      if (!fused_prologue_result) {
-@@ -4381,15 +4745,18 @@ void CutlassMoeFCRunner<
+@@ -4485,15 +4849,18 @@ void CutlassMoeFCRunner<
        humming_permuted_token_selected_experts = permuted_token_selected_experts_;
        act_fp8_token_scale_ptr_array = alpha_scale_ptr_array_fc1_;
      }
@@ -1002,10 +1009,10 @@ index b43cf5a..d3931c8 100644
  
      sync_check_cuda_error(stream);
 diff --git a/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h b/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h
-index 4324770..44de31f 100644
+index 8f48c06..0013d6c 100644
 --- a/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h
 +++ b/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h
-@@ -450,6 +450,39 @@ struct MoeMinLatencyParams {
+@@ -463,6 +463,43 @@ struct MoeMinLatencyParams {
          active_expert_global_ids(active_expert_global_ids) {}
  };
  
@@ -1040,11 +1047,16 @@ index 4324770..44de31f 100644
 +  float const* expand_act_global_scale = nullptr;
 +  bool expand_use_per_expert_act_scale = false;
 +  int64_t expand_hidden_size = 0;
++  // The recipe the GEMM1 re-quantisation has to match, copied from quant_params so the offer is
++  // gated on the effective recipe rather than the process environment. This header includes
++  // tensorrt_llm/kernels/nvfp4Recipe.h, which declares the default code.
++  int64_t expand_nvfp4_4over6_code = tensorrt_llm::kernels::kNVFP44Over6FromEnv;
 +};
 +
  class CutlassMoeFCRunnerInterface {
   public:
    virtual ~CutlassMoeFCRunnerInterface() = default;
+
 -- 
-2.56.0
+2.56.1
 

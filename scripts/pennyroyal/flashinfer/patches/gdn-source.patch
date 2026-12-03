@@ -31,7 +31,7 @@ RTX 5090, CUDA 13.0, benchmarks/bench_gdn_prefill.py (bench_fi), Qwen3.5-27B hea
  4 files changed, 930 insertions(+), 170 deletions(-)
 
 diff --git a/flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_cp_sm120.py b/flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_cp_sm120.py
-index 733b652..fab7c99 100644
+index 7d83d301..33730be4 100644
 --- a/flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_cp_sm120.py
 +++ b/flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_cp_sm120.py
 @@ -29,6 +29,10 @@ from .helpers import (
@@ -1426,7 +1426,7 @@ index 733b652..fab7c99 100644
 +        **mode_kwargs,
      )
 diff --git a/flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_sm120.py b/flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_sm120.py
-index e31a07d..3a79498 100644
+index 6d923d46..27a0aa7b 100644
 --- a/flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_sm120.py
 +++ b/flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_sm120.py
 @@ -16,7 +16,13 @@ from .custom_compile_cache import (
@@ -1442,28 +1442,28 @@ index e31a07d..3a79498 100644
 +    state_dtype_to_cutlass,
 +)
  from .schedule import WorkDesc
- from .varlen_helper import is_integer_dtype
- 
-@@ -34,6 +40,7 @@ class NamedBarrier(IntEnum):
-     MATH_WG0 = 4  # OrderedMathBarriers: StreamkBarrier0
+ from .varlen_helper import (
+     check_checkpoint_key_range,
+@@ -40,6 +46,7 @@ class NamedBarrier(IntEnum):
      MATH_WG1 = 5  # OrderedMathBarriers: StreamkBarrier1
      KK_SYNC = 13  # sync all 128 WG0 threads before collective_inverse
-+    CVT_SYNC = 14  # 256 math threads: in-place BF16 -> FP16 Q/K smem conversion done
+     QK_SYNC = 14  # sync all 128 WG1 threads before the QK store into sQK
++    CVT_SYNC = 15  # 256 math threads: in-place BF16 -> FP16 Q/K smem conversion done
  
  
  class WarpGroupRole(IntEnum):
-@@ -136,6 +143,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
-         checkpoint_cu_starts_dtype: torch.dtype | None = None,
-         state_inner_strides: tuple[int, ...] | None = None,
-         init_state_inner_strides: tuple[int, ...] | None = None,
+@@ -151,6 +158,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+         checkpoint_row_align: int | None = None,
+         state_row_align: int | None = None,
+         init_state_row_align: int | None = None,
 +        fp16_accum_mma: bool = False,
 +        f16_group: int = 4,
      ):
          self.needs_alpha = needs_alpha
          self.needs_beta = needs_beta
-@@ -153,6 +162,15 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
-         self.state_inner_strides = state_inner_strides
-         self.init_state_inner_strides = init_state_inner_strides
+@@ -181,6 +190,15 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+         self.state_row_align = state_row_align
+         self.init_state_row_align = init_state_row_align
          self.inverse_dtype = cutlass.Float16
 +        # FP16-accumulate mode (SM12x: FP32-accumulate HMMA is rate-limited). The MMA
 +        # atoms and every derived operand (state, V - SK, NewV, QK, T') use FP16 and
@@ -1477,7 +1477,7 @@ index e31a07d..3a79498 100644
          self.BLK_Q = 64
          self.BLK_KV = 64
          self.D = 128
-@@ -162,6 +180,10 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -190,6 +208,10 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          self.o_stage = 1
          self.alpha_beta_stage = 2
          self.manual_cache_key(
@@ -1488,7 +1488,7 @@ index e31a07d..3a79498 100644
              "needs_alpha",
              "needs_beta",
              "needs_init_state",
-@@ -274,7 +296,7 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -358,7 +380,7 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          cute.arch.barrier(barrier_id=NamedBarrier.KK_SYNC, number_of_threads=128)
          CollectiveInverse().run(sKK_inv, NamedBarrier.KK_SYNC)
  
@@ -1497,7 +1497,7 @@ index e31a07d..3a79498 100644
              cute.arch.barrier(barrier_id=NamedBarrier.KK_SYNC, number_of_threads=128)
              ldsm_atom = cute.make_copy_atom(
                  warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
-@@ -283,7 +305,7 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -367,7 +389,7 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
              tiled_load = cute.make_tiled_copy_C(ldsm_atom, kk_tiled_mma)
              thr_load = tiled_load.get_slice(kk_thread_idx)
              tKKrKK_cpy = cute.make_fragment_like(tKKrKK_inv)
@@ -1506,7 +1506,7 @@ index e31a07d..3a79498 100644
              tKKrKK_cv2 = thr_load.retile(tKKrKK_cpy)
              cute.copy(tiled_load, thr_load.partition_S(sKK_inv), tKKrKK_cv2)
              tKKcMkk_cv = thr_load.retile(tKKcMkk)
-@@ -291,12 +313,12 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -375,12 +397,12 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
              for i in cutlass.range_constexpr(cute.size(tKKrKK_cpy)):
                  if cutlass.const_expr(self.needs_beta):
                      _, t = tKKcMkk_cv[i]
@@ -1521,7 +1521,7 @@ index e31a07d..3a79498 100644
  
              tKKsKK2 = thr_store.partition_D(sKK_opd)
              tKKrKK_cv3 = thr_store.retile(tKKrKK_cvt)
-@@ -385,15 +407,15 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -469,15 +491,15 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          qk_thread_idx: cutlass.Int32,
      ):
          stsm_atom = cute.make_copy_atom(
@@ -1540,7 +1540,7 @@ index e31a07d..3a79498 100644
          cute.copy(qk_tiled_copy, tQKrQK_cvt_cv, tQKsQK)
  
      # ─── o1_epi ───────────────────────────────────────────────────────────────
-@@ -472,13 +494,13 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -556,13 +578,13 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
                  if cutlass.const_expr(is_final_block):
                      if tok >= B:
                          coeff = cutlass.Float32(0.0)
@@ -1556,7 +1556,7 @@ index e31a07d..3a79498 100644
  
      # ─── o_store ──────────────────────────────────────────────────────────────
  
-@@ -761,6 +783,10 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1231,6 +1253,10 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          scale: cutlass.Float32,
          # WG role: MathWarpGroupRole.KK or MathWarpGroupRole.QK.
          wg_idx: cutlass.Int32,
@@ -1567,7 +1567,7 @@ index e31a07d..3a79498 100644
      ):
          tidx, _, _ = cute.arch.thread_idx()
          thread_idx = tidx - cutlass.Int32(128)  # relative to compute threads
-@@ -784,8 +810,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1254,8 +1280,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          alpha_stage = alpha_consumer_state.index
          beta_stage = beta_consumer_state.index
  
@@ -1578,7 +1578,7 @@ index e31a07d..3a79498 100644
  
          # QK/KK: 4 warps × 16M = 64M  (1 warpgroup, 128 threads)
          qk_tiled_mma = cute.make_tiled_mma(
-@@ -820,11 +846,17 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1290,11 +1316,17 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
  
          # ── Copy atoms ────────────────────────────────────────────────────────
          ldsm_n4 = cute.make_copy_atom(
@@ -1598,7 +1598,7 @@ index e31a07d..3a79498 100644
  
          # ── Active smem slices (extract 2D from staged tensors) ───────────────
          sQ_k = sQ_SD[None, None, q_stage]  # (BlkQ, D)
-@@ -861,14 +893,14 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1331,14 +1363,14 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          # SK B: K loaded from sK_SD (row-major BlkKV×D) with LDSM_N — matches C++ SK B-operand
          # SK C: V loaded from sV_DS (col-major D×BlkKV) with LDSM_T
          sk_tiled_copy_B = cute.make_tiled_copy_B(ldsm_n4, sk_tiled_mma)
@@ -1615,7 +1615,7 @@ index e31a07d..3a79498 100644
          )
          tSKrK_cv = sk_thr_copy_B.retile(tSKrK)
          tSKsK = sk_thr_copy_B.partition_S(sK_SD)
-@@ -897,7 +929,7 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1367,7 +1399,7 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          # a non-C++ B fragment shape; derive the fragment from TileShapeO1 instead.
          tOrQ = cute.make_rmem_tensor(
              o1_thr_mma.partition_shape_B(cute.slice_(tile_shape_o1, (0, None, None))),
@@ -1624,7 +1624,7 @@ index e31a07d..3a79498 100644
          )
          tOrQ_cv = o1_thr_copy_B.retile(tOrQ)
          tOsQ = o1_thr_copy_B.partition_S(sQ_SD)
-@@ -927,6 +959,30 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1397,6 +1429,30 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
  
          # ── KK GEMM (WG0 only) ────────────────────────────────────────────────
          k_pipeline.consumer_wait(k_consumer_state)
@@ -1655,7 +1655,7 @@ index e31a07d..3a79498 100644
          if cutlass.const_expr(self.needs_alpha):
              alpha_pipeline.consumer_wait(alpha_consumer_state)
              cute.arch.fence_view_async_shared()
-@@ -944,7 +1000,10 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1414,7 +1470,10 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
                  kk_thr_mma.partition_shape_C((blk_kv, blk_kv)), self.acc_dtype
              )
              tKKrKK.fill(self.acc_dtype(0.0))
@@ -1667,7 +1667,7 @@ index e31a07d..3a79498 100644
              self.kk_epi(tKKrKK, tKKcMkk, sAlpha, sBeta, alpha_stage, beta_stage)
              self.qk_or_kk_mask(tKKrKK, tKKcMkk, is_final_block, B)
              self._kk_store_and_inv(
-@@ -962,7 +1021,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1435,7 +1494,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
              beta_consumer_state.advance()
  
          # ── QK GEMM (WG1 only) ────────────────────────────────────────────────
@@ -1677,7 +1677,7 @@ index e31a07d..3a79498 100644
          if wg_idx != MathWarpGroupRole.QK:
              cute.arch.sync_warp()
          else:
-@@ -972,7 +1032,10 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1445,7 +1505,10 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
                  qk_thr_mma.partition_shape_C((blk_q, blk_kv)), self.acc_dtype
              )
              tQKrQK.fill(self.acc_dtype(0.0))
@@ -1688,8 +1688,8 @@ index e31a07d..3a79498 100644
 +                cute.gemm(qk_tiled_mma, tQKrQK, tQKrQ, tQKrK, tQKrQK)
              self.qk_epi(tQKrQK, tQKcMqk, sAlpha, alpha_stage, scale)
              self.qk_or_kk_mask(tQKrQK, tQKcMqk, is_final_block, B)
-             self.qk_store(tQKrQK, sQK, qk_tiled_mma, qk_thread_idx)
-@@ -984,8 +1047,11 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+             # Every QK warp reads all of sQK in the previous block's O2, and
+@@ -1461,8 +1524,11 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          tOrO.fill(self.acc_dtype(0.0))
          if cutlass.const_expr(not is_first_block):
              cute.copy(o1_tiled_copy_B, tOsQ[None, None, None, q_stage], tOrQ_cv)
@@ -1701,9 +1701,9 @@ index e31a07d..3a79498 100644
 +            else:
 +                cute.gemm(o1_tiled_mma, tOrO, tOrKV, tOrQ, tOrO)
              self.o1_epi(tOrO, tOcO, sAlpha, alpha_stage, scale)
-         q_pipeline.consumer_release(q_consumer_state)
-         q_consumer_state.advance()
-@@ -996,38 +1062,58 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+         # Reads of the q stage complete before its refill (see the k release).
+         cute.arch.fence_view_async_shared()
+@@ -1475,31 +1541,48 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          )
          tSKrSK.fill(self.acc_dtype(0.0))
          if cutlass.const_expr(not is_first_block):
@@ -1747,13 +1747,19 @@ index e31a07d..3a79498 100644
          self._math_order_wait(wg_idx)
          cute.copy(newv_tiled_copy_B, tNewVsB, tNewVrB_cv)
          tNewVrC.fill(self.acc_dtype(0.0))
--        cute.gemm(newv_tiled_mma, tNewVrC, tNewVrA, tNewVrB, tNewVrC)
+-        self._gemm_upper_triangular_b(
+-            newv_tiled_mma, tNewVrA, tNewVrB, tNewVrC, sKK_opd.shape
+-        )
 +        if cutlass.const_expr(self.fp16_accum_mma):
 +            gemm_f16acc_carry(newv_tiled_mma, tNewVrC, tNewVrA, tNewVrB, self.f16_group)
 +        else:
-+            cute.gemm(newv_tiled_mma, tNewVrC, tNewVrA, tNewVrB, tNewVrC)
++            self._gemm_upper_triangular_b(
++                newv_tiled_mma, tNewVrA, tNewVrB, tNewVrC, sKK_opd.shape
++            )
          self._math_order_notify(wg_idx)
-         v_pipeline.consumer_release(v_consumer_state)
+         # Reads of the v stage complete before its refill (see the k release).
+         cute.arch.fence_view_async_shared()
+@@ -1507,10 +1590,13 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          v_consumer_state.advance()
  
          # ── O2 = O1 + NewV @ QK  (ordered: WG0 first) ────────────────────────
@@ -1761,15 +1767,15 @@ index e31a07d..3a79498 100644
 +        tOrNewV = SM80.make_acc_into_op(tNewVrC, o2_tiled_mma, self.op_dtype)
          self._math_order_wait(wg_idx)
          cute.copy(o2_tiled_copy_B, tOsQK, tOrQK_cv)
--        cute.gemm(o2_tiled_mma, tOrO, tOrNewV, tOrQK, tOrO)
+-        self._gemm_upper_triangular_b(o2_tiled_mma, tOrNewV, tOrQK, tOrO, sQK.shape)
 +        if cutlass.const_expr(self.fp16_accum_mma):
 +            gemm_f16acc_carry(o2_tiled_mma, tOrO, tOrNewV, tOrQK, self.f16_group)
 +        else:
-+            cute.gemm(o2_tiled_mma, tOrO, tOrNewV, tOrQK, tOrO)
++            self._gemm_upper_triangular_b(o2_tiled_mma, tOrNewV, tOrQK, tOrO, sQK.shape)
          self._math_order_notify(wg_idx)
  
          # ── O store to smem ───────────────────────────────────────────────────
-@@ -1055,7 +1141,10 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1538,7 +1624,10 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
  
          # KV += NewV @ K
          cute.copy(kv_tiled_copy_B, tKVsK[None, None, None, k_stage], tKVrK_cv)
@@ -1778,19 +1784,19 @@ index e31a07d..3a79498 100644
 +            gemm_f16acc_carry(kv_tiled_mma, tKVrKV, tOrNewV, tKVrK, self.f16_group)
 +        else:
 +            cute.gemm(kv_tiled_mma, tKVrKV, tOrNewV, tKVrK, tKVrKV)
-         k_pipeline.consumer_release(k_consumer_state)
-         k_consumer_state.advance()
-         if cutlass.const_expr(self.needs_alpha):
-@@ -1237,6 +1326,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
-         num_seqs: cutlass.Int32,
-         total_checkpoints: cutlass.Int32,
-         checkpoint_every_n_tokens: cutlass.Int32,
+         # Fence before every stage release. A release is one mbarrier arrive
+         # per warp (lane 0), and it does not wait for this warp's ldmatrix
+         # reads of the stage above. Once all math warps have arrived, TMA
+@@ -1736,6 +1825,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+         g_output_state_indices: cute.Tensor = None,
+         g_checkpoint_rows: cute.Tensor = None,
+         ckpt_origin=None,
 +        sQ_flat=None,
 +        sK_flat=None,
      ):
          self._math_order_init(wg_idx)
          q_consumer_state = pipeline.make_pipeline_state(
-@@ -1259,7 +1350,7 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1758,7 +1849,7 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          )
  
          kv_tiled_mma = cute.make_tiled_mma(
@@ -1799,7 +1805,7 @@ index e31a07d..3a79498 100644
              cute.make_layout((8, 1, 1)),
              permutation_mnk=(self.D, self.D, self.BLK_KV),
          )
-@@ -1340,6 +1431,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1878,6 +1969,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
                  tKVrKV,
                  scale,
                  wg_idx,
@@ -1808,34 +1814,43 @@ index e31a07d..3a79498 100644
              )
          else:
              (
-@@ -1379,6 +1472,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -1917,6 +2010,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
                  tKVrKV,
                  scale,
                  wg_idx,
 +                sQ_flat,
 +                sK_flat,
              )
-         self.maybe_store_checkpoint(
-             tKVrKV,
-@@ -1434,6 +1529,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+         if cutlass.const_expr(self.paired_row_checkpoints):
+             # Pool-row checkpoint of the first block as pairs too.
+@@ -2021,6 +2116,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+                         tKVrKV,
+                         scale,
+                         wg_idx,
++                        sQ_flat,
++                        sK_flat,
+                     )
+                 self.store_slot_checkpoint_run(
+                     tKVrKV,
+@@ -2091,6 +2188,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+                     tKVrKV,
+                     scale,
+                     wg_idx,
++                    sQ_flat,
++                    sK_flat,
+                 )
+                 self.maybe_store_checkpoint(
+                     tKVrKV,
+@@ -2155,6 +2254,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
                  tKVrKV,
                  scale,
                  wg_idx,
 +                sQ_flat,
 +                sK_flat,
              )
-             self.maybe_store_checkpoint(
-                 tKVrKV,
-@@ -1489,6 +1586,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
-                 tKVrKV,
-                 scale,
-                 wg_idx,
-+                sQ_flat,
-+                sK_flat,
-             )
-             self.maybe_store_checkpoint(
-                 tKVrKV,
-@@ -1812,17 +1911,39 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+             if cutlass.const_expr(self.paired_row_checkpoints):
+                 # Pool-row checkpoint of the last block as pairs too.
+@@ -2536,17 +2637,39 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
          v_layout_ds = cute.select(v_layout_sd, [1, 0, 2])
          sV_DS = storage.smem_v.get_tensor(v_layout_ds.outer, swizzle=v_layout_ds.inner)
  
@@ -1877,7 +1892,7 @@ index e31a07d..3a79498 100644
          sKK_opd = cute.make_tensor(kk_opd_ptr, kk_layout)
  
          o_smem_layout_atom = warpgroup.make_smem_layout_atom(
-@@ -1964,9 +2085,9 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+@@ -2707,9 +2830,9 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
              cute.arch.setmaxregister_increase(mma_registers)
  
              self.run_math_role(
@@ -1890,41 +1905,46 @@ index e31a07d..3a79498 100644
                  sV_DS,
                  sQK,
                  sKK_inv,
-@@ -1996,6 +2117,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
-                 num_seqs,
-                 total_checkpoints,
-                 checkpoint_every_n_tokens,
+@@ -2742,6 +2865,8 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
+                 g_output_state_indices,
+                 g_checkpoint_rows,
+                 ckpt_origin,
 +                sQ_flat,
 +                sK_flat,
              )
  
  
-@@ -2018,6 +2141,8 @@ def _get_prefill_kernel(
-     checkpoint_cu_starts_dtype,
-     state_inner_strides,
-     init_state_inner_strides,
+@@ -2770,6 +2895,8 @@ def _get_prefill_kernel(
+     checkpoint_row_align=None,
+     state_row_align=None,
+     init_state_row_align=None,
 +    fp16_accum_mma=False,
 +    f16_group=4,
  ):
      return _FullyFusedDeltaRuleSm120(
          needs_alpha,
-@@ -2034,6 +2159,8 @@ def _get_prefill_kernel(
-         checkpoint_cu_starts_dtype=checkpoint_cu_starts_dtype,
-         state_inner_strides=state_inner_strides,
-         init_state_inner_strides=init_state_inner_strides,
+@@ -2795,6 +2922,8 @@ def _get_prefill_kernel(
+         checkpoint_row_align=checkpoint_row_align,
+         state_row_align=state_row_align,
+         init_state_row_align=init_state_row_align,
 +        fp16_accum_mma=fp16_accum_mma,
 +        f16_group=f16_group,
      )
  
  
-@@ -2052,7 +2179,19 @@ def delta_rule_prefill_dsl(
-     checkpoint_cu_starts: torch.Tensor | None = None,
-     checkpoint_every_n_tokens: int = 0,
-     state_indices: torch.Tensor | None = None,
+@@ -2816,6 +2945,8 @@ def delta_rule_prefill_dsl(
+     output_state_indices: torch.Tensor | None = None,
+     checkpoint_state_indices: torch.Tensor | None = None,
+     prefix_lens: torch.Tensor | None = None,
 +    fp16_accum_mma: bool = False,
 +    f16_group: int = 4,
  ):
-+    """Fully fused SM120 delta-rule prefill (one CTA per sequence and head).
+     """GDN prefill (CuTe DSL).
+ 
+@@ -2828,6 +2959,14 @@ def delta_rule_prefill_dsl(
+     ``(prefix_lens[i] + n) % checkpoint_every_n_tokens == 0``. Negative rows
+     skip the write; with any of them a negative ``state_indices`` row starts
+     from the zero state. ``prefix_lens`` needs ``beta``.
 +
 +    ``fp16_accum_mma=True`` (opt-in) runs every GEMM on FP16-accumulate ``m16n8k16``
 +    MMAs, which are not rate-limited on GeForce Blackwell the way FP32-accumulate ones
@@ -1933,21 +1953,20 @@ index e31a07d..3a79498 100644
 +    FP16 in this mode; BF16 inputs have their Q / K smem tiles converted to FP16 once
 +    per block (values beyond +-65504 saturate). The state and the output stay FP32 /
 +    input dtype as before.
-+    """
+     """
      import cuda.bindings.driver as cuda_driver
  
-     device = q.device
-@@ -2189,6 +2328,8 @@ def delta_rule_prefill_dsl(
-             if use_state_indices and needs_init_state
-             else None
-         ),
+@@ -3013,6 +3152,8 @@ def delta_rule_prefill_dsl(
+         checkpoint_row_align=row_align,
+         state_row_align=state_row_align,
+         init_state_row_align=init_state_row_align,
 +        fp16_accum_mma=fp16_accum_mma,
 +        f16_group=f16_group,
      )
- 
-     compile_options = _sm120_compile_options(device)
+     # A checkpoint pool is addressed by its row stride (which may be padded),
+     # so it is passed whole, never flattened through a copy.
 diff --git a/flashinfer/gdn_kernels/delta_rule_dsl/helpers.py b/flashinfer/gdn_kernels/delta_rule_dsl/helpers.py
-index 0a41792..216bc4c 100644
+index 0a41792a..216bc4cb 100644
 --- a/flashinfer/gdn_kernels/delta_rule_dsl/helpers.py
 +++ b/flashinfer/gdn_kernels/delta_rule_dsl/helpers.py
 @@ -8,7 +8,7 @@ from cutlass.cute import core as cute_core
@@ -2131,19 +2150,11 @@ index 0a41792..216bc4c 100644
 +        for i in cutlass.range_constexpr(cute.size(part)):
 +            acc32[i] = acc32[i] + scale * cutlass.Float32(part[i])
 diff --git a/flashinfer/gdn_prefill.py b/flashinfer/gdn_prefill.py
-index de2bb71..790bdcc 100644
+index 8be5a751..06e9c1f6 100644
 --- a/flashinfer/gdn_prefill.py
 +++ b/flashinfer/gdn_prefill.py
-@@ -15,6 +15,7 @@ limitations under the License.
- """
- 
- import math
-+import os
- import warnings
- import weakref
- from typing import Callable, Literal, Optional, Tuple, Union, cast
-@@ -54,6 +55,17 @@ _STATE_DTYPES: tuple[torch.dtype, ...] = (
- )
+@@ -104,6 +104,17 @@ def _cake_gdn_tensormap_workspace(
+     )
  
  
 +# Opt-in FP16-accumulate MMA mode of the SM12x delta-rule prefill kernels.
@@ -2157,21 +2168,21 @@ index de2bb71..790bdcc 100644
 +    return os.environ.get(_GDN_FP16_ACCUM_MMA_ENV) == "1"
 +
 +
- _CAKE_GDN_HOST_INTS: dict[
-     tuple[int, int, Optional[int], int],
-     tuple[weakref.ReferenceType[torch.Tensor], tuple[int, ...]],
-@@ -530,6 +542,7 @@ def chunk_gated_delta_rule(
-     state_indices: Optional[torch.Tensor] = None,
-     _cp_chunk_len: Optional[int] = None,
-     backend: Literal["auto", "flashinfer", "cake_gdn"] = "auto",
+ @functools.cache
+ def _cake_gdn_sentinel(device_index: int, dtype: torch.dtype) -> torch.Tensor:
+     """One-element placeholder passed for absent optional tensors.
+@@ -1311,6 +1322,7 @@ def chunk_gated_delta_rule(
+     output_state_indices: Optional[torch.Tensor] = None,
+     checkpoint_state_indices: Optional[torch.Tensor] = None,
+     prefix_lens: Optional[torch.Tensor] = None,
 +    _fp16_accum_mma: Optional[bool] = None,
  ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
      r"""Chunked Gated Delta Rule (GDN) attention for prefill.
  
-@@ -639,6 +652,13 @@ def chunk_gated_delta_rule(
-     backend : {"auto", "flashinfer", "cake_gdn"}
-         ``auto`` selects GDN non-CP only for an exact frozen non-CP manifest row;
-         explicit ``cake_gdn`` requests fail closed.
+@@ -1603,6 +1615,13 @@ def chunk_gated_delta_rule(
+         SM100/SM103/SM107 and SM120 (``backend="auto"`` or
+         ``"flashinfer"``); ``use_cp=True``, ``backend="cake_gdn"`` and
+         ``backend="cudnn"`` reject them.
 +    _fp16_accum_mma : bool, optional
 +        Internal override of the ``FLASHINFER_GDN_FP16_ACCUM_MMA`` environment
 +        variable that selects the FP16-accumulate MMA mode of the SM12x
@@ -2182,10 +2193,10 @@ index de2bb71..790bdcc 100644
  
      Returns
      -------
-@@ -660,6 +680,20 @@ def chunk_gated_delta_rule(
-       path requires ``head_size == 128`` and
-       ``nvidia-cutlass-dsl[cu13]>=4.4.2`` (``pip install
-       flashinfer-python[cu13]``).
+@@ -1639,6 +1658,20 @@ def chunk_gated_delta_rule(
+     - ``use_cp="auto"`` selects CP on compute capability 8.0 when
+       ``cu_seqlens_cpu`` gives a longest sequence of at least 8192 tokens and
+       ``num_seqs * max(num_q_heads, num_v_heads)`` is at most 16.
 +    - On SM12x, setting the environment variable
 +      ``FLASHINFER_GDN_FP16_ACCUM_MMA=1`` (default off) switches the CuTe-DSL
 +      delta-rule prefill kernels (non-CP and CP) to FP16-accumulate tensor-core
@@ -2201,9 +2212,9 @@ index de2bb71..790bdcc 100644
 +      architectures and for ``backend`` other than ``"auto"`` and
 +      ``"flashinfer"``.
      """
-     if backend not in ("auto", "flashinfer", "cake_gdn"):
+     if backend not in ("auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute"):
          raise ValueError(f"unsupported GDN backend: {backend!r}")
-@@ -767,6 +801,15 @@ def chunk_gated_delta_rule(
+@@ -1951,6 +1984,15 @@ def chunk_gated_delta_rule(
      _device_capability = get_compute_capability(device)
      _arch_major = _device_capability[0]
      _device_name = get_device_name(device)
@@ -2216,10 +2227,10 @@ index de2bb71..790bdcc 100644
 +        and _fp16_accum_mma_requested(_fp16_accum_mma)
 +        else {}
 +    )
-     cp_heuristic_matches = _arch_major in (9, 10, 12) and should_use_cp_host(
-         num_seqs * num_sab_heads,
-         _sm_count,
-@@ -884,6 +927,7 @@ def chunk_gated_delta_rule(
+     _parallel_work = num_seqs * num_sab_heads
+     # SM8x routes on the exact longest sequence; max_seqlen may be an upper bound.
+     sm8x_max_seqlen = None
+@@ -2288,6 +2330,7 @@ def chunk_gated_delta_rule(
                  cp_chunk_len=_cp_chunk_len,
                  **state_indices_kwargs,
                  **checkpoint_kwargs,
@@ -2227,14 +2238,15 @@ index de2bb71..790bdcc 100644
              )
              if output_final_state:
                  return output, output_state
-@@ -998,6 +1042,7 @@ def chunk_gated_delta_rule(
-             checkpoint_cu_starts,
+@@ -2465,6 +2508,7 @@ def chunk_gated_delta_rule(
              checkpoint_every_n_tokens,
              state_indices=state_indices,
+             **slot_kwargs,
 +            **sm12x_mode_kwargs,
          )
      elif _arch_major == 9:
          # SM90 Hopper path (CuTe DSL kernel)
+
 -- 
 2.56.0
 
