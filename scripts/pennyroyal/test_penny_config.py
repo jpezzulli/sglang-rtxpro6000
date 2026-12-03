@@ -97,6 +97,9 @@ LAUNCH_ENV_KEYS = (
     "GROUP_ID",
     "TP_SIZE",
     "PENNYROYAL_PROFILE",
+    # run.sh forwards a caller-exported value into the container under a private
+    # handoff name, so an ambient shell must not add that -e to the recorded argv.
+    "PYTORCH_CUDA_ALLOC_CONF",
 )
 
 
@@ -3107,6 +3110,11 @@ class ContainerLaunchGenerationTests(FixtureMixin):
             # caller exported rather than a saved literal, and the startup file
             # states it as the default of that same expansion.
             pc.MTP_POLICY_KEY,
+            # run.sh forwards the caller's PYTORCH_CUDA_ALLOC_CONF into the
+            # container under this private handoff name, which only the shipped
+            # NEXTN startup files resolve; like the policy it is carried by the
+            # template, not a saved or passthrough key.
+            "PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF",
             # The image preprocessing cache pair is a setting of the startup file
             # itself, on the line the save writes, exactly like the capacity
             # knobs; only the Compose path takes it from the environment.
@@ -3139,6 +3147,13 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         self.assertIn("  -e PENNY_REASONING_EFFORT=high", run_sh)
         self.assertIn("  -e NCCL_P2P_DISABLE=1", run_sh)
         self.assertIn("  -e FLASHINFER_GDN_FP16_ACCUM_MMA=0", run_sh)
+        # The allocator override reaches the container under the private handoff
+        # name carried by the shipped template, so run.sh forwards the caller's
+        # PYTORCH_CUDA_ALLOC_CONF without leaking that variable to other profiles.
+        self.assertIn(
+            'docker_args+=(-e "PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF=$PYTORCH_CUDA_ALLOC_CONF")',
+            run_sh,
+        )
         argv = self.run_printed_command(plan)
         self.assertIn("PENNY_REASONING_EFFORT=high", argv)
         self.assertIn("NCCL_P2P_DISABLE=1", argv)

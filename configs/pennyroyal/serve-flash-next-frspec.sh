@@ -147,14 +147,21 @@ export SGLANG_CACHE_DIR="$CACHE_BASE/sglang" SGLANG_JIT_CACHE_DIR="$CACHE_BASE/s
 # unwritable /.tilelang and the import aborts (#65). An explicit value wins.
 export TILELANG_CACHE_DIR="${TILELANG_CACHE_DIR:-$CACHE_BASE/tilelang}"
 mkdir -p "$TILELANG_CACHE_DIR"
-# Above TP1 the reported legacy IPC graph registration cannot export
-# expandable-segments memory (#161), so the multi-GPU launch defaults them off;
-# an allocator setting the script already carries still decides, and it
-# outranks PYTORCH_ALLOC_CONF for CUDA.
+# A PYTORCH_CUDA_ALLOC_CONF the launch environment already carries always
+# decides (it outranks PYTORCH_ALLOC_CONF for CUDA), at any TP: a host that
+# must run expandable segments off (issue #177) can pass the value verbatim,
+# compound settings included, and a direct `docker run -e` reaches the startup
+# process the same way. A container launcher that must not leak the variable to
+# other profiles carries it here under PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF, which
+# only these Flash-Next NEXTN recipes read; a direct export still outranks it.
+# Absent either, the default is per-topology: above TP1 the reported legacy IPC
+# graph registration cannot export expandable-segments memory (#161), so the
+# multi-GPU launch turns them off; the TP1 qualified default turns them on.
+: "${PYTORCH_CUDA_ALLOC_CONF:=${PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF:-}}"
 if (( TP_SIZE > 1 )); then
   export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:False}"
 else
-  export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 fi
 export SGLANG_NUMA_BIND_V2=false SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
 export SGLANG_MAMBA_CONV_DTYPE="$MAMBA_CONV_DTYPE"
