@@ -89,6 +89,44 @@ def test_prefill_extend_capture_anchors_last_row_per_request():
     assert got[1, TOPK:].tolist() == [41, -1, -1, -1]
 
 
+def test_prefill_extend_capture_routes_rowless_request_to_trash():
+    """The eager post-prefill anchor scan is a scatter-max over the batch-major
+    row map (no nonzero() size read-back, i.e. no stream sync).  A request the
+    scheduler included but gave no query rows (DP batch padding) has no anchor:
+    its seed must land in the state's trash row, never a live request's row,
+    while the other requests still anchor their final row."""
+    state = _make_state()
+    backend = _make_backend(state)
+    token_to_batch = torch.tensor([0, 0, 0, 1, 1], dtype=torch.int32)
+    req_pool_indices = torch.tensor([5, 2, 3], dtype=torch.int32)
+    seqlens = torch.tensor([30, 31, 32, 40, 41], dtype=torch.int32)
+    backend.forward_metadata = SimpleNamespace(
+        indexer_metadata=SimpleNamespace(
+            is_cuda_graph=False,
+            get_token_to_batch_idx=lambda: token_to_batch,
+            get_seqlens_expanded=lambda: seqlens,
+            req_pool_indices=req_pool_indices,
+        )
+    )
+    rowless_before = state.indices[0, 3].clone()
+    topk = torch.arange(5 * TOPK, dtype=torch.int32).reshape(5, TOPK)
+    forward_batch = _forward_batch(
+        ForwardMode.EXTEND, req_pool_indices=req_pool_indices
+    )
+    backend.capture_mtp_sparse_indices(topk, forward_batch, layer_id=48)
+
+    assert torch.equal(state.indices[0, 5, :TOPK], topk[2])
+    assert torch.equal(state.indices[0, 2, :TOPK], topk[4])
+    assert state.captured_len[0, 5].item() == 32
+    assert state.captured_len[0, 2].item() == 41
+    # The rowless request (pool id 3) is untouched; its seed went to trash
+    # (the trash contents are discarded, only the routing is asserted).
+    assert torch.equal(state.indices[0, 3], rowless_before)
+    assert state.captured_len[0, 3].item() == 1
+    assert state.indices[0, state.trash_row].ne(0).any()
+    assert state.captured_len[0, state.trash_row].item() == 30
+
+
 def test_draft_extend_v2_capture_anchors_last_accepted_row():
     """Production DRAFT_EXTEND_V2 packs uniform num_window_tokens blocks per
     request (extend lens are the WINDOW width, not the accept count), and DP
