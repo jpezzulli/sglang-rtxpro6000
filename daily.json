@@ -1,14 +1,14 @@
 {
   "api_version": "2022-11-28",
-  "collected_at": "2026-12-02T21:37:44Z",
+  "collected_at": "2026-12-03T11:15:36Z",
   "coverage": {
     "complete_through_latest_exposed": true,
     "first_date": "2026-08-24",
     "missing_dates_through_latest_exposed": [],
     "not_yet_exposed_dates": [
-      "2026-12-02"
+      "2026-12-03"
     ],
-    "through_date": "2026-12-01"
+    "through_date": "2026-12-02"
   },
   "days": {
     "2026-08-24": {
@@ -973,7 +973,7 @@
         "count": 189,
         "uniques": 67
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 149,
         "uniques": 73
@@ -984,7 +984,7 @@
         "count": 543,
         "uniques": 31
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 129,
         "uniques": 64
@@ -995,7 +995,7 @@
         "count": 103,
         "uniques": 56
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 103,
         "uniques": 47
@@ -1006,7 +1006,7 @@
         "count": 68,
         "uniques": 30
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 94,
         "uniques": 36
@@ -1017,7 +1017,7 @@
         "count": 70,
         "uniques": 39
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 79,
         "uniques": 40
@@ -1028,7 +1028,7 @@
         "count": 44,
         "uniques": 27
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 121,
         "uniques": 44
@@ -1039,7 +1039,7 @@
         "count": 3412,
         "uniques": 33
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 111,
         "uniques": 54
@@ -1050,7 +1050,7 @@
         "count": 207,
         "uniques": 32
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 140,
         "uniques": 61
@@ -1061,7 +1061,7 @@
         "count": 280,
         "uniques": 23
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 58,
         "uniques": 36
@@ -1072,7 +1072,7 @@
         "count": 1185,
         "uniques": 29
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 120,
         "uniques": 59
@@ -1083,7 +1083,7 @@
         "count": 31,
         "uniques": 22
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 95,
         "uniques": 38
@@ -1094,7 +1094,7 @@
         "count": 105,
         "uniques": 35
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 80,
         "uniques": 41
@@ -1105,10 +1105,21 @@
         "count": 743,
         "uniques": 33
       },
-      "last_collected_at": "2026-12-02T21:37:44Z",
+      "last_collected_at": "2026-12-03T11:15:36Z",
       "views": {
         "count": 79,
         "uniques": 45
+      }
+    },
+    "2026-12-02": {
+      "clones": {
+        "count": 43,
+        "uniques": 26
+      },
+      "last_collected_at": "2026-12-03T11:15:36Z",
+      "views": {
+        "count": 113,
+        "uniques": 50
       }
     }
   },
