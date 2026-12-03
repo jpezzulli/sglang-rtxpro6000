@@ -1217,10 +1217,45 @@ class MambaComponent(TreeComponent):
     def finalize_load_back(
         self, req: Optional[Req], prep: PrepareLoadBackResult, success: bool
     ) -> None:
-        # A called-off load-back returns the slot prepare allocated and clears req (the H->D copy never ran).
-        if not success and prep.allocated_mamba_slot is not None:
+        if success or req is None:
+            return
+        # A called-off load-back leaves the request on its device anchor (req.last_node)
+        # with that anchor's KV still reused, so the Mamba state must describe that same
+        # prefix. The device-only match validators stop a non-root match above a node
+        # without a device state, so this anchor either carries one or is the root (whose
+        # only device value is the empty Full list). When it carries one, keep it staged as
+        # the copy source: the deferred CoW an ordinary match already performs copies it
+        # into the slot alloc_for_extend allocates on the next admission, which prioritizes
+        # that copy over a clear. The destination prepare allocated here is always returned
+        # (below) so a scheduler retry never keeps an uninitialized slot pinned on a session
+        # request. The staged source survives until the forward consumes it: a temporary
+        # admission pin (inc_lock_ref) held across this call is followed, once the request
+        # is queued, by the request's own pin, and the match's MRU refresh on the deeper
+        # best match keeps the source off the eviction path.
+        anchor_is_node = isinstance(req.last_node, int)
+        anchor_state = (
+            self.tree_core.get_component_device_value(
+                req.last_node, self.component_type
+            )
+            if anchor_is_node
+            else None
+        )
+        if anchor_state is not None:
+            req.mamba_cow_src_index = anchor_state
+            req.mamba_needs_clear = False
+        else:
+            # Nothing to extend from and the H->D copy never ran: drop any source staged
+            # for a deeper prefix so a refused pass never queues a copy of the wrong prefix.
+            req.mamba_cow_src_index = None
+        if prep.allocated_mamba_slot is not None:
+            # Return the destination prepare allocated, even when an anchor source stayed
+            # staged above: alloc_for_extend re-allocates the copy target on the next pass.
             self.cache.req_to_token_pool.mamba_allocator.free(prep.allocated_mamba_slot)
             req.mamba_pool_idx = None
+        elif anchor_is_node and req.mamba_pool_idx is not None and anchor_state is None:
+            # A slot the request held before this pass at a tree anchor (root-matched)
+            # starts cleared; a session anchor (not a tree node) keeps its own state.
+            req.mamba_needs_clear = True
 
     def prepare_prefetch(
         self,
