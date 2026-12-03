@@ -347,7 +347,7 @@ fi
 launch_args=(serve \
   --model-path "$TARGET_MODEL" \
   --load-format safetensors \
-  --served-model-name pennyroyal \
+  --served-model-name "${SERVED_MODEL_NAME:-pennyroyal}" \
   --host 0.0.0.0 --port 8001 --tp "$TP_SIZE" \
   --dtype "$COMPUTE_DTYPE" --quantization modelopt_fp4 --kv-cache-dtype "$KV_DTYPE" \
   --mem-fraction-static 0.97 \

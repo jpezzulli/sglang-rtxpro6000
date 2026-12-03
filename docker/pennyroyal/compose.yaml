@@ -48,6 +48,14 @@ services:
       PENNY_MM_PREPROCESS_CACHE_DIR: ${PENNY_MM_PREPROCESS_CACHE_DIR:-}
       PENNY_MM_PREPROCESS_CACHE_SIZE_MB: ${PENNY_MM_PREPROCESS_CACHE_SIZE_MB:-}
       SGLANG_FORWARD_UNKNOWN_TOOLS: ${SGLANG_FORWARD_UNKNOWN_TOOLS:-true}
+      # Optional serving alias (#169, @partizanna): the model name the OpenAI
+      # endpoints report for this deployment. Empty keeps the maintained
+      # recipes' qualified pennyroyal; a name here is passed to the startup
+      # expansion as one argument, never eval'd. The disk tier keys entries by
+      # this name with '/' folded to '-', so a different normalized name reads
+      # a cold set inside the same storage root (CONFIGURATION.md records the
+      # rule); switching back finds the old entries again while retained.
+      SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-}
       # Optional launcher-level reasoning-effort default (unset keeps the
       # recipe's qualified medium; per-request reasoning_effort still wins).
       PENNY_REASONING_EFFORT: ${PENNY_REASONING_EFFORT:-}

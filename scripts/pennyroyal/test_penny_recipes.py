@@ -289,6 +289,68 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
                 self.assertNotIn("--speculative-token-map", text)
 
 
+class ServedModelAliasTest(unittest.TestCase):
+    """Issue #169 (@partizanna): the maintained NEXTN launchers serve an
+    operator's alias from one optional env value, and every default stays the
+    qualified name.
+
+    These pin the mechanism at the file level: one --served-model-name per
+    launch line, the qualified pennyroyal as the expansion's own default, the
+    quoted one-argument handoff, and the Compose/run.sh plumbing. The legacy
+    DFlash2 and 27B recipes are deliberately untouched and keep their pinned
+    name. This test checks only the source and plumbing; the running behaviour
+    (a launch that actually serves the alias and one that keeps the default) is
+    verified independently against the prebuilt-image fixture in
+    test/registered/unit/pennyroyal/test_prebuilt_container_launch.py.
+    """
+
+    LEGACY_LAUNCHERS = (
+        CONFIGS / "serve-flash-next-dflash2.sh",
+        CONFIGS / "serve-qwen38-27b-dflash2.sh",
+        LAUNCH / "config" / "start-flash-next-dflash2.sh",
+        LAUNCH / "config" / "start-27b-dflash2.sh",
+    )
+
+    def test_every_maintained_launcher_expands_the_alias_exactly_once(self):
+        for launcher in NEXT_LAUNCHERS:
+            with self.subTest(launcher=str(launcher)):
+                text = launcher.read_text()
+                self.assertEqual(text.count("--served-model-name"), 1, launcher)
+                self.assertIn(
+                    '--served-model-name "${SERVED_MODEL_NAME:-pennyroyal}"',
+                    text,
+                    launcher,
+                )
+
+    def test_the_legacy_recipes_keep_their_pinned_name(self):
+        # Out of scope for #169: no alias, and the shared expansion must not
+        # quietly make a retired recipe read a value nothing qualified there.
+        for launcher in self.LEGACY_LAUNCHERS:
+            with self.subTest(launcher=str(launcher)):
+                text = launcher.read_text()
+                self.assertIn("--served-model-name pennyroyal", text)
+                self.assertNotIn("SERVED_MODEL_NAME", text)
+
+    def test_the_container_routes_carry_the_alias_to_the_startup(self):
+        # Compose has no startup file to carry the setting, so it forwards the
+        # variable like the other runtime knobs...
+        compose = (ROOT / "docker" / "pennyroyal" / "compose.yaml").read_text()
+        self.assertIn("SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-}", compose)
+        # ...and the image entrypoint normalizes Compose's blank so it must
+        # behave exactly like an unset value: the qualified default.
+        entrypoint = (ROOT / "docker" / "pennyroyal" / "entrypoint.sh").read_text()
+        self.assertRegex(entrypoint, r"for optional in [^;]*SERVED_MODEL_NAME")
+        # The shipped run.sh forwards a caller-exported alias as one quoted -e
+        # pair (no eval, no splitting), and only when nonempty, so the default
+        # launch is unchanged; the generated run.sh copies this template.
+        run_sh = (LAUNCH / "run.sh").read_text()
+        self.assertIn(
+            'if [[ -n "${SERVED_MODEL_NAME:-}" ]]; then\n'
+            '  docker_args+=(-e "SERVED_MODEL_NAME=$SERVED_MODEL_NAME")',
+            run_sh,
+        )
+
+
 class ContainerDefaultsTest(unittest.TestCase):
     def test_the_default_image_targets_the_current_release(self):
         self.assertEqual(pc.DEFAULT_IMAGE, RELEASED_IMAGE)

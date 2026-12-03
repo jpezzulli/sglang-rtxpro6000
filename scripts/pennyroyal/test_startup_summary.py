@@ -451,6 +451,10 @@ class StartupSummaryTest(unittest.TestCase):
             "NIXL_CONFIG": "/configs/NIXL config [qualified].json",
             "CHAT_TEMPLATE": "/templates/chat template (tools).jinja",
             "IMAGE_PROCESSOR_BACKEND": "sglang",
+            # An ambient operator export must not rename the baseline the block
+            # comparison expects; the empty string resolves to the qualified
+            # default so the launch line stays unchanged.
+            "SERVED_MODEL_NAME": "",
             "TOKEN_MAP": "/maps/token map [FR Spec].npy",
             "ADAPTIVE_CONFIG": "/configs/adaptive policy [approved].json",
             # The launch width comes from the shared width selector, which the

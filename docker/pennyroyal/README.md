@@ -127,7 +127,7 @@ PENNY_MTP_POLICY=fixed-w4        # in config/start-flash-next.sh
 ```
 
 That is the one place a startup-script launch reads it, so `./configure-penny
---container` writes your answer there and `./run.sh` forwards nothing: a generated
+--container` writes your answer there and `./run.sh` forwards nothing for it: a generated
 folder launches the policy it was saved with, whatever shell it is started from.
 Running the image profile through Compose instead, where no startup script is
 involved, selects it with `PENNY_MTP_POLICY` in `.env` or in front of the command,
@@ -177,7 +177,12 @@ curl -fsS http://localhost:8001/v1/models
 ```
 
 Use the port configured in `run.sh` if you changed it. The OpenAI-compatible
-model name is `pennyroyal`. See the [API smoke check](../../RUN.md#smoke-through-the-normal-api)
+model name is `pennyroyal`. On the maintained `next`/`next-plain` native-MTP
+profiles the launch environment or the Compose environment can rename it with a
+`SERVED_MODEL_NAME` alias, which `run.sh` forwards when
+exported and `compose.yaml` always carries (see
+[CONFIGURATION.md](../../CONFIGURATION.md#models-paths-and-identity)). See the
+[API smoke check](../../RUN.md#smoke-through-the-normal-api)
 for a generation request.
 
 Stop with Ctrl-C. Edit your host settings and run the same command to start
