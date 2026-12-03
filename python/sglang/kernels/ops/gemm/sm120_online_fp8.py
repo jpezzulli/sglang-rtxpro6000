@@ -597,6 +597,17 @@ def rowwise_fp8_lm_head_logits(
         from sglang.srt.layers.quantization.w8a16_gemv import w8a16_gemv
 
         return w8a16_gemv(hidden_2d, weight, scale).reshape(*original_shape, columns)
+    # Local patch (2026-11-24, lever I): 17..64 rows (NEXTN verify / draft extend at bs 5..16) through
+    # an M-tiled W8A16 kernel instead of the 32-row kernel (17..32) or the chunked dequant + mm (> 32).
+    import os as _hc_os
+
+    if _hc_os.environ.get("QWEN_I_WIDE_LMHEAD", "0").lower() in ("1", "true", "yes", "on"):
+        from sglang.kernels.ops.gemm import hillclimb_wide_gemm as _hw
+
+        if _hw.supported(hidden_2d, weight, scale):
+            return _hw.w8a16_gemv_wide(hidden_2d, weight, scale, tag="I").reshape(
+                *original_shape, columns
+            )
     output = torch.empty(
         (rows, columns), dtype=torch.bfloat16, device=hidden_states.device
     )
