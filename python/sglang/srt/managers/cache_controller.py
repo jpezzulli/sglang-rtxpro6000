@@ -255,6 +255,12 @@ HICACHE_LOAD_POOL_USAGE_FRACTION = 0.9
 # write window dynamically into whatever load staging is not using.
 HICACHE_WRITE_STAGING_POOL_FRACTION = 0.2
 
+# Bound on waiting for the storage workers to stop. After the stop event a
+# worker finishes only the backend call it is inside (the queued work is
+# answered without touching the backend), so the bound covers one slow call,
+# not a queue.
+STORAGE_STOP_JOIN_S = 60.0
+
 
 class PrefetchOperation(StorageOperation):
     def __init__(
@@ -336,6 +342,15 @@ class HiCacheController:
 
         # Dedicated stop event for storage background threads (prefetch/backup).
         self.storage_stop_event = threading.Event()
+        # The storage workers this controller started: None until started and
+        # again once stopped. A controller without storage starts none.
+        self.prefetch_thread: Optional[threading.Thread] = None
+        self.prefetch_io_aux_thread: Optional[threading.Thread] = None
+        self.prefetch_sync_thread: Optional[threading.Thread] = None
+        self.backup_thread: Optional[threading.Thread] = None
+        # Workers that exited on an exception, by thread name (see
+        # _run_storage_worker); reset when the workers start.
+        self._storage_worker_failures: dict[str, str] = {}
 
         # Storage control queues, (re)created whenever the storage threads start.
         self.prefetch_buffer: Optional[Queue[PrefetchOperation]] = None
@@ -444,18 +459,6 @@ class HiCacheController:
         assert self.enable_storage
         assert not self.storage_stop_event.is_set()
 
-        self.prefetch_thread = threading.Thread(
-            target=self.prefetch_thread_func, daemon=True
-        )
-        self.prefetch_io_aux_thread = threading.Thread(
-            target=self.prefetch_io_aux_func, daemon=True
-        )
-        self.prefetch_sync_thread = threading.Thread(
-            target=self.prefetch_sync_thread_func, daemon=True
-        )
-        self.backup_thread = threading.Thread(
-            target=self.backup_thread_func, daemon=True
-        )
         self.prefetch_queue = Queue()
         self.backup_queue = Queue()
         self.prefetch_buffer = Queue()
@@ -464,11 +467,78 @@ class HiCacheController:
         self.ack_prefetch_queue = Queue()
         self.ack_backup_queue = Queue()
         self.host_mem_release_queue = Queue()
+        self._start_storage_worker_threads()
 
-        self.prefetch_thread.start()
-        self.prefetch_io_aux_thread.start()
-        self.prefetch_sync_thread.start()
-        self.backup_thread.start()
+    def _start_storage_worker_threads(self) -> None:
+        """Create and start the four storage workers; their queues must exist.
+        The IO worker starts before the sync thread, which reads its handle."""
+        self._storage_worker_failures = {}
+        self.prefetch_thread = self._start_storage_worker(
+            "hicache-prefetch", self.prefetch_thread_func
+        )
+        self.prefetch_io_aux_thread = self._start_storage_worker(
+            "hicache-prefetch-io", self.prefetch_io_aux_func
+        )
+        self.prefetch_sync_thread = self._start_storage_worker(
+            "hicache-prefetch-sync", self.prefetch_sync_thread_func
+        )
+        self.backup_thread = self._start_storage_worker(
+            "hicache-backup", self.backup_thread_func
+        )
+
+    def _start_storage_worker(self, name: str, target: Callable[[], None]):
+        thread = threading.Thread(
+            target=self._run_storage_worker, args=(name, target), name=name, daemon=True
+        )
+        thread.start()
+        return thread
+
+    def _run_storage_worker(self, name: str, target: Callable[[], None]) -> None:
+        """Run a worker loop. An exception that escapes it is recorded by
+        thread name, so dead_storage_workers() reports the death even while a
+        stop is pending, and re-raised: the worker is gone, the rank follows."""
+        try:
+            target()
+        except BaseException as exc:
+            self._storage_worker_failures[name] = repr(exc)
+            logger.exception("HiCache storage worker %s exited on an exception", name)
+            raise
+
+    def _storage_worker_threads(self) -> List[threading.Thread]:
+        """The storage workers started and not yet stopped (a handle that was
+        created but never started is not one)."""
+        return [
+            thread
+            for thread in (
+                self.prefetch_thread,
+                self.prefetch_io_aux_thread,
+                self.prefetch_sync_thread,
+                self.backup_thread,
+            )
+            if thread is not None and thread.ident is not None
+        ]
+
+    def dead_storage_workers(self) -> List[str]:
+        """Names of started workers that are gone and were not told to stop,
+        plus any worker that exited on an exception.
+
+        A worker leaves its loop only on an exception or on the stop event.
+        While the event is set a worker that finished did what it was asked:
+        a stop that hit its bound leaves the threads in the started set, and
+        the retried stop joins them. A worker that raised is dead either way
+        (_run_storage_worker records it), so a crash during a pending stop is
+        reported too."""
+        failed = list(self._storage_worker_failures)
+        if self.storage_stop_event.is_set():
+            return failed
+        exited = [t.name for t in self._storage_worker_threads() if not t.is_alive()]
+        return failed + [name for name in exited if name not in failed]
+
+    def _join_storage_threads(self, threads: List[threading.Thread]) -> None:
+        """Wait up to STORAGE_STOP_JOIN_S, in total, for the threads to exit."""
+        deadline = time.monotonic() + STORAGE_STOP_JOIN_S
+        for thread in threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def _stop_storage_threads(self):
         """Stop storage prefetch/backup threads and drain internal queues.
@@ -495,30 +565,34 @@ class HiCacheController:
         except Exception:
             pass
 
-        # Best-effort joins (threads are daemon, but join keeps state clean).
-        threads = []
-        if hasattr(self, "prefetch_thread"):
-            threads.append(self.prefetch_thread)
-        if hasattr(self, "backup_thread"):
-            threads.append(self.backup_thread)
-        if hasattr(self, "prefetch_io_aux_thread"):
-            threads.append(self.prefetch_io_aux_thread)
-        if hasattr(self, "prefetch_sync_thread"):
-            threads.append(self.prefetch_sync_thread)
+        # Bounded joins under one budget (threads are daemon, but join keeps
+        # state clean).
+        threads = self._storage_worker_threads()
+        self._join_storage_threads(threads)
 
-        for t in threads:
-            try:
-                t.join(timeout=10)
-            except Exception:
-                pass
-
-        alive = [t for t in threads if getattr(t, "is_alive", lambda: False)()]
+        alive = [t.name for t in threads if t.is_alive()]
         if alive:
             logger.error(
-                "Failed to stop HiCache storage threads cleanly: %s",
-                [getattr(t, "name", repr(t)) for t in alive],
+                "Failed to stop HiCache storage threads cleanly within %.0fs: %s",
+                STORAGE_STOP_JOIN_S,
+                alive,
             )
             raise RuntimeError("Failed to stop HiCache storage threads cleanly.")
+        if self._storage_worker_failures:
+            # The workers are joined, but one of them died: a flush fails the
+            # rank here, a detach returns the error and the next tick raises.
+            raise RuntimeError(
+                "HiCache storage worker thread(s) exited on an exception: "
+                + ", ".join(
+                    f"{name} ({error})"
+                    for name, error in self._storage_worker_failures.items()
+                )
+            )
+        # Stopped workers leave the started set: liveness is over started threads.
+        self.prefetch_thread = None
+        self.prefetch_io_aux_thread = None
+        self.prefetch_sync_thread = None
+        self.backup_thread = None
 
     def attach_storage_backend(
         self,
@@ -767,22 +841,7 @@ class HiCacheController:
         self.storage_stop_event.clear()
 
         if self.enable_storage:
-            self.prefetch_thread = threading.Thread(
-                target=self.prefetch_thread_func, daemon=True
-            )
-            self.prefetch_io_aux_thread = threading.Thread(
-                target=self.prefetch_io_aux_func, daemon=True
-            )
-            self.prefetch_sync_thread = threading.Thread(
-                target=self.prefetch_sync_thread_func, daemon=True
-            )
-            self.backup_thread = threading.Thread(
-                target=self.backup_thread_func, daemon=True
-            )
-            self.prefetch_thread.start()
-            self.prefetch_io_aux_thread.start()
-            self.prefetch_sync_thread.start()
-            self.backup_thread.start()
+            self._start_storage_worker_threads()
 
     def write(
         self,
@@ -1052,7 +1111,11 @@ class HiCacheController:
             # When an error is occurred, we should keep looping and produce the same number of
             # PrefetchAck as other ranks do, because prefetch_sync_thread (i.e. consumer of
             # prefetch_sync_queue) perform reduce on the results.  This is so tricky.
-            if all_success and operation.is_terminated():
+            # The stop event ends the backend reads the same way: the remaining
+            # acks still go out, carrying what completed.
+            if all_success and (
+                operation.is_terminated() or self.storage_stop_event.is_set()
+            ):
                 all_success = False
             if all_success:
                 batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
@@ -1100,13 +1163,31 @@ class HiCacheController:
         Here, "batch" means a single unit of L3 read, not a "batch" in model forward.
         """
         # Read from KV pool.
-        kv_hits = self.page_get_func(
-            operation, batch_hashes, batch_host_indices, extra_info
-        )
+        try:
+            kv_hits = self.page_get_func(
+                operation, batch_hashes, batch_host_indices, extra_info
+            )
+        except Exception:
+            # A recoverable backend failure settles this batch as a miss (the
+            # page_get_func contracts signal failure with a short count, a
+            # raise is the same outcome): the caller keeps the previously
+            # completed pages and publishes every remaining ordered ack, so
+            # the peers' reduces stay paired.
+            logger.exception(
+                "HiCache KV batch read raised for request %s; the batch "
+                "settles as a miss.",
+                operation.request_id,
+            )
+            kv_hits = 0
 
         # Read from KV-derived sidecar pools, if any.
         sidecar_hits: dict[str, int] = {}
         if len(kv_derived_transfers) > 0:
+            if self.storage_stop_event.is_set():
+                # A stop that landed during the KV read: no second backend
+                # call. The batch is not proved complete, and the loop's own
+                # stop check keeps publishing the ordered acks.
+                return 0
             current_kv_derived_transfers = [
                 PoolTransfer(
                     name=transfer.name,
@@ -1115,25 +1196,67 @@ class HiCacheController:
                 )
                 for transfer in kv_derived_transfers
             ]
-            sidecar_results = self.storage_backend.batch_get_v2(
-                current_kv_derived_transfers
-            )
+            try:
+                sidecar_results = self.storage_backend.batch_get_v2(
+                    current_kv_derived_transfers
+                )
+            except Exception:
+                # The KV-derived state is part of the checkpoint: without it
+                # no page of this batch is proved complete.
+                logger.exception(
+                    "HiCache KV-derived sidecar read raised for request %s; "
+                    "the batch settles as a miss.",
+                    operation.request_id,
+                )
+                return 0
             sidecar_hits = count_pool_hits(sidecar_results)
 
         # Clamp to minimal number of hits.
         return min([kv_hits, *sidecar_hits.values()])
 
+    def _prefetch_producers_alive(self) -> bool:
+        """Whether a thread other than the scheduler may still put operations
+        into prefetch_buffer. The base controller has no such producer; a
+        subclass with a command-relay thread overrides this."""
+        return False
+
+    def _io_thread_should_run(self) -> bool:
+        """The IO worker runs until the stop event is set AND nothing more can
+        arrive: the buffer is empty and no producer is alive (producer first,
+        so an operation put just before its exit is still taken)."""
+        if not self.storage_stop_event.is_set():
+            return True
+        return self._prefetch_producers_alive() or not self.prefetch_buffer.empty()
+
     def prefetch_io_aux_func(self):
         """
         Auxiliary function conducting IO operations for prefetching.
         """
-        while not self.storage_stop_event.is_set():
+        # After the stop event the queued operations are still taken, and the
+        # worker waits for any producer still alive, so every rank publishes
+        # the acks of the same lockstep-dispatched operations (_page_transfer
+        # issues no backend read once the event is set).
+        while self._io_thread_should_run():
             try:
                 operation = self.prefetch_buffer.get(block=True, timeout=1)
-                if operation is None:
-                    continue
+            except Empty:
+                continue
+            if operation is None:
+                continue
+            try:
                 self._page_transfer(operation)
-
+            except Exception:
+                # An exception escaping the transfer ends this worker; the
+                # tick's dead-worker check then fails the rank loudly. The
+                # finally below still publishes the completion ack, so the
+                # peers' sync threads see the same ack sequence.
+                logger.error(
+                    "HiCache prefetch transfer failed for request %s; the "
+                    "prefetch IO worker exits",
+                    operation.request_id,
+                )
+                raise
+            finally:
                 self.prefetch_sync_queue.put(
                     PrefetchAck(
                         rid=operation.request_id,
@@ -1141,8 +1264,6 @@ class HiCacheController:
                         operation=operation,
                     )
                 )
-            except Empty:
-                continue
 
     def prefetch_rate_limited(self) -> bool:
         """
@@ -1196,32 +1317,40 @@ class HiCacheController:
         while (not self.storage_stop_event.is_set()) or not self.prefetch_queue.empty():
             try:
                 operation = self.prefetch_queue.get(block=True, timeout=1)
-                if operation is None:
-                    continue
-                if operation.is_terminated():
+            except Empty:
+                continue
+            if operation is None:
+                continue
+            # Everything before the reduce is guarded: the peers are inside
+            # that collective, so a failure here answers with 0 hits and still
+            # joins it. After the stop event every queued query is answered
+            # as a miss without a backend call (MIN agrees on 0 even when a
+            # peer's worker queried before it saw the stop).
+            try:
+                if operation.is_terminated() or self.storage_stop_event.is_set():
                     hash_value, storage_hit_count = [], 0
                 else:
                     hash_value, storage_hit_count = self._storage_hit_query(operation)
-                storage_hit_count_tensor = torch.tensor(
-                    storage_hit_count, dtype=torch.int
+            except Exception:
+                logger.exception(
+                    "HiCache storage query failed for request %s",
+                    operation.request_id,
                 )
-                self._all_reduce(
-                    storage_hit_count_tensor,
-                    torch.distributed.ReduceOp.MIN,
-                    self.prefetch_hits_sync_groups,
-                )
-                storage_hit_count = storage_hit_count_tensor.item()
+                hash_value, storage_hit_count = [], 0
 
-                # Record the TP-synced hit count; the scheduler thread decides
-                # at drain time whether to revoke (below threshold) or allocate.
-                operation.hash_value = hash_value[
-                    : (storage_hit_count // self.page_size)
-                ]
-                operation.storage_hit_count = storage_hit_count
-                self.prefetch_hit_queue.put(operation)
+            storage_hit_count_tensor = torch.tensor(storage_hit_count, dtype=torch.int)
+            self._all_reduce(
+                storage_hit_count_tensor,
+                torch.distributed.ReduceOp.MIN,
+                self.prefetch_hits_sync_groups,
+            )
+            storage_hit_count = storage_hit_count_tensor.item()
 
-            except Empty:
-                continue
+            # Record the TP-synced hit count; the scheduler thread decides
+            # at drain time whether to revoke (below threshold) or allocate.
+            operation.hash_value = hash_value[: (storage_hit_count // self.page_size)]
+            operation.storage_hit_count = storage_hit_count
+            self.prefetch_hit_queue.put(operation)
 
     def write_storage(
         self,
@@ -1257,6 +1386,9 @@ class HiCacheController:
         # Backup batch by batch
         prefix_keys = operation.prefix_keys
         for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
+            if self.storage_stop_event.is_set():
+                # Stopping: no new backend writes; the ack carries what completed.
+                break
             batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
             batch_host_indices = operation.host_indices[
                 i * self.page_size : (i + len(batch_hashes)) * self.page_size
@@ -1264,7 +1396,21 @@ class HiCacheController:
             # Set one batch token, and record if success.
             # todo: allow partial success
             extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
-            success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
+            try:
+                success = self.page_set_func(
+                    batch_hashes, batch_host_indices, extra_info
+                )
+            except Exception:
+                # A recoverable backend failure (NIXL raises outside its
+                # False-return paths) settles like a failed batch: this
+                # worker survives and the ack carries the pages written so
+                # far, which the drain settles at the agreed prefix.
+                logger.exception(
+                    "Write page to storage raised for %d pages; the batch "
+                    "counts as failed.",
+                    len(batch_hashes),
+                )
+                success = False
             if not success:
                 logger.warning(
                     f"Write page to storage: {len(batch_hashes)} pages failed."
@@ -1292,9 +1438,20 @@ class HiCacheController:
             except Empty:
                 continue
 
+    def _sync_thread_should_run(self) -> bool:
+        """The sync thread reduces until the stop event is set AND this rank's
+        IO worker has exited with its acks consumed: an ack it still owes is
+        one the peers' sync threads reduce too. The liveness check comes
+        first, so an ack published just before the exit is still seen."""
+        if not self.storage_stop_event.is_set():
+            return True
+        io_thread = self.prefetch_io_aux_thread
+        io_alive = io_thread is not None and io_thread.is_alive()
+        return io_alive or not self.prefetch_sync_queue.empty()
+
     def prefetch_sync_thread_func(self):
         """Synchronize prefetch results across all PP and TP ranks."""
-        while not self.storage_stop_event.is_set():
+        while self._sync_thread_should_run():
             try:
                 ack = self.prefetch_sync_queue.get(block=True, timeout=1)
                 if ack is None:

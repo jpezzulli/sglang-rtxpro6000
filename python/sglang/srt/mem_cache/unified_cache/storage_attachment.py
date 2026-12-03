@@ -396,5 +396,8 @@ class StorageAttachment:
                 cache.dec_host_lock_ref(node_id, lock_params)
             except Exception:
                 logger.exception("Failed to release host lock for backup op %s", ack_id)
+        # No drain can settle these ops any more; a stale entry would make a
+        # later re-attach's ack of the same op id settle against a dead span.
+        cache._backup_requested_tokens.clear()
 
         cache.prefetch_loaded_tokens_by_reqid.clear()
