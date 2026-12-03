@@ -163,7 +163,7 @@ the target checkpoint; add `--startup config/start-flash-next-dflash2.sh`
 for the optional DFlash2 profile, which also needs its draft checkpoint:
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7'
+IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.8'
 ./run.sh --image "$IMAGE"
 ```
 

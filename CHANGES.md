@@ -1,5 +1,18 @@
 # Penny Royal release history
 
+## 3.1.8 — SWA admission fail-closed
+
+Published 2026-12-03 as `pennyroyal-v3.1.8` with image `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.8`.
+
+- Prefill admission charges the SWA host load-back (`req.swa_host_hit_length`) in the
+  chunked-resume and post-waiting-loop paths; allocator refusal re-gates the request
+  instead of raising `RuntimeError: Prefill out of memory` out of the scheduler and
+  restarting the server. New unit test
+  `test/registered/unit/managers/test_swa_admission_failclosed_est0dpbl.py`;
+  `test_prefill_adder.py` encodes the new contract.
+
+[Release notes](RELEASE_NOTES_3.1.8.md) · [Release record](release-3.1.8.json)
+
 ## 3.1.7 — Claude Code compatibility and multi-GPU Flash-Next startup
 
 Published November 19, 2026 as `pennyroyal-v3.1.7` with image `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7`.
