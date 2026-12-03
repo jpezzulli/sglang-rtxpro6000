@@ -104,7 +104,8 @@ class TestPrefillAdder(CustomTestCase):
         req.time_stats = SimpleNamespace(wait_queue_entry_time=wait_time)
         req.retracted_stain = False
         req.host_hit_length = 0
-        req.storage_hit_length = 0
+        req.swa_host_hit_length = 0  # real Req instance attr (schedule_batch.py:1050);
+        req.storage_hit_length = 0   # class-spec mocks omit instance attrs
         req.finished.return_value = False
         req.needs_host_load_back.return_value = False
         return req
@@ -515,14 +516,15 @@ class TestPrefillAdder(CustomTestCase):
         return adder, req
 
     def test_add_chunked_req_hybrid_swa_reserves_page_for_alloc_extend(self):
-        # alloc_extend needs extend_num_tokens + page_size per request. If the
-        # scheduler hands out all of rem_swa_tokens, alloc_extend cannot get its
-        # extra page and OOMs. With the fix, extend_input_len must cap at
-        # rem_swa_tokens - page_size so the page is reserved.
+        # est-0dpbl fail-closed gate: alloc_extend needs extend+page AND the
+        # chunk's own post-chunk window headroom stays reserved, so
+        # extend_input_len caps at rem_swa_tokens - reserved(0, new, hh) - page.
+        # (Pre-est-0dpbl this reserved only the page — the uncharged gate that
+        # admitted the 2026-10-27 / 2026-11-16 "Prefill out of memory" escapes.)
         PAGE_SIZE = 64
-        REM_SWA = 100
+        REM_SWA = 1024  # window mock is 128; max_new mock 128 -> reserved = 128+64
         adder, req = self._build_hybrid_swa_chunked_req(
-            page_size=PAGE_SIZE, rem_swa=REM_SWA
+            page_size=PAGE_SIZE, rem_swa=REM_SWA, extend_input_len=5000
         )
 
         result = adder.add_chunked_req(req)
@@ -531,8 +533,9 @@ class TestPrefillAdder(CustomTestCase):
         req.set_extend_range.assert_called_once()
         start, end = req.set_extend_range.call_args.args
         new_len = end - start
-        self.assertLessEqual(new_len + PAGE_SIZE, REM_SWA)
-        self.assertEqual(new_len, REM_SWA - PAGE_SIZE)
+        reserved = adder._swa_reserved_tokens(0, 128, req.swa_host_hit_length)
+        self.assertEqual(new_len, REM_SWA - reserved - PAGE_SIZE)
+        self.assertLessEqual(new_len + reserved + PAGE_SIZE, REM_SWA)
 
     def test_add_chunked_req_hybrid_swa_defers_when_swa_below_page(self):
         # When rem_swa_tokens <= page_size there is no room to serve even the

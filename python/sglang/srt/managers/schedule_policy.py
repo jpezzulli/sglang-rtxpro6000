@@ -1033,7 +1033,14 @@ class PrefillAdder:
                 # alloc_extend needs extend_num_tokens + page_size per request,
                 # so reserve one page here to avoid OOM
                 _rem_tokens = min(
-                    _rem_tokens, int(self.rem_swa_tokens) - self.page_size
+                    _rem_tokens,
+                    int(self.rem_swa_tokens)
+                    - self._swa_reserved_tokens(
+                        0,
+                        self._swa_new_tokens(req),
+                        req.swa_host_hit_length,
+                    )
+                    - self.page_size,
                 )
             # The chunked_req must be added to the list; otherwise, it will cause a memory leak.
             # Therefore, in certain cases where _rem_tokens <= 0, it should be replaced with rem_chunk_tokens.
