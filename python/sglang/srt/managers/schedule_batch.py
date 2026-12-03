@@ -3355,6 +3355,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
         self.sampling_info.filter_batch(keep_indices, keep_indices_device)
+        # SamplingBatchInfo.filter_batch slices min_ps but, unlike create,
+        # cannot tell the host bool from the filtered tensor, so
+        # need_min_p_sampling stays latched true (merge_batch only ORs it). Once
+        # the last nonzero-min_p request leaves a mixed batch, the native NEXTN
+        # verify would run a full-vocab min_p mask/renorm on all-zero requests
+        # until the batch drains. Recompute it from the surviving requests'
+        # host-side params (CPU only, no reduction, no other sampler flags).
+        if self.sampling_info.need_min_p_sampling:
+            self.sampling_info.need_min_p_sampling = any(
+                req.sampling_params.min_p > 0 for req in self.reqs
+            )
         if self.spec_info:
             self.spec_info.filter_batch(
                 new_indices=keep_indices_device,
