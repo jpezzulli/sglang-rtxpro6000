@@ -3600,7 +3600,8 @@ class Scheduler(
         # est-xilm4 TAIL re-gate (cross-req leg): cross-request host load-backs run
         # in the waiting loop above and shrink the live SWA pool after the chunk gate
         # already passed; re-check the planned chunk against live rem_swa before the
-        # queue purge, so an unpark keeps the req in waiting_queue (no stranding).
+        # queue purge, and on unpark hand the req back to waiting_queue (ownership
+        # is preserved in both resume states; see the requeue note below).
         # Bindings: is_hybrid_swa scheduler.py:571; page_size :462; chunked_prefill_size
         # :1216; swa_available_size allocator + swa_evictable_size tree cache (same
         # access pair as schedule_policy.py:676-677). Precedence: chunk-gate own-charge
@@ -3618,15 +3619,25 @@ class Scheduler(
             # it was never added to can_run_list and may carry no planned
             # extend_range — the re-gate must leave it parked, not crash.
             if _allowed <= 0:
-                # unpark-to-waiting: the req is still in waiting_queue (purge below
-                # has not run; it was only gate-added to can_run_list), reset park
-                # contract, drop from this pass's batch, clear chunked_req.
+                # unpark-to-waiting: reset the park contract, drop from this
+                # pass's batch, and hand ownership back. The req is in
+                # waiting_queue only when it was admitted from the waiting loop
+                # this same pass; on a mid-chunk resume it left the queue at
+                # first-chunk admission, so removal without requeue strands it
+                # (maintainer review 2026-12-03). Re-append when absent; the
+                # append lands before the purge below and the req is no longer
+                # in can_run_set, so it survives the purge. Re-admission goes
+                # through the waiting loop's add_one_req chunk branch, which
+                # re-takes the prefix lock (_req_inc_lock_ref) like a fresh
+                # admission.
                 if self.chunked_req in adder.can_run_list:
                     self.chunked_req.set_extend_range(
                         len(self.chunked_req.prefix_indices),
                         len(self.chunked_req.prefix_indices),
                     )
                     adder.can_run_list.remove(self.chunked_req)
+                    if self.chunked_req not in self.waiting_queue:
+                        self.waiting_queue.append(self.chunked_req)
                     self.chunked_req = None
             else:
                 _er = self.chunked_req.extend_range

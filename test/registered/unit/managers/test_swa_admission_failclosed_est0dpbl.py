@@ -31,7 +31,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import Range, Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import InitLoadBackParams
@@ -330,11 +330,60 @@ class TestTailRegate(_Base):
         can_run = self._run_raw(s, rb)
         self.assertEqual(self.allocator.swa_available_size(), PAGE)
         # Tail allowed = (64 - 64) // 64 * 64 = 0 -> UNPARK: chunked req dropped
-        # from this pass, chunked_req cleared, plan reset. Bare: batch builds with
-        # a 4,096 chunk against 64 live slots (the field crash shape).
+        # from this pass, ownership handed back to waiting_queue, chunked_req
+        # cleared, plan reset. Bare: batch builds with a 4,096 chunk against 64
+        # live slots (the field crash shape).
         self.assertIsNone(can_run)
         self.assertIsNone(s.chunked_req)
         self.assertEqual(chunked.extend_range.start, chunked.extend_range.end)
+        # Ownership (maintainer review 2026-12-03): the resume pass had purged the
+        # req from waiting_queue at first-chunk admission, so the unpark must
+        # re-queue it — the req is queued exactly once, and no copy rides in the
+        # dropped batch list.
+        self.assertEqual(s.waiting_queue.count(chunked), 1)
+
+    def test_tail_unpark_req_resumes_when_swa_capacity_returns(self):
+        # Regression per maintainer review 2026-12-03: "add a regression that
+        # verifies the request resumes after SWA capacity is available again".
+        # Pass 1 parks via the tail re-gate (the drain's load-back lands every
+        # SWA slot but one page). Pass 2 releases the drain's KV and re-runs the
+        # real scheduler method on the SAME state: the requeued req must be
+        # re-admitted from waiting_queue through the waiting loop's chunk branch,
+        # resuming as the chunked_req with a planned chunk.
+        chunked = _make_chunked_req(swa_host_hit=0)
+        drain = _make_drain_req(host_hit=self.SWA_TOTAL - PAGE, swa_host_hit=2048)
+        s = self._scheduler(chunked, [drain])
+        rb = ScheduleBatch(reqs=[])
+        self.assertIsNone(self._run_raw(s, rb))
+        self.assertIsNone(s.chunked_req)
+        self.assertEqual(s.waiting_queue.count(chunked), 1)
+        # Resume state as the scheduler keeps it: earlier chunks' KV is
+        # device-resident (prefix carried on the req; the resume pass calls
+        # init_next_round_input() with no tree cache, so the prefix stands).
+        # 12,288-token prompt, 4,096 prefilled — the pending tail exceeds one
+        # chunk, so re-admission must take the chunk branch (fixture full pool
+        # is 32,768; a zero-prefix 209k re-admission would legitimately
+        # NO_TOKEN on the full gate).
+        prefix = 4096
+        chunked.prefix_indices = torch.zeros(prefix, dtype=torch.int64)
+        chunked.full_untruncated_fill_ids = array("q", range(12288))
+        chunked.origin_input_ids = array("q", range(12288))
+        # Capacity returns: the drain's batch releases its KV (allocator-level
+        # reset — the same accounting transition a real batch release walks).
+        self.allocator.clear()
+        self.assertEqual(self.allocator.swa_available_size(), self.SWA_TOTAL)
+        s.waiting_queue = [chunked]
+        can_run2 = self._run_raw(s, ScheduleBatch(reqs=[]))
+        self.assertIsNotNone(can_run2)
+        self.assertEqual(can_run2, [chunked])
+        self.assertIs(s.chunked_req, chunked)
+        # The fixture's radix tree holds no copy of the earlier chunks' KV (a
+        # real resume re-matches the stashed prefix), so the chunk branch
+        # re-plans from offset 0 — the resumption itself is the claim: the
+        # parked req is out of waiting_queue, back in the batch, with a live
+        # planned chunk.
+        self.assertGreater(chunked.extend_range.length, 0)
+        self.assertEqual(s.waiting_queue, [])  # ownership now with the scheduler
 
     def test_tail_guards_parked_chunk_with_room(self):
         # Field C-own through the real method: hunk A parks while the live pool
