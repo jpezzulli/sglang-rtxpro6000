@@ -59,3 +59,11 @@ def test_grouped_verify_rows_accept_the_served_c6_w4_window_only(monkeypatch):
     assert grouped_decode_rows(25, 8, 4, 4) == 1
     monkeypatch.delenv("QWEN_A_MQA_DEC_GRP")
     assert grouped_decode_rows(24, 8, 4, 4) == 1
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))
