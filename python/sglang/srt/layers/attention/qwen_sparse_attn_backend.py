@@ -411,6 +411,12 @@ class QwenSparseAttnBackend(AttentionBackend):
             Tuple[int, int, torch.dtype, torch.device],
             Tuple[torch.Tensor, torch.Tensor],
         ] = {}
+        # Scratch handed to CUDA graph capture, keyed by packed-K data_ptr: the
+        # graphs keep raw pointers to it after a larger eager batch replaces the
+        # live pair in _fa2_scratch, so the backend must hold it alive.
+        self._fa2_graph_scratch: Dict[
+            int, Tuple[torch.Tensor, torch.Tensor]
+        ] = {}
         self._qsa_prefill_compressed_scratch: Dict[
             Tuple[int, int, torch.dtype, torch.device], torch.Tensor
         ] = {}
@@ -1224,7 +1230,23 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "QSA backend requires a ModelRunner to initialize CUDA graph state"
             )
         self._cuda_graph_max_tokens = max_num_tokens
-        max_blocks = math.ceil(self.max_context_len / self.compress_ratio)
+        # Size the captured page table to the physical req_to_token row, not the
+        # configured context: a speculative step can read past the logical
+        # context up to the row's real width, and both page-table writers clamp
+        # against the row's full-page-strided starts (ceiling of the row width),
+        # so a table built from the narrower configured context would silently
+        # drop the trailing pages. self.max_context_len stays the logical
+        # configured value for the rest of the backend. Falls back to it when no
+        # pool table is present.
+        req_to_token = getattr(
+            self.req_to_token_pool, "req_to_token", self.req_to_token
+        )
+        row_width_tokens = (
+            req_to_token.shape[1]
+            if req_to_token is not None
+            else self.max_context_len
+        )
+        max_blocks = math.ceil(row_width_tokens / self.compress_ratio)
         max_pages = max(
             1,
             math.ceil(max_blocks / self.token_to_kv_pool.qsa_compressed_page_size),
@@ -1629,7 +1651,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Page-table entries are full-KV page ids from the token-slot rows.
         page_table = metadata.graph_compressed_page_table
         max_pages = page_table.shape[1]
-        row_width_pages = self.req_to_token.shape[1] // full_page
+        # Count page starts inside the allocated row with a ceiling so the last
+        # in-row start in a trailing partial page is written (matches the graph
+        # kernel's row_width_pages); the [: num_pages*full_page : full_page] read
+        # clamps at the row width, so the tail past it is never touched.
+        row_width = self.req_to_token.shape[1]
+        row_width_pages = -(-row_width // full_page)
         num_pages = min(max_pages, row_width_pages)
         table = (
             self.req_to_token[req_indices, : num_pages * full_page : full_page].long()
@@ -1945,6 +1972,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
+        in_graph: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         key = (num_kv_heads, head_dim, dtype, device)
         buffers = self._fa2_scratch.get(key)
@@ -1957,6 +1985,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 torch.zeros(shape, dtype=dtype, device=device),
             )
             self._fa2_scratch[key] = buffers
+        if in_graph:
+            # Retain the pair a graph is capturing so a later eager growth that
+            # replaces the live scratch does not free the memory the graph baked
+            # an address into. Keyed by packed-K data_ptr (unique per live pair).
+            self._fa2_graph_scratch[buffers[0].data_ptr()] = buffers
         return buffers[0][:capacity], buffers[1][:capacity]
 
     def _get_qsa_prefill_compressed_scratch(
@@ -2053,6 +2086,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer.shape[2],
             k_buffer.dtype,
             k_buffer.device,
+            in_graph=metadata.is_cuda_graph,
         )
         qwen_sparse_kv_extraction_compact_triton(
             k_buffer,
@@ -2178,6 +2212,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer.shape[2],
             k_buffer.dtype,
             k_buffer.device,
+            in_graph=metadata.is_cuda_graph,
         )
         qwen_sparse_kv_extraction_compact_triton(
             k_buffer,

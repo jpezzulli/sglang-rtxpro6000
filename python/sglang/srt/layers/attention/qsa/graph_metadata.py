@@ -228,7 +228,14 @@ def _qsa_graph_row_metadata_kernel(
     # compressed slots as page_id * (FULL_PAGE // RATIO) + block_in_page.
     table_row = page_table_ptr + row.to(tl.int64) * max_pages
     offs = tl.arange(0, PAGE_BLOCK)
-    row_width_pages = req_to_token_row_stride // FULL_PAGE
+    # Page starts are the row columns at offsets 0, FULL_PAGE, 2*FULL_PAGE, ...
+    # that fall inside the allocated row. A row whose width is not a full-page
+    # multiple still has one real start in its trailing partial page (the last
+    # in-row column), so count them with a ceiling, not a floor: (stride-1)//FP
+    # is the highest in-row page index, i.e. ceil(stride/FP) starts. The largest
+    # load offset stays (page_limit-1)*FULL_PAGE < stride, so the tail past the
+    # row width is still masked out (both launches leave it sentinel).
+    row_width_pages = (req_to_token_row_stride + FULL_PAGE - 1) // FULL_PAGE
     # Entries at or past the row's own width are masked out in both launches.
     page_limit = tl.minimum(max_pages, row_width_pages)
     if PAGE_PARALLEL:

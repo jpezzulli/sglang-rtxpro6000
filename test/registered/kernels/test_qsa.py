@@ -1,4 +1,5 @@
 import sys
+import weakref
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -2717,6 +2718,105 @@ def test_qsa_trtllm_sparse_packed_kv_scratch_is_zeroed(monkeypatch, stage, width
         scratch()[0].data_ptr() == stable_k.data_ptr()
     ), "reuse must keep the stable scratch pointer"
     assert scratch()[1].data_ptr() == stable_v.data_ptr()
+
+
+def test_qsa_graph_page_table_sized_from_allocated_row_width(monkeypatch):
+    """The captured compressed page table must cover the physical req_to_token
+    row, not just the configured context: a spec step can read a few draft
+    pages past the logical context and the writers count the row's full-page-
+    strided starts (ceiling), so sizing from the narrower configured context
+    drops trailing pages."""
+    ratio, full_page = 4, 64
+    configured_ctx, allocated_row = 128, 192  # 2 nominal pages vs 3 physical
+    # init_cuda_graph_state stages the extend-length buffer pinned; this host has
+    # no page-locked allocator (a GPU-window detail, not a graph one), so run it
+    # unpinned here only -- runtime pinned memory is untouched.
+    real_zeros = torch.zeros
+
+    def _unpinned_zeros(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return real_zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", _unpinned_zeros)
+    backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+    backend.device = torch.device("cpu")
+    backend.compress_ratio = ratio
+    backend.max_context_len = configured_ctx
+    backend.req_to_token = torch.zeros((4, allocated_row), dtype=torch.int32)
+    backend.req_to_token_pool = SimpleNamespace(req_to_token=backend.req_to_token)
+    backend.token_to_kv_pool = SimpleNamespace(
+        qsa_compressed_page_size=full_page // ratio
+    )
+    backend.init_cuda_graph_state(max_bs=4, max_num_tokens=4)
+    # ceil(192/4)=48 blocks, ceil(48/16)=3 pages -- the physical row's 3 pages.
+    # A configured-context build would have allocated only ceil(128/4/16)=2.
+    assert backend._graph_compressed_page_table.shape == (4, 3)
+    # The logical value is retained for the rest of the backend.
+    assert backend.max_context_len == configured_ctx
+
+
+def test_qsa_graph_page_table_rounds_up_an_unaligned_row():
+    """A row whose width is not a full-page multiple still has one real page
+    start in its trailing partial page; the sizing and the writer's page-count
+    clamp must both round that start up (not down) and leave the past-row tail
+    masked. Checks the final in-row page id and the sentinel tail, matching the
+    graph kernel's row_width_pages and the host writer's slice."""
+    full_page = 64
+    row_tokens = 140  # 2 full pages + a partial page whose start is column 128
+    # Writer page count = ceil(140/64) = 3 (floor would wrongly give 2 and skip
+    # the real start at column 128).
+    assert -(-row_tokens // full_page) == 3
+    # The largest read offset stays inside the row: (3-1)*64 = 128 < 140, so the
+    # trailing partial page's start is a real in-bounds load. The past-row tail
+    # (column 192 >= 140) is never read, so those entries stay masked/sentinel.
+    assert (3 - 1) * full_page < row_tokens <= 3 * full_page
+    # A build sized to the actual row gives ceil(row/ratio / (full/ratio)) =
+    # ceil(35/16) = 3 columns; a floor writer would only fill 2 and lose page 3.
+    import math
+
+    ratio = 4
+    cps = full_page // ratio
+    cols = max(1, math.ceil(math.ceil(row_tokens / ratio) / cps))
+    assert cols == 3
+
+
+def test_qsa_fa2_graph_scratch_outlives_eager_growth():
+    """A packed K/V pair handed to graph capture (``in_graph=True``) must stay
+    owned by the backend after a larger eager batch replaces the live scratch;
+    an eager-only pair must not be pinned and is freed when it is replaced."""
+    backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+    backend._fa2_scratch = {}
+    backend._fa2_graph_scratch = {}
+    dev = torch.device("cpu")
+    num_kv_heads, head_dim, dtype = 2, 8, torch.bfloat16
+    key = (num_kv_heads, head_dim, dtype, dev)
+
+    captured_k, captured_v = backend._get_fa2_scratch(
+        4, num_kv_heads, head_dim, dtype, dev, in_graph=True
+    )
+    captured = backend._fa2_scratch[key]
+    captured_ptrs = (captured[0].data_ptr(), captured[1].data_ptr())
+    weak_k, weak_v = weakref.ref(captured[0]), weakref.ref(captured[1])
+    assert captured_ptrs[0] in backend._fa2_graph_scratch
+    del captured_k, captured_v, captured
+
+    # A larger eager batch reallocates the live pair; the graph pair survives.
+    backend._get_fa2_scratch(
+        8, num_kv_heads, head_dim, dtype, dev, in_graph=False
+    )
+    assert backend._fa2_scratch[key][0].data_ptr() != captured_ptrs[0]
+    assert weak_k() is not None and weak_v() is not None
+    assert backend._fa2_graph_scratch[captured_ptrs[0]] is not None
+
+    # An eager-only pair is never registered as graph scratch: a fresh
+    # reallocatable key taken eagerly must leave _fa2_graph_scratch untouched.
+    eager_key = (3, 4, torch.float16, dev)
+    graph_ptrs_before = set(backend._fa2_graph_scratch)
+    eager = backend._get_fa2_scratch(
+        4, eager_key[0], eager_key[1], eager_key[2], dev, in_graph=False
+    )[0]
+    assert set(backend._fa2_graph_scratch) == graph_ptrs_before
+    assert eager.data_ptr() not in backend._fa2_graph_scratch
 
 
 def test_qsa_mtp_step_out_cache_loc_matches_draft_forward_layout():

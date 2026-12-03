@@ -81,16 +81,18 @@ def _buffers(rows, max_pages, device):
     }
 
 
-def _inputs(rows, max_pages, num_requests=8, device="cpu", seed=1234, row_pages=None):
+def _inputs(rows, max_pages, num_requests=8, device="cpu", seed=1234, row_pages=None, row_tokens=None):
     """Draft-loop-shaped row set: one request per row, long growing contexts.
 
     The kernel reads ``req_to_token[req, seq_len - 1]`` unmasked, so the fixture
     keeps every length inside the row's own width. ``row_pages`` lets a case make
     the request row narrower than the graph page table, which is what leaves
-    table entries unmasked-out (and still sentinel) at the tail.
+    table entries unmasked-out (and still sentinel) at the tail. ``row_tokens``
+    instead sets an arbitrary (possibly not full-page-multiple) row width, which
+    is what exercises the last in-row page start in a trailing partial page.
     """
     generator = torch.Generator(device="cpu").manual_seed(seed)
-    stride = (row_pages or max_pages) * FULL_PAGE
+    stride = row_tokens if row_tokens is not None else (row_pages or max_pages) * FULL_PAGE
     req_to_token = torch.randint(
         0,
         1 << 20,
@@ -169,7 +171,7 @@ def _reference(seq, req, req_to_token, max_pages, num_groups, page_block):
             dim=1,
         ).to(torch.int32),
     }
-    limit = min(max_pages, stride // FULL_PAGE)
+    limit = min(max_pages, -(-stride // FULL_PAGE))  # ceiling: last in-row start too
     page_ids = torch.full((rows, max_pages), SENTINEL, dtype=torch.int64)
     # The kernel reads the FULL_PAGE-strided columns of the request row: the
     # first slot of each page is that page's id.
@@ -344,11 +346,11 @@ class TestKernelParity(unittest.TestCase):
     """Flag on vs off must be bit-identical on every output buffer."""
 
     def _compare(
-        self, rows, max_pages, num_groups, page_block=None, device=None, row_pages=None
+        self, rows, max_pages, num_groups, page_block=None, device=None, row_pages=None, row_tokens=None
     ):
         device = device or _device()
         seq, req, req_to_token = _inputs(
-            rows, max_pages, device=device, row_pages=row_pages
+            rows, max_pages, device=device, row_pages=row_pages, row_tokens=row_tokens
         )
         self.assertLess(
             int(seq.max()) - 1,
@@ -433,6 +435,21 @@ class TestKernelParity(unittest.TestCase):
             "entries past the request row are not written by either launch",
         )
         self.assertTrue(torch.all(serial["page_table"][:, :130] != SENTINEL))
+
+    def test_bit_exact_on_an_unaligned_row_width(self):
+        # A 140-token row (2 full pages + a partial page starting at column 128)
+        # must write its third, trailing in-row page start (a ceiling, not a
+        # floor) and keep the past-row tail masked, identically flag on/off.
+        serial = self._compare(4, 16, num_groups=W4_GROUPS, row_tokens=140)
+        # ceil(140/64) == 3 page starts; column index 2 is the last in-row start.
+        self.assertTrue(
+            torch.all(serial["page_table"][:, 3:] == SENTINEL),
+            "starts at/after the row width stay masked in both launches",
+        )
+        self.assertFalse(
+            torch.all(serial["page_table"][:, 2] == SENTINEL),
+            "the trailing partial page's real start (column 128) must be written",
+        )
 
 
 class TestKernelMatchesReference(unittest.TestCase):
