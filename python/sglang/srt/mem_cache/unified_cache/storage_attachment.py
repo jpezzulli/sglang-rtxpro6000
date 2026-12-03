@@ -401,3 +401,4 @@ class StorageAttachment:
         cache._backup_requested_tokens.clear()
 
         cache.prefetch_loaded_tokens_by_reqid.clear()
+        cache.prefetch_loaded_storage_start_by_reqid.clear()
