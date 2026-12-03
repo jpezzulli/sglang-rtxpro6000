@@ -2875,8 +2875,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 + ", ".join(dead)
             )
 
-    def check_hicache_events(self) -> None:
-        """Called per scheduler step to poll async HiCache events."""
+    def check_hicache_events(self) -> bool:
+        """Poll async HiCache events; return True when a device-to-host backup completed."""
         if self.enable_storage and self.cache_controller is not None:
             self._raise_if_storage_workers_died()
         # Reap the previous round's PP-sync sends before issuing new ones.
@@ -2936,6 +2936,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 storage_metrics = StorageMetrics()
             storage_metrics.prefetch_stats = self.prefetch_outcome_stats_snapshot()
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
+        # Already synchronized across ranks; a completed backup can free device
+        # slots so admission should reconsider even with an unchanged decode batch.
+        return write_finish_count > 0
 
     def ready_to_load_host_cache(self) -> int:
         """Notify the cache controller to start the KV cache loading."""
