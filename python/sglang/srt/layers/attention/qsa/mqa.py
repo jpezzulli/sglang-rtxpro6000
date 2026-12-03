@@ -5,12 +5,20 @@ kernels: the per-head weight input and all unrelated feature branches are
 removed. Torch implementations are kept as the only fallback and reference.
 """
 
+import logging
 import math
+import os
 from typing import Optional
 
 import torch
 
 from sglang.srt.utils.common import get_device_core_count
+
+logger = logging.getLogger(__name__)
+
+# Verify rows one grouped MQA launch scores against one shared compressed-key
+# tile: the four contiguous rows of a single target-verify window.
+QSA_MQA_GROUP_ROWS = 4
 
 try:
     import flashinfer.comm  # noqa: F401
@@ -361,6 +369,170 @@ if HAS_TILELANG:
 
         return kernel
 
+    @tilelang.jit(
+        pass_configs={
+            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+            tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
+        }
+    )
+    def _tilelang_qsa_mqa_decode_grouped_kernel(
+        heads_in: int = 8,
+        score_heads: int = 4,
+        group_rows: int = 4,
+        head_dim: int = 128,
+        page_size: int = 64,
+        groups_per_cta: int = 1,
+        num_stages: int = 3,
+        threads: int = 128,
+    ):
+        # Grouped decode MQA: `group_rows` verify rows of ONE request share one
+        # 64-key compressed-key tile, so the tile is read from HBM once per
+        # window instead of once per row (4x less compressed-KV traffic on the
+        # W4 verify shape).
+        #
+        # Ported from the Lesilva qwen38-flashnext-nvfp4-kv donor commit
+        # a6ff917cb6f17001920a925e04e9214d8ab28abd (lever A0), which adapts
+        # sgl-project/sglang#46631 to SM120's compressed page geometry (16 keys
+        # at 4:1 on a 64-token full page). #46631's 64-total-row floor is NOT
+        # inherited: the screened shape is 6 requests x 4 verify rows = 24 rows.
+        #
+        # Page mapping is the per-row kernel's, unchanged: key n of a group is
+        # PageTable[row, n // page_size] * page_size + n % page_size, and a group
+        # of GROUP keys walks table columns [group * sub_pages,
+        # group * sub_pages + sub_pages). At a group boundary that is the NEXT
+        # sub_pages columns of the same row, i.e. the request's next pages, so a
+        # window that crosses into a new compressed page reads the page that row
+        # would have read anyway. Every row of a request carries the same page
+        # ids -- both metadata builders derive the table from the request's
+        # page-aligned token-slot row, never from the row's own length -- so
+        # reading them off the group's LAST row is safe, and that row also has
+        # the group's longest context (verify rows grow with the window), so its
+        # table is valid at every column any sibling row can reach.
+        #
+        # Padding stays inert: a sub-page is only copied when its first key is
+        # below the group's max length, and a key is only stored when it is below
+        # that row's own length, so graph-padded rows (compressed length 0) write
+        # nothing and every column the kernel skips keeps the caller's -inf.
+        GROUP = 64
+        assert GROUP % page_size == 0, page_size
+        assert (group_rows * score_heads) % 8 == 0, group_rows * score_heads
+        sub_pages = GROUP // page_size
+        total_q_cols = group_rows * score_heads
+
+        num_groups = T.dynamic("num_groups")
+        pages = T.dynamic("pages")
+        max_pages = T.dynamic("max_pages")
+        max_model_len = T.dynamic("max_model_len")
+
+        @T.prim_func
+        def kernel(
+            Q: T.Tensor([num_groups * group_rows, heads_in, head_dim], T.bfloat16),  # type: ignore
+            KCache: T.Tensor([pages, page_size, 1, head_dim], T.bfloat16),  # type: ignore
+            PageTable: T.Tensor([num_groups * group_rows, max_pages], T.int32),  # type: ignore
+            ContextLens: T.Tensor([num_groups * group_rows], T.int32),  # type: ignore
+            Logits: T.Tensor([num_groups * group_rows, max_model_len], T.float32),  # type: ignore
+            Scale: T.float32,
+        ):
+            with T.Kernel(
+                num_groups,
+                T.ceildiv(T.ceildiv(max_pages, sub_pages), groups_per_cta),
+                threads=threads,
+            ) as (bx, group_block):
+                q_shared = T.alloc_shared([total_q_cols, head_dim], T.bfloat16)
+                k_shared = T.alloc_shared([GROUP, head_dim], T.bfloat16)
+                scores = T.alloc_fragment([GROUP, total_q_cols], T.float32)
+                scores_3d = T.reshape(scores, (GROUP, group_rows, score_heads))
+                reduced = T.alloc_fragment([GROUP, group_rows], T.float32)
+
+                row_base = bx * group_rows
+                # Read Q in place: the decode prep already padded the head axis
+                # to a multiple of 8, and the zero heads would only add exact
+                # zeros to the weight-free sum, so score the real heads alone.
+                for r in T.serial(group_rows):
+                    T.copy(
+                        Q[row_base + r, 0:score_heads, :],
+                        q_shared[r * score_heads : (r + 1) * score_heads, :],
+                    )
+
+                max_ctx = T.alloc_var(T.int32)
+                max_ctx = 0
+                for r in T.serial(group_rows):
+                    max_ctx = T.max(max_ctx, ContextLens[row_base + r])
+
+                pt_row = row_base + group_rows - 1
+                for gi in T.Pipelined(groups_per_cta, num_stages=num_stages):
+                    group = group_block * groups_per_cta + gi
+                    if group * GROUP < max_ctx:
+                        for sp in range(sub_pages):
+                            if (group * sub_pages + sp) * page_size < max_ctx:
+                                T.copy(
+                                    KCache[
+                                        PageTable[pt_row, group * sub_pages + sp],
+                                        :,
+                                        0,
+                                        :,
+                                    ],
+                                    k_shared[sp * page_size : (sp + 1) * page_size, :],
+                                )
+                        T.gemm(
+                            k_shared,
+                            q_shared,
+                            scores,
+                            transpose_B=True,
+                            clear_accum=True,
+                            policy=T.GemmWarpPolicy.FullCol,
+                        )
+                        for token, r, h in T.Parallel(GROUP, group_rows, score_heads):
+                            scores_3d[token, r, h] = T.max(scores_3d[token, r, h], 0.0)
+                        T.reduce_sum(scores_3d, reduced, dim=-1, clear=True)
+                        for token, r in T.Parallel(GROUP, group_rows):
+                            position = group * GROUP + token
+                            if position < ContextLens[row_base + r]:
+                                Logits[row_base + r, position] = (
+                                    reduced[token, r] / Scale
+                                )
+
+        return kernel
+
+
+def _mqa_decode_grouped_enabled() -> bool:
+    """Donor lever A0 gate (``QWEN_A_MQA_DEC_GRP=1``); off keeps today's path.
+
+    A private screening lever rather than a supported setting: the grouped
+    scorer stays a candidate until the W4 verify parity and serving screens land
+    on it, and the everyday service must not change by accident.
+    """
+    return os.environ.get("QWEN_A_MQA_DEC_GRP", "0").lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def grouped_decode_rows(rows: int, heads_in: int, score_heads: int, group_rows: int) -> int:
+    """The verify-group width the grouped scorer can serve, or 1 for per-row.
+
+    Pure host arithmetic on shapes (no tensor, no device read), so the dispatch
+    and every refusal branch are checkable without a GPU. The shared Q width is
+    the MMA's N dimension and must stay a multiple of 8, the batch must be a
+    whole number of groups since one group is one request's verify window, and
+    only the real (pre-padding) index heads are scored. The served FP8-KV
+    profile -- four index heads, zero-padded to 8 by the decode prep, W4 --
+    qualifies; any other shape takes the per-row kernel unchanged.
+    """
+    if not _mqa_decode_grouped_enabled():
+        return 1
+    if group_rows != QSA_MQA_GROUP_ROWS or score_heads != QSA_MQA_GROUP_ROWS:
+        return 1
+    if heads_in < score_heads or rows == 0 or rows % group_rows:
+        return 1
+    return group_rows
+
+
+_MQA_DECODE_GROUPED_LOGGED = False
+
 
 def tilelang_qsa_mqa_prefill(
     q: torch.Tensor,
@@ -549,8 +721,18 @@ def tilelang_qsa_mqa_decode(
     context_lens: torch.Tensor,
     max_model_len: int,
     score_scale: Optional[float] = None,
+    group_rows: int = 1,
+    score_heads: Optional[int] = None,
 ) -> torch.Tensor:
-    """Validated TileLang paged decode kernel with weights removed."""
+    """Validated TileLang paged decode kernel with weights removed.
+
+    ``group_rows``/``score_heads`` opt into the grouped scorer: ``group_rows``
+    contiguous rows of ONE request share one compressed-key tile, and
+    ``score_heads`` is how many leading query heads are real (the decode prep
+    zero-pads the head axis to a multiple of 8). Both default to the per-row
+    path, and any geometry the grouped kernel cannot prove eligible falls back
+    to it, so an unfamiliar shape costs no correctness -- only the old traffic.
+    """
 
     if not HAS_TILELANG:
         raise RuntimeError("TileLang is unavailable")
@@ -561,6 +743,8 @@ def tilelang_qsa_mqa_decode(
             "TileLang QSA decode requires a compressed page size of "
             f"8/16/32/64 (64-row GEMM sub-page packing), got {page_size}"
         )
+    real_heads = int(q.shape[1]) if score_heads is None else int(score_heads)
+    group_rows = grouped_decode_rows(q.shape[0], int(q.shape[1]), real_heads, group_rows)
     logits = torch.full(
         (q.shape[0], max_model_len),
         -float("inf"),
@@ -568,6 +752,39 @@ def tilelang_qsa_mqa_decode(
         device=q.device,
     )
     if not q.shape[0] or not max_model_len:
+        return logits
+    if group_rows > 1:
+        # Zero-copy: the grouped tile scores the real heads straight out of the
+        # prep's padded Q, so no zero-head concat and no unsqueeze here. The
+        # -inf fill above is the whole masking contract -- the kernel writes only
+        # each row's own live keys, so every skipped column stays masked.
+        global _MQA_DECODE_GROUPED_LOGGED
+        if not _MQA_DECODE_GROUPED_LOGGED:
+            _MQA_DECODE_GROUPED_LOGGED = True
+            logger.info(
+                "QSA grouped decode MQA active: rows=%d heads_in=%d score_heads=%d "
+                "page_size=%d groups=%d",
+                q.shape[0],
+                q.shape[1],
+                real_heads,
+                page_size,
+                q.shape[0] // group_rows,
+            )
+        head_dim = int(q.shape[2])
+        _tilelang_qsa_mqa_decode_grouped_kernel(
+            heads_in=int(q.shape[1]),
+            score_heads=real_heads,
+            group_rows=group_rows,
+            head_dim=head_dim,
+            page_size=page_size,
+        )(
+            q.to(torch.bfloat16).contiguous(),
+            k_cache.to(torch.bfloat16).contiguous(),
+            page_table.to(device=q.device, dtype=torch.int32).contiguous(),
+            context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
+            logits,
+            float(score_scale or math.sqrt(head_dim)),
+        )
         return logits
     # The validated MMA layout requires N (the Q-head dimension) to be a
     # multiple of eight. Zero-padding preserves the weight-free head sum.
@@ -614,11 +831,21 @@ def qsa_mqa_decode(
     context_lens: torch.Tensor,
     max_model_len: int,
     score_scale: Optional[float] = None,
+    group_rows: int = 1,
+    score_heads: Optional[int] = None,
 ) -> torch.Tensor:
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_decode(
-            q, k_cache, page_table, context_lens, max_model_len, score_scale
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            score_scale,
+            group_rows=group_rows,
+            score_heads=score_heads,
         )
+    # The torch reference scores one row at a time and ignores the grouping hint.
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale
     )
@@ -626,6 +853,8 @@ def qsa_mqa_decode(
 
 __all__ = [
     "HAS_TILELANG",
+    "QSA_MQA_GROUP_ROWS",
+    "grouped_decode_rows",
     "qsa_mqa_decode",
     "qsa_mqa_prefill",
     "qsa_mqa_prefill_relative",

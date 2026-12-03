@@ -20,6 +20,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
 )
 from sglang.srt.layers.attention.qsa.mqa import (
     HAS_TILELANG,
+    QSA_MQA_GROUP_ROWS,
     qsa_mqa_decode,
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
@@ -28,6 +29,7 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils import MultiPlatformOp
+from sglang.srt.speculative.ragged_verify import resolve_ragged_verify_layout
 
 # Bound the dominant FP32 [query_rows, compressed_keys] prefill workspace.
 # Top-k is row-independent, so large scheduler chunks can be scored in smaller
@@ -43,6 +45,31 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)
+
+
+def _grouped_verify_rows(is_target_verify: bool, forward_batch, rows: int) -> int:
+    """Contiguous verify rows of one request that grouped MQA scoring may share.
+
+    Returns ``QSA_MQA_GROUP_ROWS`` only for a uniform W4 target-verify window, the
+    one layout whose rows are provably one request's four growing rows: the graph
+    layout kernel and ``_speculative_row_to_request`` both fill a target-verify
+    batch as ``[request, draft]`` with a fixed width, so a row block of four lands
+    inside one request and shares one compressed page table. Ordinary decode (one
+    row per request), draft-extend (ragged per-request widths), a tree (topk > 1)
+    and a ragged verify layout all keep the per-row scorer, which needs none of
+    that. The width and the tree fan-out are host-side spec fields, so this never
+    reads a device tensor and never syncs a decode step.
+    """
+    if not is_target_verify or rows == 0 or rows % QSA_MQA_GROUP_ROWS:
+        return 1
+    spec_info = getattr(forward_batch, "spec_info", None)
+    if spec_info is None or resolve_ragged_verify_layout(forward_batch) is not None:
+        return 1
+    if int(getattr(spec_info, "topk", 1) or 1) != 1:
+        return 1
+    if int(getattr(spec_info, "draft_token_num", 0) or 0) != QSA_MQA_GROUP_ROWS:
+        return 1
+    return QSA_MQA_GROUP_ROWS
 
 
 def _prefill_max_row_keys(indexer_metadata, forward_batch) -> Optional[int]:
@@ -692,6 +719,7 @@ class QSAIndexer(MultiPlatformOp):
         max_model_len: int,
         query_positions: torch.Tensor,
         sequence_lengths: torch.Tensor,
+        group_rows: int = 1,
     ) -> torch.Tensor:
         logits = qsa_mqa_decode(
             q,
@@ -699,6 +727,8 @@ class QSAIndexer(MultiPlatformOp):
             compressed_page_table,
             compressed_lengths,
             max_model_len,
+            group_rows=group_rows,
+            score_heads=self.index_n_heads,
         )
         if logits.is_cuda and self.block_topk == 512:
             # Decode rows start at zero, so lengths are the compressed lengths
@@ -840,6 +870,7 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len,
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
+                _grouped_verify_rows(is_target_verify, forward_batch, q.shape[0]),
             )
 
         if getattr(indexer_metadata, "prefill_all_visible", False):
