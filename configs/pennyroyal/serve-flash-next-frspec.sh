@@ -274,6 +274,13 @@ launch_args=(serve \
   --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype "$MAMBA_SSM_DTYPE" \
   --max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE" --gdn-mtp-cache-mode none \
   --linear-attn-decode-backend flashinfer --linear-attn-prefill-backend flashinfer \
+  # Penny Royal 3.2 is Flash-Next only, so this recipe names the SM120 NVFP4
+  # CuTe-DSL MoE runner directly rather than leaving it to auto-resolution:
+  # trtllm-gen MoE kernels are SM100-only and this is the backend the pinned
+  # FlashInfer qualifies for SM120. The matched same-version CUTLASS control is
+  # the same recipe with SGLANG_EXE pointing at a wrapper that appends
+  # --moe-runner-backend flashinfer_cutlass, on its own NIXL root.
+  --moe-runner-backend flashinfer_sm12x_nvfp4 \
   --mamba-track-interval "$MAMBA_TRACK_INTERVAL" \
   --enable-hierarchical-cache --hicache-size "$HICACHE_SIZE_GB" --hicache-host-memory-mode cache \
   --hicache-write-policy write_through --hicache-io-backend kernel \

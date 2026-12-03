@@ -108,6 +108,7 @@ class MoeRunnerBackend(Enum):
     FLASHINFER_CUTLASS = "flashinfer_cutlass"
     FLASHINFER_MXFP4 = "flashinfer_mxfp4"
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
+    FLASHINFER_SM12X_NVFP4 = "flashinfer_sm12x_nvfp4"
     CUTLASS = "cutlass"
     MARLIN = "marlin"
     HUMMING = "humming"
@@ -152,6 +153,12 @@ class MoeRunnerBackend(Enum):
 
     def is_flashinfer_cutedsl(self):
         return self == MoeRunnerBackend.FLASHINFER_CUTEDSL
+
+    def is_flashinfer_sm12x_nvfp4(self):
+        # The CuTe-DSL NVFP4 experts FlashInfer added for SM120/SM121; named
+        # after that backend's own key, and separate from flashinfer_cutlass so
+        # the CUTLASS kernel stays reachable as an explicit control.
+        return self == MoeRunnerBackend.FLASHINFER_SM12X_NVFP4
 
     def is_flashinfer_mxfp4(self):
         return self == MoeRunnerBackend.FLASHINFER_MXFP4

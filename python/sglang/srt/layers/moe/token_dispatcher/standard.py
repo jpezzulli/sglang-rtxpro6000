@@ -135,7 +135,14 @@ class StandardDispatcher(BaseDispatcher):
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
     ) -> StandardDispatchOutput:
 
-        if should_use_flashinfer_cutlass_moe_fp4_allgather():
+        # The layer's own construction-time backend, not the ambient one: the
+        # FP4 all-gather feeds the CUTLASS kernel's pre-quantized dispatch, which
+        # flashinfer_sm12x_nvfp4 cannot consume (it quantizes BF16 itself), and
+        # adaptive NEXTN can capture a target forward under the draft's backend.
+        if (
+            self.enable_flashinfer_cutlass_moe
+            and should_use_flashinfer_cutlass_moe_fp4_allgather()
+        ):
             # all-gather fp4 hidden states
             if (
                 fp4_quantize_flashinfer is None
@@ -247,7 +254,12 @@ class StandardDispatcher(BaseDispatcher):
 
     def combine(self, combine_input: StandardCombineInput) -> torch.Tensor:
         (hidden_states,) = combine_input
-        if should_use_flashinfer_cutlass_moe_fp4_allgather():
+        # Must match dispatch above: one route's FP4 all-gather, the other's
+        # reduce-scatter, so the same layer-local condition decides both.
+        if (
+            self.enable_flashinfer_cutlass_moe
+            and should_use_flashinfer_cutlass_moe_fp4_allgather()
+        ):
             hidden_states, global_hidden_states = (
                 get_local_dp_buffer(get_tp_group()),
                 hidden_states,
