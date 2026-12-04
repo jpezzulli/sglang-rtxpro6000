@@ -1,11 +1,12 @@
 # Penny Royal 3.2
 
-*Public release candidate. A candidate image build is in progress ([Actions
+*Public release candidate. The candidate image is built and smoke-tested ([Actions
 run 47239652586](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/47239652586),
 build source `f51946489275`, distinct from the native qualification source
-`8e3106c31d12`); stable publication — the immutable release tag and the verified
-image digest — is still pending. The latest published release remains
-[3.1.7](RELEASE_NOTES_3.1.7.md).*
+`8e3106c31d12`), verified at the index digest recorded in the [release
+record](release-3.2.json). Stable publication — the immutable release tag and the
+`v3.2.0` registry promotion — is still pending, so the latest published release
+remains [3.1.7](RELEASE_NOTES_3.1.7.md).*
 
 ## One maintained model
 
@@ -73,6 +74,8 @@ RTX PRO 6000s, report a `TP_SIZE=2` start, graph capture and served request in
 
 ## Updating
 
-When published, use the launch files from the `pennyroyal-v3.2.0` tag with the
-`ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0` image.
+Until the release is cut, pull the candidate by the verified digest in the
+[release record](release-3.2.json). When published, use the launch files from the
+`pennyroyal-v3.2.0` tag with the `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0`
+image.
 [Container guide](docker/pennyroyal/README.md).

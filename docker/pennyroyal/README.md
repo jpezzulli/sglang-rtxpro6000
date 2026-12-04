@@ -54,6 +54,10 @@ is copied out of the image and no image rebuild is needed.
 
 Download the launch files for the published image. Use the same release for
 `RELEASE_REF` and the image tag. [3.2 release record](../../release-3.2.json)
+The `pennyroyal-v3.2.0` tag is cut at publication: the smoke-tested 3.2 candidate
+exists only at the image digest in that record, so until the release cut the
+latest published launch files and image are `pennyroyal-v3.1.7` /
+`ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7`.
 
 ```bash
 RELEASE_REF='pennyroyal-v3.2.0'
@@ -156,9 +160,11 @@ requested there by name instead of ignoring it.
 
 ## Start and verify
 
-Run from your launch-file folder, using the image tag from the release.
-The default startup is the maintained native-MTP profile, which needs only
-the target checkpoint; add `--startup config/start-flash-next-dflash2.sh`
+Run from your launch-file folder, using the image tag from the release. The 3.2
+tag is not published yet (see Get the launch files above); the examples below
+show the publication tag. The default startup is the maintained native-MTP
+profile, which needs only the target checkpoint; add
+`--startup config/start-flash-next-dflash2.sh`
 for the optional DFlash2 profile, which also needs its draft checkpoint:
 
 ```bash

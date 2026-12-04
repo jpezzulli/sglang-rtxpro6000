@@ -30,7 +30,9 @@ automatic KV sizing, a FlashInfer SM12x NVFP4 target on the TP1 FR-Spec path
 across six concurrent requests** ([full results](RESULTS.md#penny-royal-32-december-3-2026)).
 **27B and every DFlash2 profile are deprecated:** still selectable and saved
 selections preserved, but no new tuning and serving not re-qualified on this
-candidate, and **TP2 awaits community confirmation**.
+candidate, and **TP2 awaits community confirmation**. The candidate image is
+built and smoke-tested; its digest and the publication state are in the
+[release record](release-3.2.json).
 [Release notes](RELEASE_NOTES_3.2.md) · [change history](CHANGES.md).
 
 **Staying on 3.1.x?** [3.1.7](RELEASE_NOTES_3.1.7.md) (2026-11-19) is the latest

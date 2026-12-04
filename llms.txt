@@ -24,10 +24,12 @@ WSL2 gets an explicit TP1 `expandable_segments:False` allocator override. The
 direct tensor-update HTTP endpoint `/update_weights_from_tensor` was removed
 (the `from_disk`/`from_distributed`/`from_ipc` routes are unchanged). A new
 version does not change an already-running server. This is a public candidate:
-a candidate image build is in progress (Actions run 47239652586, build source
-f51946489275, distinct from the native qualification source 8e3106c31d12), and
-stable publication — the release tag and verified image digest — is still
-pending. On one RTX PRO 6000 TP1
+the candidate image is built and smoke-tested (Actions run 47239652586, build
+source f51946489275, distinct from the native qualification source 8e3106c31d12)
+at the verified index digest in release-3.2.json, and stable publication — the
+immutable release tag and the v3.2.0 registry promotion — is still pending, so
+the latest published downloads stay at 3.1.7 until the release cut. On one RTX
+PRO 6000 TP1
 (adaptive/xhigh, wide/grouped, 32 GB HiCache, source 8e3106c31d12) native decode
 mean/peak measured 217.58/356.23 at C1 and 676.31/824.89 aggregate at C6; detail
 is in RESULTS.md and release-3.2.json. In the detailed qualification record one
@@ -247,7 +249,7 @@ actual answer grading on the qualified sources; extended or repetitive
 reasoning is not penalized and `ask_user` is a valid tool choice. Recorded
 deviations are listed with the measurements.
 
-- [3.2 release notes](RELEASE_NOTES_3.2.md) · [machine-readable record](release-3.2.json): public release candidate — maintained Flash-Next native NEXTN only, 27B and DFlash2 deprecated (selectable, serving not re-qualified), faster FastSafetensors checkpoint startup on the two native NEXTN paths, a FlashInfer SM12x NVFP4 target on the TP1 FR-Spec path (plain/TP2 fallback use CUTLASS), native NEXTN `min_p` (aiueo52, #47), per-request device/host/FILE cache-tier reporting and HiCache/NIXL recovery/admission, container metrics (PR #181, Ray Chang/@CJRChang) with the wide/grouped QSA path credited to Lesilva, optional served-model-name env (issue #169), explicit WSL2 TP1 allocator override, and the `/update_weights_from_tensor` HTTP endpoint removed as a compatibility change. Candidate image build in progress (Actions run 47239652586, build source f51946489275, distinct from qualification source 8e3106c31d12); stable publication/digest pending; Dec 3 native measurements in RESULTS.md; 3.2 TP2 awaits community confirmation; one C5 concurrent-reasoning case failed on idempotency (official 35/100 after cap).
+- [3.2 release notes](RELEASE_NOTES_3.2.md) · [machine-readable record](release-3.2.json): public release candidate — maintained Flash-Next native NEXTN only, 27B and DFlash2 deprecated (selectable, serving not re-qualified), faster FastSafetensors checkpoint startup on the two native NEXTN paths, a FlashInfer SM12x NVFP4 target on the TP1 FR-Spec path (plain/TP2 fallback use CUTLASS), native NEXTN `min_p` (aiueo52, #47), per-request device/host/FILE cache-tier reporting and HiCache/NIXL recovery/admission, container metrics (PR #181, Ray Chang/@CJRChang) with the wide/grouped QSA path credited to Lesilva, optional served-model-name env (issue #169), explicit WSL2 TP1 allocator override, and the `/update_weights_from_tensor` HTTP endpoint removed as a compatibility change. Candidate image built and smoke-tested at the verified index digest (Actions run 47239652586, build source f51946489275, distinct from qualification source 8e3106c31d12); the tag and v3.2.0 promotion are still pending; Dec 3 native measurements in RESULTS.md; 3.2 TP2 awaits community confirmation; one C5 concurrent-reasoning case failed on idempotency (official 35/100 after cap).
 - [3.1.7 release notes](https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/pennyroyal-main-sm120-final/RELEASE_NOTES_3.1.7.md): Anthropic thinking.display="updates" acceptance and the Flash-Next multi-GPU expandable-segments default; published November 19. Dual-GPU validation is tracked in issue #161.
 - [3.1.7 machine-readable release record](https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/pennyroyal-main-sm120-final/release-3.1.7.json): candidate source identity and tree, the two fixes with their upstream lineage, CPU and TP1 serving checks, and the published image digest.
 - [3.1.6 release notes](https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/pennyroyal-main-sm120-final/RELEASE_NOTES_3.1.6.md): per-request QSA prefill scoring, the shared image preprocessing cache as a launcher setting, the hybrid prefetch guard; published 2026-11-06 with the verified v3.1.6 image promoted without rebuilding.
