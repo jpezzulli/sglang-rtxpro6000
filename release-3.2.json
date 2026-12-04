@@ -5,7 +5,7 @@
     "is_draft": true,
     "publication_approved": false,
     "published": false,
-    "container": "Candidate image built and smoke-tested; the verified index digest is in source.image. Stable publication is still held — no v3.2.0 registry promotion and no immutable release tag — so latest published downloads stay 3.1.7 until the release cut. Artifact convention 3.2.0 / pennyroyal-v3.2.0 / v3.2.0."
+    "container": "Candidate image built and smoke-tested; the verified index digest is in source.image. Stable publication is still held for approval - no v3.2.0 registry promotion and no immutable release tag - so latest published downloads stay 3.1.7. Artifact convention 3.2.0 / pennyroyal-v3.2.0 / v3.2.0."
   },
   "source": {
     "previous_public_release": {
@@ -22,9 +22,9 @@
       "tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:build-f51946489275906880cb8dde2ba3587073f18f24",
       "stable_tag": null,
       "stable_tag_convention": "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0",
-      "stable_tag_note": "Not pushed yet. The v3.2.0 name is the publication convention, promoted from this verified digest without a rebuild; no SHA or promotion date is assumed here.",
+      "stable_tag_note": "Not pushed yet. v3.2.0 is the artifact convention; any promotion of this digest and the immutable tag stay with John's publication approval, and no SHA or date is assumed here.",
       "build_source": "f51946489275906880cb8dde2ba3587073f18f24",
-      "build_source_note": "The image build source is distinct from the accepted native qualification source 8e3106c31d127c2422882853988fdfbb046cce8f.",
+      "build_source_note": "The image build source is distinct from the accepted native qualification source 8e3106c31d127c2422882853988fdfbb046cce8f. The lint cleanup on the later contributor-check ancestry moves only Python formatting, import order, one string-quoted return annotation and a packaging script's executable bit, plus tests and docs, so this SHA stays the exact tested image source.",
       "build_run": 47239652586,
       "build_status": "success",
       "build_run_url": "https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/47239652586",
@@ -109,9 +109,8 @@
       "pulled_by": "the OCI index digest in source.image (linux/amd64 manifest sha256:045842f05b70650d9aebc429f766cb4f5aba4b16a91e132e24433366af84c572)",
       "identity_checks": "The image OCI revision label names the build source above and the container reports the real Penny Royal 3.2.0 version; both were read from the pulled image, not from the build log.",
       "package_checks": "The image's own packaging gate passed on this source: 233 baseline manifest entries on Python 3.12.13 linux-x86_64, with the NIXL POSIX plugin reporting FILE and DRAM support. Runtime versions read back from the pulled image: FastSafetensors 0.5.0, FlashInfer 0.7.5.post1, CuTe DSL 4.8.0 (the pin set of the candidate image source).",
-      "serving_smoke": "On one RTX PRO 6000, default native NEXTN FR-Spec recipe, tiered width policy, medium reasoning, 32 GB HiCache: the locally built image from the same source and the hosted image at the digest above each reached READY, produced a streamed generation, and returned both parallel tool calls as correct JSON with distinct call IDs. No wider pass is claimed: the restored local native launch outside these two image checks is separate operator state, not an image result.",
-      "scope": "Serving smokes only, on the two images named above. These checks say nothing about performance or quality and add no measurement; the Dec 3 rows above stay tied to the native qualification source 8e3106c31d127c2422882853988fdfbb046cce8f, and TP2 is not covered.",
-      "not_claimed": "No tag, no promotion, no publication, and no claim that every launch on the operator host passed: the local native launch restored after these checks returned one of the two parallel tool calls on its first response and both on an identical retry. That is operator-host detail, not an image result."
+      "serving_smoke": "On one RTX PRO 6000, default native NEXTN FR-Spec recipe, tiered width policy, medium reasoning, 32 GB HiCache, the two candidate images - the local build from this source and the hosted image at the digest above - each reached READY, produced a streamed generation, and returned both parallel tool calls as correct JSON with distinct call IDs.",
+      "scope": "Serving smokes of these two images only. No performance or quality suite is claimed or added here; the Dec 3 rows stay tied to the native qualification source 8e3106c31d127c2422882853988fdfbb046cce8f, and TP2 is not covered."
     },
     "tp2": "3.2 TP2 awaits community confirmation on the maintained profile; report a TP_SIZE=2 start, graph capture and served request in #161."
   },

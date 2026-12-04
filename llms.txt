@@ -28,8 +28,7 @@ the candidate image is built and smoke-tested (Actions run 47239652586, build
 source f51946489275, distinct from the native qualification source 8e3106c31d12)
 at the verified index digest in release-3.2.json, and stable publication — the
 immutable release tag and the v3.2.0 registry promotion — is still pending, so
-the latest published downloads stay at 3.1.7 until the release cut. On one RTX
-PRO 6000 TP1
+the latest published downloads stay at 3.1.7. On one RTX PRO 6000 TP1
 (adaptive/xhigh, wide/grouped, 32 GB HiCache, source 8e3106c31d12) native decode
 mean/peak measured 217.58/356.23 at C1 and 676.31/824.89 aggregate at C6; detail
 is in RESULTS.md and release-3.2.json. In the detailed qualification record one
