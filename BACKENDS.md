@@ -1,170 +1,53 @@
-# SGLang Blackwell SM120 backends for Qwen3.8
+# Flash-Next backends on RTX PRO 6000
 
-These tables map the SGLang backends resolved for Qwen3.8-27B/DFlash2 and
-Qwen3.8 Flash-Next on NVIDIA RTX PRO 6000 Blackwell (SM120). Startup/runtime
-logs and source dispatch establish the active implementation. “Explicit” means
-the launcher selects a phase-specific backend; “source” means Pennyroyal adds
-the dispatch path.
-
-## v2.5.0 optional Flash-Next paths
-
-The default Flash-Next backend resolution remains the v2.4.1 layout described
-below. The accepted online-FP8 path is now selected automatically for eligible
-Flash-Next SM120 launches, and one bounded placement option remains opt-in:
-
-| Option | Resolved implementation | What remains unchanged |
-|---|---|---|
-| Online FP8 (automatic; private override `SGLANG_SM120_ONLINE_MXFP8=false/true`) | Eligible otherwise-unquantized transformer projections, HyperConnection mix and `lm_head` use row-wise weight-only FP8 with one FP32 scale per output row, plus the accepted low-row W8A16/GDN-fusion kernels within their contracts. | Checkpoint NVFP4 experts and routers, PLE, QSA, BF16 GDN/convolution state, FP8 KV, native NEXTN and FR-Spec mapping/scale alignment. QSA and GDN state formats stay unchanged. |
-| `PENNY_PLE_BACKEND=nvme` | The attributed SSD Stream reader and existing PLE graph adapter stage rows from a prepared immutable local-NVMe table. | PLE values and precision, hash calculation, QSA, native MTP, attention, MoE and recurrent-state backends. RAM PLE remains the default. |
-
-Online FP8 engages automatically on exact SM120 with recognized Flash-Next
-modules; unsupported automatic configurations keep their original paths, while
-explicit requests for them fail at startup. NVMe PLE changes table
-placement while keeping the existing PLE values and math. Its plugin loads only
-when selected.
-See [FP8.md](FP8.md) and [NVME-PLE.md](NVME-PLE.md).
-
-## v2.3 FR-Spec
-
-A 65,536-row BF16 draft head proposes tokens through SGLang's native-MTP
-FR-Spec path. Draft IDs are mapped back to full target IDs before
-verification. Target vocabulary and acceptance policy are unchanged.
-
-The attention, GDN, MoE, and verification backends below remain in use.
-The 27B/DFlash2 launcher is unchanged. Source credit and map identity are
-listed in [PROVENANCE.md](PROVENANCE.md#v23-fr-spec-provenance).
-
-v2.4.0 keeps those backend selections. It reduces QSA prefill preparation,
-corrects short-extend bounds, removes unnecessary softmax-router allocation,
-and waits for GPU input dependencies before routing reads. The dense 27B model
-uses its own attention and feed-forward paths.
+Penny Royal 3.2 serves Qwen3.8 Flash-Next NVFP4 with its native NEXTN prediction head. The target and the prediction head use different expert weights and kernels. The table shows what each launch selects on SM120.
 
 ## Qwen3.8 Flash-Next
 
-| Component or phase | Resolved implementation | Selection | Change / evidence |
+| Recipe | Target MoE | Native NEXTN MoE | Proposal vocabulary |
 |---|---|---|---|
-| Target GDN decode | `FlashInferGDNKernel` | Explicit | BF16 launcher override; startup dispatcher table |
-| Native-MTP draft decode | `FlashInferGDNKernel` | Explicit/shared dispatch | BF16 launcher override; draft graph capture |
-| Target GDN prefill | `FlashInferGDNKernel` | Explicit | 64K/490K exact tests |
-| Native-MTP draft extend | `FlashInferGDNKernel` | Explicit/shared dispatch | Native-MTP graph capture |
-| Active target MTP verification | FlashInfer WY output-only | Source | `280825c3e2`, PR #30967 adaptation; state-parity suite |
-| Ordinary/tree state-writing verification | `TritonGDNKernel` | Preserved fallback | SM120 FlashInfer full-state gate remains in place |
-| Accepted-state recovery | FlashInfer WY output-only | Source | `280825c3e2`; recovery graphs BS 1-4 |
-| QSA sparse prefill | Triton sparse GQA | Model path | `95da38fb3b` unit-scale FP8 tile fix; long prefill |
-| QSA sparse decode on SM120 | FlashInfer QSA wrapper resolving to XQA | Source/wrapper dispatch | `c1da0eef56`; direct backend probe and live decode |
-| QSA top-k | `sgl-kernel` | Automatic | Startup args and live decode |
-| QSA MTP index sharing | Enabled | Model path | Startup log and shared-index tests |
-| Target MoE | FlashInfer CUTLASS | Automatic | SM120 modelopt-FP4 resolution in startup log |
-| Native-MTP MoE | FlashInfer CUTLASS | Automatic | resolved speculative MoE backend |
-| HyperConnection Mix | persistent Triton Mix | Automatic fallback | FlashInfer/CuTe path remains SM100-only |
-| Online-FP8 projections (automatic when eligible) | Row-wise FP8 dense, HC mix and output head plus the accepted low-row kernels | Automatic on exact-SM120 Flash-Next; saved true/false is a private override | real-kernel numerics, changed-input graph replay and live decode |
-| HyperConnection Combine | fused SGLang CUDA | Model path | imported Qwen4 kernel tests |
-| Multimodal attention | `triton_attn` | Automatic | vision qualification |
-| Sampling | FlashInfer | Automatic | startup args |
-| Grammar | XGrammar | Automatic | startup args and tool suite |
-| HiCache transfer | NIXL POSIX | Explicit | restart restoration |
-| Persistent state | packed target/native-MTP KV, full GDN/PLE siblings, compressed QSA keys | Local integration | `516e42a2ee` through `7b5cfb728d` |
-| Optional PLE storage | attributed SSD Stream v0.2.0 reader with existing graph adapter | Explicit `PENNY_PLE_BACKEND=nvme` | full pool/graphs, long prefill, media/tools and NIXL restart restoration |
+| `next`, one GPU (default) | FlashInfer SM12x NVFP4, implemented in CuTe DSL | FlashInfer CUTLASS, BF16 routed experts | 65,536 FR-Spec IDs |
+| `next-plain`, one GPU | FlashInfer CUTLASS | FlashInfer CUTLASS, BF16 routed experts | Full vocabulary |
+| Two-GPU launch | CUTLASS supports sharded experts | FlashInfer CUTLASS | Selected by recipe |
 
-### How the SM120 gates were handled
+The December 3 qualification used the first row. Two-GPU startup, graph capture and serving await a 3.2 field report. The SM12x runner quantizes incoming activations and runs the target’s ModelOpt NVFP4 experts. The CUTLASS AOT module is also packaged for the paths that select it. [Launch selection](https://github.com/jpezzulli/sglang-rtxpro6000/blob/f51946489275906880cb8dde2ba3587073f18f24/configs/pennyroyal/qfn-execution.sh) · [Native results](RESULTS.md#penny-royal-32-december-3-2026) · [TP2 tracking](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
 
-1. **Launcher override.** Automatic linear-attention selection used an SM100
-   helper and did not choose FlashInfer on SM120. The installed FlashInfer
-   decode and prefill implementations already supported the required BF16
-   state. Narrow `--linear-attn-decode-backend flashinfer` and
-   `--linear-attn-prefill-backend flashinfer` overrides selected only those
-   phases. Long prefill, decode, and exact needles qualified them.
+## Attention and speculative verification
 
-2. **Narrow source enablement.** RecoverSSM needed WY output-only state output
-   and accepted-state recovery in `gdn_mtp_cache_mode=none`. FlashInfer 0.6.17
-   already shipped the `sm_120a` kernel; SGLang did not route SM120 into it.
-   Commit `280825c3e2` opens only this output/recovery path and preserves Qwen4
-   PLE accepted-state commit ordering. Direct SM120 tests cover every accepted
-   length for four draft tokens, batch sizes 1-4, mixed acceptance, positions
-   63/64/65, `extra_buffer`, continuation, simulated restore/retraction, and
-   mutable CUDA-graph replay.
+| Phase | Backend and work |
+|---|---|
+| Qwen sparse attention (QSA) prefill | Triton sparse grouped-query attention. Chunked prefill uses the packed path when a prefix is present. |
+| QSA decode and verification | Triton gathers the selected KV rows. FlashInfer paged XQA attends to those rows on SM120, including target verification and native draft extension on the paged path. |
+| QSA index scoring | TileLang scores compressed BF16 index keys. During uniform four-token target verification on TP1, four index heads can share a key tile across rows. Each row retains its own visibility mask and top-k selection. Decode, eight-token verification, and ragged batches use per-row scoring. |
+| QSA index selection | The measured checkpoint selects 512 compressed blocks using SGLang’s JIT top-k. Native draft decode reuses target-aligned indices. |
+| Gated DeltaNet (GDN) prefill and decode | FlashInfer handles both phases with BF16 recurrent state. The SM12x prefill kernel uses FP16 matrix operations with FP32 carry. |
+| GDN verification and recovery | With intermediate SSM storage disabled, FlashInfer WY computes verification outputs. A separate FlashInfer replay writes recurrent state for the accepted steps. Full/tree state-writing verification uses Triton on SM120. |
+| Vocabulary and sampling | FR-Spec selects rows of the output head, including their scales when using FP8. It maps draft IDs back to target IDs before verification. The target uses its full vocabulary. Native NEXTN accepts `min_p` sampling. |
 
-3. **State-writing gate retained.** Ordinary FlashInfer state-writing target
-   verification was not globally enabled on SM120. Full/tree state-writing
-   verification remains Triton. The runtime log label
-   `FlashInferGDNKernel (none-mode WY output-only)` describes the active special
-   mode; full/tree state-writing verification remains on Triton.
+[QSA attention](python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py) · [QSA index scoring](python/sglang/srt/layers/attention/qsa/qsa_indexer.py) · [GDN dispatch](python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py) · [Accepted-state recovery](python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py)
 
-QSA decode is a distinct case. Commit `c1da0eef56` lets SM120 enter
-FlashInfer's page-aligned QSA wrapper, whose SM12x dispatch selects XQA. PR
-#36497 measured its throughput while the resolver was SM100-only; Pennyroyal's
-SM120 results use XQA and contain no matched XQA-versus-fallback comparison.
+## Precision and weight loading
 
-Direct probing also established that TRTLLM-Gen is not merely hidden behind a
-conservative gate. Forced selection reports `Unsupported architecture`; after
-bypassing that guard, the CUDA driver rejects the exact QSA cubin with
-`CUDA_ERROR_NO_BINARY_FOR_GPU (209)`. It targets SM100 and contains the
-`sm10x_tcgen05` instruction family unavailable on SM120. Future support needs
-kernel/compiler adaptation upstream of SGLang; see
-[TensorRT-LLM #11799](https://github.com/NVIDIA/TensorRT-LLM/issues/11799) and
-[FlashInfer #3628](https://github.com/flashinfer-ai/flashinfer/issues/3628).
+FastSafetensors 0.5.0 speeds up weight loading. Shards containing RAM-backed PLE n-gram rows use the buffered CPU reader. The remaining shards use FastSafetensors with host staging on the qualified system. The build pairs FlashInfer 0.7.5.post1 with CuTe DSL 4.8.0. [Build guide](BUILD.md) · [Weight loader](python/sglang/srt/model_loader/loader.py)
 
-Commit `95da38fb3b` fixes FP8 sparse-prefill tile interpretation for the active
-unit-scale checkpoint. Open PR #36644 owns the broader calibrated-scale work.
-
-Gates intentionally left untouched include FlashInfer state-writing GDN
-verification, FlashInfer HyperConnection Mix, inactive shared-expert fusion,
-and auto-selected FP4/BF16 GEMM runners.
-
-## Qwen3.8-27B with DFlash2
-
-| Component or phase | Resolved implementation | Selection | Change / evidence |
-|---|---|---|---|
-| Target prefill attention | FlashInfer | Explicit hybrid backend | 64K/490K tests |
-| Target decode attention | TRTLLM-MHA with XQA | Explicit hybrid decode backend | controlled and real agentic decode |
-| Fixed-width target full-attention verify | TRTLLM-MHA/XQA with packed causal mask | Explicit + source mask fix | `0f159cd545`; graph metadata regression |
-| DFlash2 draft attention | FlashInfer | Explicit | draft-runner startup line |
-| DFlash2 local convolution | upstream DFlash2 path | Upstream base | merged PR #35371 |
-| Candidate selector | folded into draft CUDA graph | Upstream base | startup graph line |
-| DFlash fused KV materialization | Enabled | Upstream base | five-layer/8-head startup line |
-| Target and draft KV | FP8 E4M3 | Explicit | 1,118,784-token startup pools |
-| GDN decode/prefill/state verify | Triton | Resolved linear backend | startup args and qualified run |
-| Target feed-forward layers | Dense FP8 MLP | 27B model architecture; no routed-expert MoE | model configuration and source |
-| Target prefill / verify / draft graphs | Breakable prefill; full fixed-width verify | Automatic capture | startup graph-capture lines and live `cuda graph: True` |
-| Multimodal attention | `triton_attn` | Automatic | startup log; mRoPE fixed by `64ecd64924` |
-| Sampling / grammar | FlashInfer / XGrammar | Automatic | startup args |
-| HiCache transfer | NIXL POSIX | Explicit | persistent restore qualification |
-| Persistent state | target KV, Mamba/GDN, DFlash2 sidecar | Local NIXL integration | `8b786639e4`, `067c639c0a` |
-
-The 27B profile is dense and uses none of Flash-Next's routed-expert
-optimizations. Its measured stack has no separate local DeepGEMM SM120 patch.
-DFlash2 support comes from the upstream base plus the XQA mask and NIXL fixes
-above.
+Eligible dense projections, HyperConnection mix weights and the output head use row-wise weight-only FP8 on SM120. For eligible verification batches with 17–64 rows, the TP1 launch enables wide W8A16 projection and output-head kernels and Triton HC MIX2. Smaller batches retain the low-row paths. The qualified run also enabled PDL and adaptive target autotuning. Both switches default off. [Online FP8](FP8.md) · [Launch controls](BUILD.md#operator-tuning)
 
 ## Qualified configuration matrix
 
-The matrix separates representation, datatype, backend, and capacity. “BF16
-runtime dtype” covers unquantized tensors; quantized kernels retain the formats
-listed in their own rows.
-
-| Property | Qwen3.8-27B + DFlash2 | Qwen3.8 Flash-Next |
+| Setting | Public default | December 3 TP1 qualification |
 |---|---|---|
-| Target checkpoint | [Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) recipe reference; retained measurements used the [orcarouter derivative](https://huggingface.co/orcarouter/Qwen3.8-27B-Uncensored-FP8) | [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) |
-| Target weight format | block FP8 E4M3, 128x128 blocks | ModelOpt NVFP4, group size 16 on selected Linear modules |
-| Quantized-path activations | dynamic FP8 E4M3 | NVFP4 input activations on selected Linear modules |
-| Runtime dtype for unquantized tensors | BF16; includes excluded layers and BF16 `lm_head` | Default: BF16 for otherwise-unquantized tensors. On eligible SM120 launches, automatic online FP8 converts eligible transformer linears, HC mix weights and `lm_head` to row-wise FP8 (a saved `SGLANG_SM120_ONLINE_MXFP8=false` keeps this row BF16); BF16 GDN state and the existing NVFP4 expert, router and FP8 PLE-table formats remain unchanged. |
-| Target KV datatype | FP8 E4M3 | FP8 E4M3 |
-| Speculative KV datatype | DFlash2 draft: FP8 E4M3 | native-MTP: FP8 E4M3 |
-| Recurrent/GDN SSM state | FP32 | BF16 |
-| Convolution state | BF16 | BF16 |
-| MoE backend | Not applicable: dense FP8 feed-forward layers | FlashInfer CUTLASS for target and native MTP |
-| Target attention | FlashInfer prefill; TRTLLM-MHA/XQA decode and fixed-width verify | QSA Triton sparse prefill; FlashInfer QSA wrapper resolving to XQA for sparse decode; general attention FlashInfer |
-| Linear/GDN attention | Triton decode, prefill, and state-writing verify | FlashInfer decode/prefill; WY output-only verify/recovery in `none` mode |
-| Speculative backend | DFlash2, 8 draft tokens, 2,048-token window | native NEXTN, 3 steps, top-k 1, 4 draft tokens |
-| Draft vocabulary | unchanged DFlash2 | 65,536-ID FR-Spec map introduced in v2.3; full target vocabulary unchanged |
-| Served context | 524,288, factor-2 YaRN target and draft | 524,288, factor-2 YaRN |
-| KV page size | 64 | 64 |
-| Measured GPU KV capacity | 1,118,784 target and draft tokens, sized automatically | No cap requested; uncapped sizing not yet measured. The qualified boot requested 824,384 tokens explicitly |
-| Mamba capacity | 24 slots; maximum 5 retained states/path | 24 slots by default; optional C6 uses 36; `extra_buffer`, tracking interval 64 |
-| HiCache/NIXL | 96 GB configured host tier; target KV + Mamba/GDN + DFlash2 state | 32 GB configured host tier; packed target/native-MTP KV + GDN + PLE + QSA keys. PLE table placement is RAM by default or optional NVMe. |
-| Maximum active requests | 4 | 4 by default; [optional 6](RUN.md#optional-six-request-flash-next-profile) |
+| Width policy | Tiered, eight draft tokens at one active request and four at two or more | Adaptive |
+| Request capacity / Mamba slots | 4 / 24 | 6 / 36 |
+| Reasoning effort | Medium | Xhigh |
+| Context per request | 524,288 tokens | 524,288 tokens |
+| Shared GPU KV capacity | Sized at startup | 1,134,720 tokens |
+| Host cache | 32 decimal GB | 32 decimal GB |
+| PLE table placement | RAM | RAM |
 
-The current 27B launcher uses the 24-slot/five-state setting qualified on
-2026-08-26. The 2026-08-24 performance release used 16 slots, a three-state
-path cap, and a 1,194,496-token KV pool. [RESULTS.md](RESULTS.md) keeps the two
-campaigns and their allocations separate.
+Target and native draft KV use FP8 E4M3 with 64-token pages. QSA keeps one compressed BF16 index row per four tokens. HiCache transfers packed KV and saves Mamba checkpoints with their PLE state and the corresponding QSA keys. The optional NIXL POSIX FILE tier persists that state on disk. The PLE embedding table can separately move to NVMe. [Memory and persistence](MEMORY-AND-PERSISTENCE.md) · [NVMe PLE](NVME-PLE.md)
+
+### How the SM120 gates were handled
+
+The launcher selects FlashInfer for GDN prefill and decode. SGLang dispatches the output-only verification and accepted-state replay separately, preserving the state-writing fallback. QSA uses FlashInfer’s XQA dispatch on SM120. The TRTLLM-Gen QSA cubin examined in the original bring-up targets SM100. [Source lineage](PROVENANCE.md) · [FlashInfer issue 3628](https://github.com/flashinfer-ai/flashinfer/issues/3628) · [TensorRT-LLM issue 11799](https://github.com/NVIDIA/TensorRT-LLM/issues/11799)
+
+Earlier backend matrices remain available with the releases that used them. [3.1.7 backend reference](https://github.com/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-v3.1.7/BACKENDS.md)

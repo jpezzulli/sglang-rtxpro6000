@@ -1,5 +1,7 @@
 # Memory Recovery and Automatic Capacity Calculation
 
+In 3.2, Penny stores Flash-Next conversation state across GPU, host RAM, and optional disk. For current sizing see [Flash-Next GPU allocation](#flash-next-gpu-allocation). For what crosses each tier and how restart reuse works, see [HiCache and NIXL](#hicache-and-nixl).
+
 ## v2.3 FR-Spec allocation and cache identity
 
 The 65,536-row BF16 draft head adds 320 MiB; startup also has a larger
@@ -51,6 +53,10 @@ alignment is preserved. See [FP8.md](FP8.md) and
 
 ## Flash-Next GPU allocation
 
+The 3.2 FR-Spec recipe uses a 0.97 static fraction and sizes the shared KV pool at startup. The December 3 six-request run resolved **1,134,720 tokens**. RecoverSSM `none` skips intermediate speculative SSM snapshots on the maintained non-unified pool. The estimator still budgets convolution rollback windows. [3.2 measurements](RESULTS.md#penny-royal-32-december-3-2026)
+
+### Earlier RecoverSSM measurements
+
 | Configuration | Intermediate SSM | Mamba slots | GPU KV capacity |
 |---|---:|---:|---:|
 | BF16 before RecoverSSM | 1.05 GiB | 24 | 745,600 tokens |
@@ -62,20 +68,12 @@ that saving. The workload did not need 49 slots, so the launcher fixed the pool
 at 24—above observed demand—and allowed the remaining budget to flow to KV.
 
 The PR #30967 integration then removed the 1.05 GiB intermediate speculative
-SSM pool. Accepted state is reconstructed by the FlashInfer WY output-only path
+SSM pool. Accepted state is reconstructed by replaying accepted steps after output-only verification
 and committed with the required Qwen4 PLE siblings. The measured KV pool grew
 by 78,784 tokens, from 745,600 to 824,384 (+10.6%). No fixed KV-token count was
 supplied.
 
-### Allocator nuance
-
-The physical intermediate pool is genuinely absent, but the active
-`kv_cache_configurator.py::_handle_max_mamba_cache` estimator skips its reserve
-only for ReplaySSM, not for RecoverSSM `none`. Pennyroyal has no allocator
-correction for that estimator. The launcher changed `--mem-fraction-static`
-from `.97` to `.981`, approximately the recovered fraction of this GPU, so
-automatic KV sizing could use the physically freed memory. The resulting
-capacity is measured; the upstream estimate still reserves the removed pool.
+That earlier estimator still reserved space for intermediate SSM after the physical allocation was removed. The measured launcher increased the static fraction to 0.981 to expose the recovered capacity.
 
 The final startup allocation was:
 
@@ -126,9 +124,7 @@ source for embedding rows. HiCache and NIXL continue to store prefix state.
 
 Flash-Next uses a 32 GB configured host tier. Its hybrid pool persists packed
 target/native-MTP KV, complete GDN state, Qwen4 PLE accepted/pending/ngram
-siblings, and compressed QSA index keys. The 27B configuration uses a 96 GB
-host setting for target KV, Mamba/GDN state, and the DFlash2 sidecar. The tier
-sizes are configured limits rather than component-by-component memory totals.
+siblings, and compressed QSA index keys. The legacy 27B launch allocated 96 GB for target KV and Mamba, plus **24.83 GB** for its separate draft cache.
 
 Two portable NIXL corrections are in this runtime and open upstream:
 
@@ -162,6 +158,8 @@ The v2.5.0 Flash-Next launchers also distinguish online-FP8 state, PLE backend,
 and prepared-overlay manifest identity when applicable. An explicit KV-token
 cap changes capacity without changing the stored page representation, so it is
 excluded from the identity. Representation changes require a new namespace.
+
+Within the same FILE namespace, the served model name is also part of the lookup key. Slashes normalize to hyphens, so `team/model` and `team-model` share a key. A different normalized name starts cold. [Model identity](CONFIGURATION.md#models-paths-and-identity)
 
 An exact manifest inside the root must match the derived identity. Identical
 configuration after restart selects the existing directory. A representation-

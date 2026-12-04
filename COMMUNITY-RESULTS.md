@@ -6,11 +6,7 @@ sustained agent work, different GPU variants, both model profiles, and
 multi-GPU deployments. Thank you to everyone who shared their configurations,
 measurements, and problems.
 
-**These are independent users' results, not our measurements. We have not
-independently reproduced them.** Hardware, versions, workloads, and timing
-methods differ. Each report keeps its own context; this is not a leaderboard
-or a promise of the same performance on another system. Our own dated tests
-remain in [RESULTS.md](RESULTS.md).
+Each report names the contributor, hardware, runtime and workload. The older reports cover the profiles available when each contributor ran Penny. The [3.2 native qualification](RESULTS.md#penny-royal-32-december-3-2026) covers Flash-Next with its native NEXTN head on one GPU.
 
 - [kazimirek: more than a week of agentic work on a 300 W Max-Q](#kazimirek--a-week-of-agentic-work-on-max-q)
 - [WonderRico: both profiles on GSM8K and Automation Bench](#wonderrico--both-profiles-on-gsm8k-and-automation-bench)

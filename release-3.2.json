@@ -141,8 +141,13 @@
       "concurrent_raw_before_cap": 96.15,
       "official_after_cap": 35,
       "official_max": 100,
-      "failure": "A concurrent case (C5) failed on idempotency: a reservation ID was issued before validation. Report the official 35/100 with this caveat rather than leading with the raw 96.15."
+      "failure": "In C5 the proposed transfer patch rejected a noninteger amount before claiming the request ID, allowing a retry with the same ID and a changed amount to execute."
     },
+    "tools": {"cases": 30, "tool_and_argument_matches": 30, "literal_full_answer_matches": 26, "long_tool_case_prompt_tokens": 58784},
+    "vision": {"spatial_attribution": "passed", "visual_tokens": 1408},
+    "sealed_agentic": {"model_turns": 6, "mock_calls": 5, "final_inspection": "passed after revision"},
+    "natural_decode_control": {"completion_tokens": 3072, "direct_ids_captured": 0, "token_id_gate": "failed"},
+    "cold_prefill": {"prompt_tokens": 63906, "ttft_seconds": 4.79, "reply": "READY"},
     "cold_retrieval": {
       "prompt_tokens": 489921,
       "needles_found": "3/3",

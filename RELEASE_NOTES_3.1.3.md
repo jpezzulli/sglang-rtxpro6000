@@ -83,7 +83,7 @@ long-context retrieval and a fresh-process cache restore. It keeps its recipe an
 fixed block-8 width. Only the Flash-Next DFlash2 profile, which is optional, has
 seen less field use and was not requalified on this candidate, carries the
 experimental / alpha label
-([README](README.md#dflash2-maturity), [RUN](RUN.md#launch-27b-with-dflash2),
+([README](https://github.com/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-v3.1.3/README.md#dflash2-maturity), [RUN](RUN.md#launch-27b-with-dflash2),
 [limitations](LIMITATIONS.md),
 [#133](https://github.com/jpezzulli/sglang-rtxpro6000/pull/133)).
 

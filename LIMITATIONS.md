@@ -2,26 +2,17 @@
 
 ## Evidence scope
 
-- One NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 96 GB, SM120, TP=1.
-- Exact checkpoint revisions and the recorded CUDA, PyTorch, FlashInfer, NIXL,
-  GCC, and SGLang source stack.
-- Earlier Radix Flash-Next qualification ran at `64ecd64924`. The 27B controlled and
-  real-agentic campaigns ran on the earlier qualified runtime line retained in
-  current history; later Flash-Next-specific commits were not all re-benchmarked
-  on 27B.
-- Both launchers admit 524,288 tokens, but the controlled needle prompts were
-  approximately 490K. Coverage varies by prompt length, modality, sampling
-  configuration, and concurrent schedule.
+Penny Royal 3.2 qualified Flash-Next NVFP4 with native NEXTN and FR-Spec on one 96 GB RTX PRO 6000. Two-GPU startup, graph capture and serving await field confirmation. Legacy profiles retain their dated results.
 
-## 3.1.4 scope (prepared, publication pending)
+The December 3 cold 490K retrieval recovered all three needles. The repeat had no cache hits. The fresh-process FILE restore used a separate 32K prefix. In concurrent reasoning, one proposed patch allowed reuse of a transfer ID with a changed amount, triggering the 35/100 score cap. The direct token-ID capture was incomplete in the natural decode control. [Qualification details](RESULTS.md#penny-royal-32-december-3-2026)
+
+## 3.1.4 compatibility scope
 
 - Custom-tool grammar descriptions are passed as prompt guidance for the tool's input. They are not enforced through grammar-constrained decoding.
 - Native tool search, complete subagent workflows, async Guardian and remote
   compaction are not qualified on this release. They are untested here, not
   labeled unsupported.
-- The 27B DFlash2 maturity label, the Flash-Next DFlash2 alpha label and the
-  draft host-RAM guidance (24.83 GB beyond the 96 GB target/Mamba budget on
-  27B) are unchanged; this release adds no allocator optimization.
+- That release retained the 3.1.3 DFlash2 maturity labels and draft-RAM guidance. [3.2 profile status](CONFIGURATION.md#legacy-profiles)
 
 ## v2.5.0 scope
 
@@ -148,17 +139,10 @@ v2.3 installation does not need this maintenance update urgently.
 - An upstream architecture gate can mean “not selected or wired on SM120,” not
   “the kernel is incompatible.” This runtime opens only paths directly
   exercised on SM120 and keeps the remaining architecture checks.
-- Ordinary FlashInfer state-writing GDN target verification remains disabled on
-  SM120. Only the `none`-mode WY output/recovery path is enabled; tree/full-state
-  verification remains Triton.
-- FlashInfer HyperConnection Mix remains SM100-only; SM120 uses the persistent
-  Triton implementation. Shared-expert fusion remains disabled.
+- On SM120, FlashInfer computes output-only GDN verification and separately replays accepted steps. Full/tree state-writing verification uses Triton. HyperConnection mix on the verified wide path uses Triton HC MIX2. [Backend guide](BACKENDS.md)
 - The active QSA sparse-prefill correction covers a unit-scale FP8 cache. The
   broader calibrated-scale work in open PR #36644 is not included.
-- The KV estimator still reserves the intermediate GDN speculative pool even
-  when RecoverSSM `none` removes the physical allocation. The qualified `.981`
-  setting exposes that recovered budget on the measured GPU. Other memory
-  fractions require their own headroom measurement.
+- On the maintained non-unified pool, RecoverSSM `none` omits intermediate speculative SSM snapshots and budgets convolution rollback state. Shared KV capacity depends on the startup configuration. [Memory and persistence](MEMORY-AND-PERSISTENCE.md)
 
 ## Performance interpretation
 
@@ -169,24 +153,7 @@ v2.3 installation does not need this maintenance update urgently.
   completed-request rates.
 - DFlash2 and native-MTP acceptance vary with content and context and explain a
   large part of throughput variation.
-- As of 3.2 **both DFlash2 profiles are deprecated** (no new tuning; saved
-  selections still launch). Before that: the **Flash-Next DFlash2 profile
-  (`next-dflash2`) was experimental / alpha**:
-  available for experimentation, but still newer in the field, untested on
-  two-GPU hardware, and not requalified on the October 27 candidate. The **27B
-  DFlash2 profile was established and qualified** and carried no alpha label; on
-  that candidate it served the reasoning, tool, image and long-context checks and
-  restored a fresh-process cache end to end, and it remains 27B's speculative path
-  here. The #115 decode-checkpoint (Mamba `extra_buffer` /
-  `extra_buffer_lazy`) arithmetic is covered by its 3.1.2 CPU regression; an
-  end-to-end restore is not a grid-scatter unit regression, and no isolated GPU
-  check of that path exists on either DFlash2 profile. On both profiles the
-  draft's extra host DRAM is a real cost that is separate from maturity - the
-  recorded 27B launch spent 79.45 GB of target KV plus 16.63 GB of Mamba state and
-  a further 24.83 GB of draft sliding-window cache, about 120.91 GB of caches
-  before other process memory. Nothing here is a toggle or an automatic fallback to
-  native MTP, and no allocator change is included. See
-  [DFlash2 maturity](README.md#dflash2-maturity).
+- The deprecated DFlash2 profiles have a separate draft host-cache allocation. The 27B run measured an additional 24.83 GB above the 96 GB target/Mamba budget. [Legacy configurations](CONFIGURATION.md#legacy-profiles)
 - The 27B community comparison is directional. Checkpoint, runtime,
   speculation, power, client, prompt, duration, and cache/offload differ.
 - Repeat-variance coverage differs across the natural-workload measurements.

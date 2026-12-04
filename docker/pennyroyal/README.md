@@ -17,8 +17,8 @@ Your host
   config/
     start-flash-next-frspec.sh   model and SGLang startup settings (default)
     start-flash-next.sh    native-MTP startup settings without FR-Spec
-    start-flash-next-dflash2.sh  optional Flash-Next DFlash2 + draft startup settings (FlashInfer verify)
-    start-27b-dflash2.sh   alternative 27B + draft startup settings
+    start-flash-next-dflash2.sh  legacy Flash-Next + DFlash2 settings
+    start-27b-dflash2.sh   legacy 27B + draft settings
     nixl-posix.toml / nixl-posix-frspec.toml   disk-cache settings
   model files             mounted read-only at /models
   compiler/runtime cache  mounted writable at /cache
@@ -75,8 +75,8 @@ chmod +x run.sh
 The source files are also available here: [run.sh](launch/run.sh),
 [default native-MTP Flash-Next startup](launch/config/start-flash-next-frspec.sh),
 [non-FR native-MTP startup](launch/config/start-flash-next.sh),
-[optional Flash-Next DFlash2 startup](launch/config/start-flash-next-dflash2.sh),
-[27B startup](launch/config/start-27b-dflash2.sh), and
+[legacy Flash-Next DFlash2 startup](launch/config/start-flash-next-dflash2.sh),
+[legacy 27B startup](launch/config/start-27b-dflash2.sh), and
 [FR-Spec NIXL settings](launch/config/nixl-posix-frspec.toml).
 
 ## Edit your configuration
@@ -100,11 +100,8 @@ PLE placement and image preprocessing are in this startup file.
 | Flash-Next with DFlash2 + FR-Spec + FlashInfer verify (deprecated) | `config/start-flash-next-dflash2.sh` |
 | 27B FP8 with DFlash2 (deprecated) | `config/start-27b-dflash2.sh` |
 
-The two native-MTP Flash-Next profiles are the only ones maintained as of 3.2;
-`next` is the default. The 27B and Flash-Next DFlash2 profiles are deprecated:
-their launch files stay in the image, an explicitly saved profile choice is
-always preserved, and their legacy recipes keep working, but they no longer
-receive new tuning (see [DFlash2 maturity](../../README.md#dflash2-maturity)).
+The supported model is Flash-Next with its native NEXTN head. `next` is the default. The legacy launch files and saved IDs remain available. Their most recent serving tests predate 3.2. [Legacy profiles](../../CONFIGURATION.md#legacy-profiles)
+
 Either DFlash2 startup file also needs the draft checkpoint mounted, and the
 draft's host cache sits **on top of** the HiCache figure in the startup file.
 
@@ -161,10 +158,7 @@ requested there by name instead of ignoring it.
 
 ## Start and verify
 
-Run from your launch-file folder, using the image you chose above. The default
-startup is the maintained native-MTP profile, which needs only the target
-checkpoint; add `--startup config/start-flash-next-dflash2.sh`
-for the optional DFlash2 profile, which also needs its draft checkpoint:
+From your launch folder, start the tested image with the default Flash-Next FR-Spec recipe. It needs only the target checkpoint.
 
 ```bash
 # the tested 3.2 candidate; a published release uses that release's tag
@@ -236,8 +230,7 @@ above are the normal setup path.
 <a id="get-the-compose-files"></a>
 
 Existing Compose deployments can continue to use their own configuration.
-For 3.1, the documented setup is the ordinary `run.sh` and host startup files
-above.
+New installations can use the `run.sh` and host startup files above.
 
 <!-- Compatibility anchors for earlier versions of this guide. -->
 <a id="check-the-image-and-run-commands"></a>

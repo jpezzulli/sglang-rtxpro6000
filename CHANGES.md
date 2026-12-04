@@ -12,7 +12,7 @@ in the [release record](release-3.2.json). The immutable release tag and the
 - As of 3.2 the maintained profile is Qwen3.8 Flash-Next with native NEXTN MTP
   (FR-Spec in the default recipe, automatic KV sizing, tiered width policy by
   default). **27B and every DFlash2 profile are deprecated** — recipes and saved
-  selections keep launching, no new tuning — and are labelled deprecated in the
+  selections remain available — and are labelled deprecated in the
   configurator, the launch banners and the container `--help`.
 - Everyday-path work: faster checkpoint startup on the two native NEXTN paths
   (intentional FastSafetensors load), `min_p` on native NEXTN, per-request cache
