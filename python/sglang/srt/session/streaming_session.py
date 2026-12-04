@@ -627,6 +627,16 @@ class StreamingSession(BasePrefixCache):
     def init_load_back(self, params: InitLoadBackParams):
         return self.inner.init_load_back(params)
 
+    def pop_prefetch_loaded_span(self, req_id: str) -> tuple[int, Optional[int]]:
+        # Not delegated through __getattr__: the BasePrefixCache default
+        # shadows it and would drop the inner cache's recorded span start.
+        return self.inner.pop_prefetch_loaded_span(req_id)
+
+    def last_load_back_full_tokens(self, fallback: int) -> int:
+        # Same shadowing as pop_prefetch_loaded_span: the inner unified cache
+        # tracks the exact transfer behind this call.
+        return self.inner.last_load_back_full_tokens(fallback)
+
     def ready_to_load_host_cache(self):
         return self.inner.ready_to_load_host_cache()
 

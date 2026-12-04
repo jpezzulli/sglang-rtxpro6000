@@ -2,6 +2,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+
 import sglang.srt.managers.schedule_policy as schedule_policy
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import (
@@ -105,6 +107,10 @@ class TestPrefillAdder(CustomTestCase):
         req.retracted_stain = False
         req.host_hit_length = 0
         req.storage_hit_length = 0
+        req.storage_hit_start = None
+        req.host_hit_is_storage = False
+        req.host_loaded_length = 0
+        req.materialized_host_hit_len.return_value = 0
         req.finished.return_value = False
         req.needs_host_load_back.return_value = False
         return req
@@ -735,6 +741,39 @@ class TestPrefillAdder(CustomTestCase):
 
         self.assertEqual(result, AddReqResult.CONTINUE)
         self.assertEqual(delayer.calls, [True])
+        self.assertIn(req, adder.can_run_list)
+
+    def test_load_back_credits_completed_full_transfer_not_rediscovered_span(
+        self,
+    ):
+        """A Unified all-component match re-surfaces device-resident FULL
+        indices in init_load_back's return even when only Mamba aux state
+        moved H->D. host_loaded_length must track the committed FULL
+        transfer (zero here), not the rediscovered span, or the stale FILE
+        provenance would be credited onto a warm-device prefix."""
+        delayer = _RecordingDelayer(allow=True)
+        adder = self._create_delayer_adder(available_tokens=100_000, delayer=delayer)
+        req = self._create_delayer_req(200)
+        req.needs_host_load_back.return_value = True
+        req.prefix_indices = torch.zeros(0, dtype=torch.int64)
+        # Req's spec mock only exposes class attrs; the load-back params
+        # read the instance field set by init_next_round_input.
+        req.best_match_node = req.last_node
+        self.mock_tree_cache.init_load_back.return_value = (
+            torch.zeros(64, dtype=torch.int64),
+            MagicMock(),
+        )
+        # The tree reports zero committed FULL transfer behind the 64 indices.
+        self.mock_tree_cache.last_load_back_full_tokens.return_value = 0
+
+        result = adder.add_one_req(
+            req, has_chunked_req=False, truncation_align_size=None
+        )
+
+        self.assertEqual(result, AddReqResult.CONTINUE)
+        self.mock_tree_cache.last_load_back_full_tokens.assert_called_once_with(64)
+        self.assertEqual(req.host_loaded_length, 0)
+        self.assertEqual(len(req.prefix_indices), 64)
         self.assertIn(req, adder.can_run_list)
 
     def test_chunked_req_negotiates_prefillable_and_proceeds(self):

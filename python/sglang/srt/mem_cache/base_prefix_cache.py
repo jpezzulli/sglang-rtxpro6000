@@ -383,6 +383,16 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """
         raise NotImplementedError()
 
+    def pop_prefetch_loaded_span(self, req_id: str) -> tuple[int, Optional[int]]:
+        """Pop L3-loaded tokens and their absolute prefix start, if known."""
+        return self.pop_prefetch_loaded_tokens(req_id), None
+
+    def last_load_back_full_tokens(self, fallback: int) -> int:
+        """FULL KV tokens the most recent init_load_back actually moved
+        host->device. Caches whose init_load_back returns only the loaded
+        indices are exact, so the returned-span fallback is correct."""
+        return fallback
+
     def ready_to_load_host_cache(self) -> Any:
         """
         Notify the cache controller to start the KV cache loading

@@ -721,6 +721,7 @@ class BufferModePipeline:
             )
             cc.prefetch_tokens_occupied -= self._occupied_span(host_indices)
             cache.prefetch_loaded_tokens_by_reqid[req_id] = 0
+            cache.prefetch_loaded_storage_start_by_reqid.pop(req_id, None)
             return True
 
         staged_pages = num_tokens // cache.page_size
@@ -745,6 +746,7 @@ class BufferModePipeline:
             operation_id=operation.id,
         )
         cache.prefetch_loaded_tokens_by_reqid[req_id] = num_tokens
+        cache.prefetch_loaded_storage_start_by_reqid[req_id] = operation.storage_start
         return True
 
     def staged_prefetch_tokens(self, req_id: str) -> int:

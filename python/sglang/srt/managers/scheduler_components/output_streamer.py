@@ -231,7 +231,14 @@ class SchedulerOutputStreamer:
             and self.ps.attn_tp_rank == 0
             and get_observability().enable_request_time_stats_logging
         ):
-            req.log_time_stats()
+            # Same authority as get_cached_tokens_details: the attached backend
+            # only where a storage tier is wired, so the line names a backend
+            # that could actually have served the request.
+            req.log_time_stats(
+                self._get_storage_backend_type()
+                if self.enable_hicache_storage()
+                else None
+            )
 
     def _stream_output_embedding(self, reqs: List[Req]):
         rids = []

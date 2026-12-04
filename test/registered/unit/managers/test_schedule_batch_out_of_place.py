@@ -2,7 +2,7 @@ import dataclasses
 import types
 import unittest
 from array import array
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -11,13 +11,241 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
+from sglang.srt.managers import schedule_batch  # noqa: E402
+from sglang.srt.managers.schedule_batch import (  # noqa: E402
+    Req,
+    ScheduleBatch,
+    split_cached_prefix_by_tier,
+)
+from sglang.srt.managers.scheduler_components.output_streamer import (  # noqa: E402
+    SchedulerOutputStreamer,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardMode  # noqa: E402
+from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.utils.common import Range  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 AUTO_FILL_EXCLUDED_FIELDS = ["reqs"]
+
+
+class TestCachedPrefixTierAttribution(unittest.TestCase):
+    def test_split_cached_prefix_by_tier(self):
+        cases = [
+            # Legacy: no span start — storage clamped into the host hit.
+            (
+                {"prefix_len": 100, "host_hit_len": 70, "storage_hit_len": 20},
+                (30, 50, 20),
+            ),
+            # Truncated FILE range: span starts at/after the admitted prefix.
+            (
+                {
+                    "prefix_len": 80,
+                    "host_hit_len": 50,
+                    "storage_hit_len": 20,
+                    "storage_hit_start": 80,
+                },
+                (30, 50, 0),
+            ),
+            # Successful restore, evicted FILE tail clipped by prefix_len.
+            (
+                {
+                    "prefix_len": 90,
+                    "host_hit_len": 60,
+                    "storage_hit_len": 20,
+                    "storage_hit_start": 80,
+                },
+                (30, 50, 10),
+            ),
+            # Buffer-mode staging: the materialized host hit IS storage.
+            (
+                {
+                    "prefix_len": 100,
+                    "host_hit_len": 70,
+                    "storage_hit_len": 70,
+                    "host_hit_is_storage": True,
+                },
+                (30, 0, 70),
+            ),
+            # Declined load-back with a nonzero GPU match: the FILE span
+            # never entered the admitted prefix; the GPU match stays device.
+            (
+                {
+                    "prefix_len": 64,
+                    "host_hit_len": 0,
+                    "storage_hit_len": 64,
+                    "storage_hit_start": 64,
+                },
+                (64, 0, 0),
+            ),
+            # Warm GPU overlap with a declined load-back: the stale span
+            # overlaps the already-warm prefix, but nothing materialized,
+            # so the overlap stays device (zero transfer, zero FILE).
+            (
+                {
+                    "prefix_len": 96,
+                    "host_hit_len": 0,
+                    "storage_hit_len": 64,
+                    "storage_hit_start": 64,
+                },
+                (96, 0, 0),
+            ),
+            # Mamba-only successful restore: init_load_back re-surfaced the
+            # device-resident FULL span (completed FULL transfer zero, so
+            # host_loaded_length is zero), which credits no KV host/FILE hit.
+            (
+                {
+                    "prefix_len": 128,
+                    "host_hit_len": 0,
+                    "storage_hit_len": 64,
+                    "storage_hit_start": 64,
+                },
+                (128, 0, 0),
+            ),
+            # Genuine restore of the whole FILE span (still host-backed).
+            (
+                {
+                    "prefix_len": 128,
+                    "host_hit_len": 64,
+                    "storage_hit_len": 64,
+                    "storage_hit_start": 64,
+                },
+                (64, 0, 64),
+            ),
+            # Mixed range: only the tail materialized through host; the
+            # span's device-resident head stays a device hit.
+            (
+                {
+                    "prefix_len": 128,
+                    "host_hit_len": 32,
+                    "storage_hit_len": 64,
+                    "storage_hit_start": 64,
+                },
+                (96, 0, 32),
+            ),
+            # Staged FILE range spliced onto a device prefix (buffer mode).
+            (
+                {
+                    "prefix_len": 100,
+                    "host_hit_len": 0,
+                    "storage_hit_len": 20,
+                    "storage_hit_start": 80,
+                    "host_hit_is_storage": True,
+                },
+                (80, 0, 20),
+            ),
+        ]
+        for kwargs, expected in cases:
+            with self.subTest(**kwargs):
+                self.assertEqual(split_cached_prefix_by_tier(**kwargs), expected)
+
+
+class TestPerRequestTierLogging(unittest.TestCase):
+    """The optional per-request timing log reports the cache tiers behind the
+    total it already reported, from the same authoritative state the API's
+    ``cached_tokens_details`` publishes."""
+
+    _OUTPUT_STREAMER = "sglang.srt.managers.scheduler_components.output_streamer"
+
+    def _req(self, **state) -> Req:
+        req = Req("rid", "", array("q", range(16)), SamplingParams())
+        req.cached_tokens = req.cached_tokens_device = 60
+        for name, value in state.items():
+            setattr(req, name, value)
+        return req
+
+    def _fields(self, **state) -> str:
+        backend = state.pop("backend", None)
+        return self._req(**state).cached_tier_log_fields(backend)
+
+    def test_a_hit_on_every_tier_is_reported_by_tier(self):
+        self.assertEqual(
+            self._fields(
+                cached_tokens_device=10,
+                cached_tokens_host=20,
+                cached_tokens_storage=30,
+                storage_hit_length=30,
+                backend="HiCacheFile",
+            ),
+            ", cached_device_len=10, cached_host_len=20, cached_storage_len=30,"
+            " storage_backend=HiCacheFile",
+        )
+
+    def test_a_cache_hit_that_restored_nothing_reports_no_tiers(self):
+        # Nothing cached at all, and a device-only hit (no HiCache at all): the
+        # total alone is the whole truth, so the line stays as it was.
+        self.assertEqual(self._fields(), "")
+        self.assertEqual(self._fields(backend="HiCacheFile"), "")
+
+    def test_a_loaded_span_the_prefix_does_not_reach_reports_its_shortfall(self):
+        """An L3 prefetch that loaded tokens the admitted prefix never used is a
+        fetched-but-unused hit, not a restore."""
+        self.assertEqual(
+            self._fields(cached_tokens_device=60, storage_hit_length=20),
+            ", cached_device_len=60, cached_host_len=0, cached_storage_len=0,"
+            " storage_loaded_len=20",
+        )
+        self.assertIn(
+            " storage_loaded_len=20",
+            self._fields(
+                cached_tokens_host=20,
+                cached_tokens_storage=10,
+                storage_hit_length=20,
+            ),
+        )
+        # The loaded count is not frozen with a retraction's first-attempt split,
+        # so a retracted request claims no shortfall it cannot attribute.
+        self.assertNotIn(
+            "storage_loaded_len",
+            self._fields(
+                cached_tokens_host=20,
+                cached_tokens_storage=10,
+                storage_hit_length=500,
+                retracted_stain=True,
+            ),
+        )
+
+    def test_the_tier_detail_extends_the_existing_prefix(self):
+        req = self._req(cached_tokens_device=55, cached_tokens_host=5)
+        with self.assertLogs(schedule_batch.logger, level="INFO") as captured:
+            req.log_time_stats("HiCacheFile")
+        [line] = captured.output
+        # The new keys append inside the existing parentheses, after the last
+        # field the line has always ended with, so old readers still match.
+        self.assertIn(
+            "ReqTimeStats(rid=rid, input_len=16, cached_input_len=60,"
+            " output_len=0, attempts=0, type=",
+            line,
+        )
+        self.assertIn(
+            ", cached_device_len=55, cached_host_len=5, cached_storage_len=0,"
+            " storage_backend=HiCacheFile):",
+            line,
+        )
+
+    def test_the_streamer_names_only_an_attached_backend(self):
+        for backend, attached, expected in (
+            ("HiCacheFile", True, "HiCacheFile"),
+            ("HiCacheFile", False, None),
+        ):
+            with self.subTest(attached=attached):
+                reported = []
+                streamer = types.SimpleNamespace(
+                    ps=types.SimpleNamespace(attn_tp_rank=0),
+                    _get_storage_backend_type=lambda: backend,
+                    enable_hicache_storage=lambda: attached,
+                )
+                req = types.SimpleNamespace(
+                    finished=lambda: True, log_time_stats=reported.append
+                )
+                with patch(
+                    f"{self._OUTPUT_STREAMER}.get_observability",
+                    return_value=types.SimpleNamespace(
+                        enable_request_time_stats_logging=True
+                    ),
+                ):
+                    SchedulerOutputStreamer._maybe_log_time_stats(streamer, req=req)
+                self.assertEqual(reported, [expected])
 
 
 def make_schedule_batch(bs: int, **overrides) -> ScheduleBatch:

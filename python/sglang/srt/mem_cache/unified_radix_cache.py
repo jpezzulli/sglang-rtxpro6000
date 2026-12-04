@@ -350,6 +350,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.ongoing_load_back: dict[int, _OngoingLoadBack] = {}
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[str, int] = {}
+        self.prefetch_loaded_storage_start_by_reqid: dict[str, int] = {}
+        # FULL KV tokens actually moved host->device by the most recent
+        # init_load_back (admission attribution; re-set on every attempt).
+        self._load_back_full_tokens = 0
         self.ongoing_prefetch: dict[str, _OngoingPrefetch] = {}
         self.ongoing_backup: dict[int, tuple[NodeId, DecLockRefParams]] = {}
         # Requested KV tokens of each cache-mode storage write in
@@ -1513,6 +1517,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 node_id, device_indices, kv_xfer, comp_xfers
             )
         )
+        # Attribution: kv_tokens is the committed FULL H2D transfer (cc.load
+        # enqueues the copy). The
+        # returned device span can be wider (FULL already resident on device
+        # for an aux-only load-back), so len(new_indices) alone would credit
+        # host/FILE for a warm prefix.
+        self._load_back_full_tokens = kv_tokens
 
         self.ongoing_load_back[node_id] = _OngoingLoadBack(
             node_id,
@@ -1772,6 +1782,8 @@ class UnifiedRadixCache(BasePrefixCache):
         operation.stats_total_tokens = prefetch_length + len(
             matched_prefix_tokens or []
         )
+        # Absolute token offset at which this storage-prefetched span starts.
+        operation.storage_start = len(matched_prefix_tokens or [])
         self.ongoing_prefetch[req_id] = _OngoingPrefetch(
             last_host_node_id,
             prefetch_key,
@@ -1918,6 +1930,14 @@ class UnifiedRadixCache(BasePrefixCache):
         self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
 
         self.prefetch_loaded_tokens_by_reqid[req_id] = loaded_from_storage
+        if loaded_from_storage > 0:
+            # The grafted span starts after whatever the completed prefix
+            # already matched in L2.
+            self.prefetch_loaded_storage_start_by_reqid[req_id] = (
+                operation.storage_start + insert_result.prefix_len
+            )
+        else:
+            self.prefetch_loaded_storage_start_by_reqid.pop(req_id, None)
         logger.info(
             "HiCache prefetch %s req=%s completed=%d matched=%d loaded=%d occupied=%d",
             "dropped" if insert_result.host_insert_dropped else "success",
@@ -1997,6 +2017,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self._prefetch_occupied_span(prefetch_key, host_indices)
             )
             self.prefetch_loaded_tokens_by_reqid[req_id] = 0
+            self.prefetch_loaded_storage_start_by_reqid.pop(req_id, None)
             logger.warning(
                 "HiCache hybrid prefetch discarded req=%s completed=%d requested=%d",
                 req_id,
@@ -2007,7 +2028,21 @@ class UnifiedRadixCache(BasePrefixCache):
         return True
 
     def pop_prefetch_loaded_tokens(self, req_id: str) -> int:
+        self.prefetch_loaded_storage_start_by_reqid.pop(req_id, None)
         return self.prefetch_loaded_tokens_by_reqid.pop(req_id, 0)
+
+    def pop_prefetch_loaded_span(self, req_id: str) -> tuple[int, Optional[int]]:
+        """Pop the loaded L3 token count and its absolute prefix start."""
+        return (
+            self.prefetch_loaded_tokens_by_reqid.pop(req_id, 0),
+            self.prefetch_loaded_storage_start_by_reqid.pop(req_id, None),
+        )
+
+    def last_load_back_full_tokens(self, fallback: int) -> int:
+        """FULL tokens committed by the most recent init_load_back, not the
+        re-surfaced device span it rode in on."""
+        del fallback
+        return self._load_back_full_tokens
 
     def staged_prefetch_tokens(self, req_id: str) -> int:
         """Tokens a staged buffer-mode prefetch would splice (0 = no hold);
@@ -2026,6 +2061,7 @@ class UnifiedRadixCache(BasePrefixCache):
     @rank_consensus(same_params=True)
     def release_aborted_request(self, rid: str) -> None:
         self.prefetch_loaded_tokens_by_reqid.pop(rid, None)
+        self.prefetch_loaded_storage_start_by_reqid.pop(rid, None)
         if (
             self.buffer_pipeline is not None
             and self.buffer_pipeline.release_aborted_staged(rid)
@@ -2822,12 +2858,17 @@ class UnifiedRadixCache(BasePrefixCache):
         Returns (device_indices, last_node). Buffer mode dispatches to the
         staged-prefetch consumption (BufferModePipeline.init_load_back)."""
         if self.buffer_pipeline is not None:
-            return self.buffer_pipeline.init_load_back(params)
+            self._load_back_full_tokens = 0
+            new_indices, last_node = self.buffer_pipeline.init_load_back(params)
+            # The staged splice moved exactly what the pipeline returns.
+            self._load_back_full_tokens = len(new_indices)
+            return new_indices, last_node
         best_match_node_id = params.best_match_node
         mem_quota = params.mem_quota
         req = params.req
         assert req is not None
         last_best_match_device_node_id = req.last_node
+        self._load_back_full_tokens = 0
 
         if (
             self.tree_core.is_full_device_evicted(best_match_node_id)
