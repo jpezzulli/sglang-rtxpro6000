@@ -27,7 +27,7 @@ wherever the selected interpreter puts its packages.
  1 file changed, 8 insertions(+)
 
 diff --git a/flashinfer/data/csrc/nv_internal/cpp/common/memoryUtils.cu b/flashinfer/data/csrc/nv_internal/cpp/common/memoryUtils.cu
-index 48b7df9..4f71988 100644
+index 48b7df97..4f719883 100644
 --- a/flashinfer/data/csrc/nv_internal/cpp/common/memoryUtils.cu
 +++ b/flashinfer/data/csrc/nv_internal/cpp/common/memoryUtils.cu
 @@ -15,7 +15,15 @@
@@ -46,6 +46,7 @@ index 48b7df9..4f71988 100644
  #include <sys/stat.h>
  
  #include <unordered_map>
+
 -- 
 2.56.0
 

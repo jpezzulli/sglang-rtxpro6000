@@ -102,10 +102,20 @@ uv pip install --no-build-isolation --no-deps -e python
 # JIT cache family while importing, so align the whole family before the step.
 uv pip install --prerelease=allow --index-strategy unsafe-best-match \
   --extra-index-url https://docs.sglang.ai/whl/cu130/ \
-  'flashinfer-python[cu13]==0.7.0.post1'
+  'flashinfer-python[cu13]==0.7.5.post1'
 uv pip install --no-deps --index-url https://flashinfer.ai/whl/cu130 \
-  'flashinfer-jit-cache==0.7.0.post1+cu130' \
-  'flashinfer-jit-cache-sm120f==0.7.0.post1+cu130'
+  'flashinfer-jit-cache==0.7.5.post1+cu130' \
+  'flashinfer-jit-cache-sm120f==0.7.5.post1+cu130'
+# The optional cubin wheel is part of the same family: leave it out and nothing
+# breaks, but an older one left in place is refused by the packaging step below
+# (it prunes the pinned version's payload and will not guess about another).
+uv pip install --no-deps --index-url https://flashinfer.ai/whl \
+  'flashinfer-cubin==0.7.5.post1'
+
+# The SM12x runner is a CuTe DSL kernel, so the DSL family moves with it. Let the
+# resolver bring the DSL's own dependencies (portalocker is new to the baseline
+# with 4.8.0) and keep the exact pin: 4.7.x has no sm12x NVFP4 module.
+uv pip install 'nvidia-cutlass-dsl[cu13]==4.8.0' 'nvidia-cudnn-frontend>=1.32,<1.33'
 
 .venv/bin/python scripts/pennyroyal/flashinfer/install.py
 ```
@@ -113,13 +123,23 @@ uv pip install --no-deps --index-url https://flashinfer.ai/whl/cu130 \
 This updates SGLang without re-resolving the existing dependencies: the release
 keeps the PyTorch, `sglang-kernel` and NIXL packages of the v2.5.x dependency
 base, and only the FlashInfer family moves, to the pin this source names
-(`flashinfer-python[cu13]==0.7.0.post1`; the older tags here have 0.6.17). The JIT
-cache family is the one optional part of the block: uninstalling it works too, and
-FlashInfer then compiles the other kernels into its own cache on first use. The
+(`flashinfer-python[cu13]==0.7.5.post1`; the older tags here have 0.6.17). The JIT
+cache family is one optional part of the block, `flashinfer-cubin` the other:
+uninstalling either works, and FlashInfer then compiles or downloads what it needs
+on first use. FlashInfer's own import-time version check is switched off by this
+runtime (`gdn_flashinfer.py` defaults `FLASHINFER_DISABLE_VERSION_CHECK=1`; left
+enabled, upstream raises at import when `flashinfer-cubin` is at another version
+and warns then ignores a JIT-cache shim or provider whose version differs, and the
+flag turns both of those into silence), so the packaging step is what actually
+resolves the family -- `install.py` refuses a
+`flashinfer-python` that is not the pin, a cache family that does not match, and a
+cubin wheel at another version, and `install.py --check` re-verifies all three
+read-only, including the package-local SM120 module. An environment that skips the
+check can still come up with a stale family partially in place. The
 packaging step is safe to repeat, and rerunning it after any later FlashInfer
 install or upgrade is what keeps the environment packaged rather than stock. If it
-names a FlashInfer that is not the pin, or a cache family that does not match, the
-alignment commands above are the remedy. The step itself needs only the
+names a FlashInfer that is not the pin, or a family member that does not match,
+the alignment commands above are the remedy. The step itself needs only the
 `flashinfer-python` distribution and this checkout.
 
 If you use NVMe PLE, also refresh the [isolated reader](#optional-nvme-ple-reader)
@@ -283,7 +303,7 @@ are recorded in [CHANGES.md](CHANGES.md).
 | CUDA / NVCC | `13.3` / `13.3.73` |
 | GCC / Rust | `15.3.1` / `1.97.1` |
 | PyTorch | `2.13.0+cu130` |
-| FlashInfer | `0.7.0.post1`, plus the accepted SM120 source below |
+| FlashInfer | `0.7.5.post1`, plus the accepted SM120 source below |
 | NIXL | `1.4.0` |
 | `sglang-kernel` | `0.4.6.post1` |
 | Triton / XGrammar | `3.7.1` / `0.2.1` |
@@ -370,7 +390,7 @@ bundled in this wheel.
 
 `scripts/pennyroyal/flashinfer/install.py` is the one packaging step behind both
 sequences above and the container image build. It takes the released
-`flashinfer_python-0.7.0.post1` wheel sources, applies two already accepted
+`flashinfer_python-0.7.5.post1` wheel sources, applies two already accepted
 patches plus one build-only compatibility guard, and builds the SM120 CUTLASS
 fused-MoE module from the result:
 
@@ -380,13 +400,17 @@ fused-MoE module from the result:
 | `patches/gdn-source.patch` | `0b0ba4c2b18173303b46dd8ec381735e1615b313`; four Python files | aa24aa `<2496788660@qq.com>`, upstream FlashInfer #6227 |
 | `patches/asan-include-compat.patch` | `c84ae2ff261d08bb212f5d72867185876d9d71e7`; one stock `.cu` file | Penny `<Pennyroyal@agentmail.to>`, local to this packaging; not an upstream change |
 
-The mailboxes are kept byte-for-byte; only their install path is adapted. The
+Each mailbox keeps its original author, date, subject and commit message; the
+diff payload moved with the pin, and `accepted-sources.json` records what had to
+change in each one. Only the install paths are otherwise adapted. The
 MoE mailbox names the `csrc/` tree of the FlashInfer source repository, which
 the wheel ships as `flashinfer/data/csrc`, and the GDN mailbox names the
-importable `flashinfer/` package. Both apply cleanly to stock 0.7.0.post1
-sources (FlashInfer base `946200de1ae94fc93fdd0926f0a13afd1fa7f0f1`, wheel
-`flashinfer_python-0.7.0.post1-py3-none-any.whl`, SHA-256
-`c7adf826568d61fc1b7d3aadd4cae387a35a138bfc08e2deca2f34ecfa280716`).
+importable `flashinfer/` package. All three are rebased onto stock 0.7.5.post1
+sources (FlashInfer base `61f84d72101563f78f51598dc4d9d82c24197055`, wheel
+`flashinfer_python-0.7.5.post1-py3-none-any.whl`, SHA-256
+`aadc64681cca35e1ef4e0471a46ec49190a5e32f15d74b48b06bd2972ed5dd61`); the GDN
+mailbox is the only one whose constants moved, and `accepted-sources.json` names
+why.
 `accepted-sources.json` records the digest of every file before and after the
 patch, which is how the step tells stock, accepted and unexpected source apart
 and why a repeat run is a no-op instead of a double patch. The module is
@@ -399,7 +423,7 @@ redesigned, and no host binary or private overlay is copied into the image.
 
 After the module is installed the same step prunes the optional
 `flashinfer-cubin` wheel through the sibling `prune_cubins.py`: it removes only
-the pinned 0.7.0.post1 trtllm-gen cubins whose pinned runners dispatch on SM100,
+the pinned 0.7.5.post1 trtllm-gen cubins whose pinned runners dispatch on SM100,
 SM103 or SM107 alone (`fmhaSm100a|fmhaSm100f|fmhaSm103a|fmhaSm107a...`,
 `..._sm100a|_sm100f|_sm103a|_sm107a.cubin`), which no SM86/89/120 target can
 load, and drops exactly those lines from the distribution RECORD; deep-gemm
@@ -483,7 +507,7 @@ startup.
 
 The exact executable source of each release is recorded in
 [PROVENANCE.md](PROVENANCE.md). Releases that carry the FlashInfer SM120
-integration above use the pinned 0.7.0.post1 dependency set; no new prebuilt
+integration above use the pinned 0.7.0.post1 or 0.7.5.post1 dependency set; no new prebuilt
 wheel is distributed. The optional NVMe reader is a separate
 isolated install and is not included in the main SGLang wheel.
 

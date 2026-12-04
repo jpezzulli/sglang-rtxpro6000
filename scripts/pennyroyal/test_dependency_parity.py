@@ -342,11 +342,11 @@ class DependencyParityTests(unittest.TestCase):
             grouped["https://download.pytorch.org/whl/cu130"],
         )
         self.assertIn(
-            "flashinfer-jit-cache-sm120f===0.7.0.post1+cu130",
+            "flashinfer-jit-cache-sm120f===0.7.5.post1+cu130",
             grouped["https://flashinfer.ai/whl/cu130"],
         )
         self.assertIn(
-            "flashinfer-cubin===0.7.0.post1", grouped["https://flashinfer.ai/whl"]
+            "flashinfer-cubin===0.7.5.post1", grouped["https://flashinfer.ai/whl"]
         )
 
     def test_a_group_that_names_no_package_is_an_error(self):
@@ -363,7 +363,7 @@ class DependencyParityTests(unittest.TestCase):
                 if name not in ("sglang", "types-pyyaml", "flashinfer-cubin")
             ]
             + [
-                {"name": "flashinfer_cubin", "version": "0.7.0.post1"},
+                {"name": "flashinfer_cubin", "version": "0.7.5.post1"},
                 {"name": "nixl_cu13", "version": "1.4.0"},
                 {"name": "pip", "version": "26.2.1"},
                 {"name": "setuptools", "version": "84.0.0"},
@@ -390,7 +390,7 @@ class DependencyParityTests(unittest.TestCase):
             refreshed["packages"]["brand-new-thing"],
             {"version": "1.2.3", "class": "unclassified"},
         )
-        self.assertEqual(refreshed["qualified"]["distributions"], 232)
+        self.assertEqual(refreshed["qualified"]["distributions"], 233)
         handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
         handle.write(MODULE.dumps(refreshed))
         handle.close()
@@ -523,7 +523,7 @@ class DependencyParityTests(unittest.TestCase):
     def test_the_baseline_itself_still_says_what_the_release_agreed(self):
         self.assertEqual(QUALIFIED["python"], "3.12.13")
         self.assertEqual(QUALIFIED["platform"], "linux-x86_64")
-        self.assertEqual(QUALIFIED["distributions"], 231)
+        self.assertEqual(QUALIFIED["distributions"], 232)
         self.assertEqual(
             MANIFEST["packages"]["sglang-kernel"]["version"], "0.4.6.post1"
         )
@@ -536,7 +536,7 @@ class DependencyParityTests(unittest.TestCase):
         self.assertEqual(
             MANIFEST["packages"]["flashinfer-cubin"]["origin"],
             "https://github.com/flashinfer-ai/flashinfer/releases/download/"
-            "v0.7.0.post1/flashinfer_cubin-0.7.0.post1-py3-none-any.whl",
+            "v0.7.5.post1/flashinfer_cubin-0.7.5.post1-py3-none-any.whl",
         )
         self.assertEqual(MODULE.ACCEPTED_HUMMING_INSTALLED, "0.1.10")
         self.assertEqual(

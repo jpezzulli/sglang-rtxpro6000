@@ -33,7 +33,7 @@ dependencies = [
   "einops",
   "fastapi",
   "flash-attn-4>=4.0.0b18",
-  "flashinfer_python[cu13]==0.7.0.post1", # keep it aligned with jit-cache version in Dockerfile
+  "flashinfer_python[cu13]==0.7.5.post1", # keep it aligned with jit-cache version in Dockerfile
   "gguf",
   "humming-kernels[cu13]==0.1.12",
   "interegular",
@@ -46,8 +46,9 @@ dependencies = [
   "ninja",
   "numba==0.65.1",
   "numpy",
-  # flashinfer-python 0.7.0.post1's [cu13] extra requires nvidia-cutlass-dsl>=4.7.0a0.
-  "nvidia-cutlass-dsl[cu13]==4.7.1",
+  # flashinfer-python 0.7.5.post1's [cu13] extra requires nvidia-cutlass-dsl>=4.8.0, and its
+  # SM12x NVFP4 CuTe-DSL MoE runner is the reason for that floor.
+  "nvidia-cutlass-dsl[cu13]==4.8.0",
   "nvidia-mathdx==25.6.0",
   "nvidia-ml-py",
   "openai==2.6.1",

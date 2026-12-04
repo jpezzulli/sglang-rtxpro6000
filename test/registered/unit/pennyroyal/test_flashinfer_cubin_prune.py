@@ -2,7 +2,7 @@
 
 No GPU, no container and no wheel download: the rules are exercised against a
 synthetic installed flashinfer-cubin whose paths and RECORD sizes mirror the
-pinned 0.7.0.post1 distribution (cubins/<40-hex>/batched_gemm-*/, gemm-*/ and
+pinned 0.7.5.post1 distribution (cubins/<40-hex>/batched_gemm-*/, gemm-*/ and
 fmha/trtllm-gen/, with the sm100a/sm100f/sm103a/sm107a trtllm-gen kernels that
 the pinned runners dispatch only on SM100/103/107). The unsupported families
 are removed, every other recorded byte is retained, and the distribution
@@ -73,7 +73,7 @@ def pruner():
     return module
 
 
-def installed_cubin(site: Path, version: str = "0.7.0.post1") -> Path:
+def installed_cubin(site: Path, version: str = "0.7.5.post1") -> Path:
     """A stand-in site-packages holding one installed flashinfer-cubin."""
     for rel, size in FAMILIES.items():
         target = site / rel
@@ -189,7 +189,7 @@ def test_an_unpinned_cubin_version_fails_before_any_removal(tmp_path):
     module = pruner()
     site = tmp_path / "site"
     installed_cubin(site, version="0.6.17")
-    raises(lambda: module.prune(site), "not the pinned 0.7.0.post1")
+    raises(lambda: module.prune(site), "not the pinned 0.7.5.post1")
     for rel in UNSUPPORTED:
         assert (site / rel).is_file(), rel
 
