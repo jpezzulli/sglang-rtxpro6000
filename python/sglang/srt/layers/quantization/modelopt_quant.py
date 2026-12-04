@@ -2979,13 +2979,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
 
         if moe_runner_backend.is_flashinfer_sm12x_nvfp4():
+            import sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4  # noqa: F401
             from sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4 import (
                 sm12x_nvfp4_rejection_reason,
             )
             from sglang.srt.layers.moe.utils import get_moe_a2a_backend
             from sglang.srt.runtime_context import get_server_args
-
-            import sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4  # noqa: F401
 
             server_args = get_server_args()
             reason = sm12x_nvfp4_rejection_reason(
