@@ -13,8 +13,9 @@ With the flag on the page dimension moves to ``program_id(1)``: one program per
 slot, logical position, ring state slot, trailing-group ring slots) are written
 by the row's first page program only.  Every store is the same value at the
 same address as the serial launch, so the buffers must come out bit-identical
--- that is what the parity and reference cases check, at the fixed W4 and W8
-ring widths the pool derives (and one generic multi-group width).
+-- that is what the parity and reference cases check, at the non-speculative,
+W4-launch and W8-launch layouts covered here: the pool derives those three
+widths and can hand out others.
 
 Run on CPU (no GPU, triton's interpret mode executes the kernel on CPU):
     TRITON_INTERPRET=1 python -m pytest test/registered/unit/layers/attention/test_qsa_graph_metadata_pages.py
@@ -45,16 +46,25 @@ RATIO = 4
 SENTINEL = -7
 INTERPRET = triton.knobs.runtime.interpret
 
-# The shipped ring widths come from the pool derivation, not from a guess: W4 is
-# the default window, W8 the optional fixed build (PENNY_SPEC_WIDTH).
+# The non-speculative, W4-launch and W8-launch layouts covered here take their
+# ring widths from the pool derivation, not from a guess: one group with no
+# speculation, two for a W4 launch, three for a W8 launch.  Since #130
+# (5ee31ece97d) a W4 launch takes two groups, because the published window can
+# land on slots a retained prefix group still has to read (see
+# ``pending_ring_groups_required``).  Which launch asks for which width is the
+# recipe's: the 3.2 NEXTN recipes set PENNY_MTP_POLICY, where a tiered/adaptive
+# launch sizes the ring for W8 (an adaptive step down to W4 reuses that
+# allocation) and a fixed-w4 launch sizes it for W4.
+NO_SPEC_GROUPS = QSATokenToKVPool.pending_ring_num_groups(
+    max_num_draft_tokens=None, compress_ratio=RATIO
+)
 W4_GROUPS = QSATokenToKVPool.pending_ring_num_groups(
     max_num_draft_tokens=4, compress_ratio=RATIO
 )
 W8_GROUPS = QSATokenToKVPool.pending_ring_num_groups(
     max_num_draft_tokens=8, compress_ratio=RATIO
 )
-GENERIC_GROUPS = 2
-RING_WIDTHS = (W4_GROUPS, W8_GROUPS, GENERIC_GROUPS)
+RING_WIDTHS = (NO_SPEC_GROUPS, W4_GROUPS, W8_GROUPS)
 
 
 def _device() -> str:
@@ -81,16 +91,28 @@ def _buffers(rows, max_pages, device):
     }
 
 
-def _inputs(rows, max_pages, num_requests=8, device="cpu", seed=1234, row_pages=None):
+def _inputs(
+    rows,
+    max_pages,
+    num_requests=8,
+    device="cpu",
+    seed=1234,
+    row_pages=None,
+    row_tokens=None,
+):
     """Draft-loop-shaped row set: one request per row, long growing contexts.
 
     The kernel reads ``req_to_token[req, seq_len - 1]`` unmasked, so the fixture
     keeps every length inside the row's own width. ``row_pages`` lets a case make
     the request row narrower than the graph page table, which is what leaves
-    table entries unmasked-out (and still sentinel) at the tail.
+    table entries unmasked-out (and still sentinel) at the tail. ``row_tokens``
+    instead sets an arbitrary (possibly not full-page-multiple) row width, which
+    is what exercises the last in-row page start in a trailing partial page.
     """
     generator = torch.Generator(device="cpu").manual_seed(seed)
-    stride = (row_pages or max_pages) * FULL_PAGE
+    stride = (
+        row_tokens if row_tokens is not None else (row_pages or max_pages) * FULL_PAGE
+    )
     req_to_token = torch.randint(
         0,
         1 << 20,
@@ -169,7 +191,7 @@ def _reference(seq, req, req_to_token, max_pages, num_groups, page_block):
             dim=1,
         ).to(torch.int32),
     }
-    limit = min(max_pages, stride // FULL_PAGE)
+    limit = min(max_pages, -(-stride // FULL_PAGE))  # ceiling: last in-row start too
     page_ids = torch.full((rows, max_pages), SENTINEL, dtype=torch.int64)
     # The kernel reads the FULL_PAGE-strided columns of the request row: the
     # first slot of each page is that page's id.
@@ -211,9 +233,16 @@ class TestRowMetadataGrid(unittest.TestCase):
 
     def test_shipped_ring_widths_are_the_pool_derivation(self):
         """Labels used below must match the pool, not a hard-coded assumption."""
-        self.assertEqual(W4_GROUPS, 1, "fixed W4/default stays a single group")
+        self.assertEqual(
+            NO_SPEC_GROUPS, 1, "only a one-row window keeps the single-group layout"
+        )
+        self.assertEqual(
+            W4_GROUPS, 2, "fixed W4/R4 spans the window plus the retained prefix"
+        )
         self.assertEqual(W8_GROUPS, 3, "fixed W8/R4 spans 3 ring groups")
-        self.assertEqual(len(set(RING_WIDTHS)), 3, "W8 differs from W4 and generic")
+        self.assertEqual(
+            sorted(RING_WIDTHS), [1, 2, 3], "three distinct widths, every one covered"
+        )
 
     def test_ragged_page_count_rounds_up(self):
         self.assertEqual(gm.qsa_row_metadata_grid(2, 129, 128, True), (2, 2))
@@ -344,11 +373,18 @@ class TestKernelParity(unittest.TestCase):
     """Flag on vs off must be bit-identical on every output buffer."""
 
     def _compare(
-        self, rows, max_pages, num_groups, page_block=None, device=None, row_pages=None
+        self,
+        rows,
+        max_pages,
+        num_groups,
+        page_block=None,
+        device=None,
+        row_pages=None,
+        row_tokens=None,
     ):
         device = device or _device()
         seq, req, req_to_token = _inputs(
-            rows, max_pages, device=device, row_pages=row_pages
+            rows, max_pages, device=device, row_pages=row_pages, row_tokens=row_tokens
         )
         self.assertLess(
             int(seq.max()) - 1,
@@ -394,8 +430,10 @@ class TestKernelParity(unittest.TestCase):
             )
 
     def test_bit_exact_at_the_served_page_count(self):
-        # The table the current recipes actually allocate: 8192 pages, so the
-        # serial form walks 64 trips while the parallel form spreads 64 CTAs.
+        # The nominal served width, 524288 tokens at 64-token pages -- the graph
+        # table is sized from the served geometry rather than the physical KV
+        # allocation -- so the serial form walks 64 trips while the parallel
+        # form spreads 64 CTAs.
         self._compare(1, SERVED_PAGES, num_groups=W4_GROUPS)
 
     def test_bit_exact_at_the_donors_measured_page_count(self):
@@ -412,9 +450,10 @@ class TestKernelParity(unittest.TestCase):
                 self._compare(2, pages, num_groups=W4_GROUPS)
 
     def test_bit_exact_for_every_supported_ring_width(self):
-        # Fixed W4/default (1 group), the optional fixed W8 (3 groups at R4) and
-        # a generic multi-group width: the page split must not move a single ring
-        # or state slot at any of them.
+        # The three layouts this case covers: non-speculative (1 group), a W4
+        # launch (2 groups at R4) and a W8 launch (3 groups at R4).  The pool can
+        # hand out other widths; the page split must not move a single ring or
+        # state slot at any of these.
         for num_groups in RING_WIDTHS:
             with self.subTest(num_groups=num_groups):
                 self._compare(4, 512, num_groups=num_groups)
@@ -433,6 +472,21 @@ class TestKernelParity(unittest.TestCase):
             "entries past the request row are not written by either launch",
         )
         self.assertTrue(torch.all(serial["page_table"][:, :130] != SENTINEL))
+
+    def test_bit_exact_on_an_unaligned_row_width(self):
+        # A 140-token row (2 full pages + a partial page starting at column 128)
+        # must write its third, trailing in-row page start (a ceiling, not a
+        # floor) and keep the past-row tail masked, identically flag on/off.
+        serial = self._compare(4, 16, num_groups=W4_GROUPS, row_tokens=140)
+        # ceil(140/64) == 3 page starts; column index 2 is the last in-row start.
+        self.assertTrue(
+            torch.all(serial["page_table"][:, 3:] == SENTINEL),
+            "starts at/after the row width stay masked in both launches",
+        )
+        self.assertFalse(
+            torch.all(serial["page_table"][:, 2] == SENTINEL),
+            "the trailing partial page's real start (column 128) must be written",
+        )
 
 
 class TestKernelMatchesReference(unittest.TestCase):
