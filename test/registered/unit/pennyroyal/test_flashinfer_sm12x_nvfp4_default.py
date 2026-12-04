@@ -967,11 +967,16 @@ def test_pinned_dependency_and_source_carry_stay_one_identity():
     assert baseline["flashinfer-python"]["version"] == version
     for name in ("flashinfer-jit-cache", "flashinfer-jit-cache-sm120f"):
         assert baseline[name]["version"] == f"{version}+cu130", name
-    assert baseline["flashinfer-cubin"]["version"] == version
-    assert (
-        Path(baseline["flashinfer-cubin"]["origin"]).name
-        == f"flashinfer_cubin-{version}-py3-none-any.whl"
-    )
+    # The optional cubin wheel is no longer a qualified-native distribution: the
+    # SM12x target runs CuTe kernels and the draft uses the SM120f provider and the
+    # package-local AOT, so nothing here loads the wheel's trtllm-gen payload. When
+    # an environment does install it, the pruner still pins it to this family.
+    if "flashinfer-cubin" in baseline:
+        assert baseline["flashinfer-cubin"]["version"] == version
+        assert (
+            Path(baseline["flashinfer-cubin"]["origin"]).name
+            == f"flashinfer_cubin-{version}-py3-none-any.whl"
+        )
     # The runner needs the CuTe DSL family the wheel itself asks for, and the
     # quack pin it shares the environment with still admits it.
     dsl = baseline["nvidia-cutlass-dsl"]["version"]

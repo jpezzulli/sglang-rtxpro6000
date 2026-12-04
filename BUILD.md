@@ -55,6 +55,10 @@ uv pip install --prerelease=allow --index-strategy unsafe-best-match \
   --extra-index-url https://docs.sglang.ai/whl/cu130/ \
   --no-build-isolation -e python
 
+# The `-e python` step above resolves FastSafetensors, the accepted loader the
+# Flash-Next launchers select: it is declared for the supported platform (Linux
+# x86_64) in python/pyproject.toml, so there is no separate install step.
+
 .venv/bin/python scripts/pennyroyal/flashinfer/install.py
 ```
 
@@ -106,11 +110,19 @@ uv pip install --prerelease=allow --index-strategy unsafe-best-match \
 uv pip install --no-deps --index-url https://flashinfer.ai/whl/cu130 \
   'flashinfer-jit-cache==0.7.5.post1+cu130' \
   'flashinfer-jit-cache-sm120f==0.7.5.post1+cu130'
-# The optional cubin wheel is part of the same family: leave it out and nothing
-# breaks, but an older one left in place is refused by the packaging step below
-# (it prunes the pinned version's payload and will not guess about another).
-uv pip install --no-deps --index-url https://flashinfer.ai/whl \
-  'flashinfer-cubin==0.7.5.post1'
+
+# The accepted stack loads FastSafetensors, the accepted loader (host-staged in the
+# qualification; it keeps the host-RAM PLE / n-gram shards on the buffered CPU
+# reader). It is declared for the supported platform in python/pyproject.toml, so
+# the fresh `-e python` install above resolves it; this update path uses --no-deps,
+# so add it once (Linux x86_64 only):
+uv pip install 'fastsafetensors==0.5.0'
+
+# flashinfer-cubin is no longer part of the accepted stack: the SM12x target runs
+# CuTe kernels and the draft uses the SM120f provider plus the package-local AOT, so
+# nothing here loads the wheel's trtllm-gen payload. It stays OPTIONAL — an
+# environment that installs the pinned wheel is still pruned and checked by
+# install.py below; an older one left in place is refused rather than guessed about.
 
 # The SM12x runner is a CuTe DSL kernel, so the DSL family moves with it. Let the
 # resolver bring the DSL's own dependencies (portalocker is new to the baseline
@@ -124,9 +136,12 @@ This updates SGLang without re-resolving the existing dependencies: the release
 keeps the PyTorch, `sglang-kernel` and NIXL packages of the v2.5.x dependency
 base, and only the FlashInfer family moves, to the pin this source names
 (`flashinfer-python[cu13]==0.7.5.post1`; the older tags here have 0.6.17). The JIT
-cache family is one optional part of the block, `flashinfer-cubin` the other:
-uninstalling either works, and FlashInfer then compiles or downloads what it needs
-on first use. FlashInfer's own import-time version check is switched off by this
+cache family is one optional part of the block. The `flashinfer-cubin` wheel is now
+optional and absent from the accepted stack entirely: the SM12x target runs CuTe
+kernels and the draft uses the SM120f provider and the package-local AOT, so nothing
+loads the wheel's trtllm-gen payload, but an environment that still installs the
+pinned wheel is pruned and checked the same way. Uninstalling either optional part
+works, and FlashInfer then compiles or downloads what it needs on first use. FlashInfer's own import-time version check is switched off by this
 runtime (`gdn_flashinfer.py` defaults `FLASHINFER_DISABLE_VERSION_CHECK=1`; left
 enabled, upstream raises at import when `flashinfer-cubin` is at another version
 and warns then ignores a JIT-cache shim or provider whose version differs, and the
@@ -306,11 +321,40 @@ are recorded in [CHANGES.md](CHANGES.md).
 | FlashInfer | `0.7.5.post1`, plus the accepted SM120 source below |
 | NIXL | `1.4.0` |
 | `sglang-kernel` | `0.4.6.post1` |
+| FastSafetensors (accepted loader) | `0.5.0` (cp312 manylinux_2_27/_2_28, x86_64) |
 | Triton / XGrammar | `3.7.1` / `0.2.1` |
 
 These are the versions used for the release. A fresh native install can
 resolve newer versions of unpinned packages. Use the release container for
 the packaged environment.
+
+The qualified capture (2026-12-03) is the accepted 3.2 source (`8e3106c3`) imported
+ahead of a Python 3.12.13 environment at
+`/opt/sglang/candidates/megamoe-3.2-20261202/venv` with the FastSafetensors overlay
+from `/opt/sglang/candidates/startup-3.2-fastsafetensors-20261202/packages`; 232
+native distributions. The editable metadata there reads
+`0.5.24.dev641+g87c35c28e`, an earlier editable origin, recorded as provenance only
+— the image derives its own checkout version under the published
+`0.5.19+g<image revision>` convention, which is separate from the Penny Royal 3.2.0
+user version and from that stale native string.
+
+<a id="operator-tuning"></a>
+
+### Operator tuning and the wide verify levers
+
+The maintained launchers select the four wide/grouped verify levers
+(`QWEN_J_WIDE_FP8LIN`, `QWEN_EP_HC_WIDE`, `QWEN_I_WIDE_LMHEAD`,
+`QWEN_A_MQA_DEC_GRP`) at the qualified value of `1` on the supported TP1 launch, and
+leave them unset on any topology 3.2 has not confirmed, where the runtime keeps its
+untouched-shape fallback. Export any of them before launch to opt a single lever out
+(`=0`) or to force it on at another topology; the launcher never overwrites a value
+the operator already set.
+
+Flash-Next throughput measured during this qualification also ran with two further
+operator switches, `SGLANG_TRITON_PDL=1` and `SGLANG_ADAPTIVE_TARGET_AUTOTUNE=1`,
+both default-off in the runtime and deliberately not made public launcher defaults.
+Reported numbers therefore reflect that operator tuning; they are not claimed to
+equal the throughput of a launch on a different recipe or with these switches off.
 
 <a id="dependency-baseline"></a>
 
@@ -323,9 +367,16 @@ build tag, classified as a runtime dependency, a build tool, a native-only
 development tool the image excludes, a source build (`nixl`, from the pinned POSIX
 commit below), the editable checkout -- checked against the revision it is built
 from, never against the stale metadata of another checkout -- or the exact version
-of an image-only addition (`types-PyYAML`). Excluding a tool is a claim that nothing
-installed asks for it: `pyelftools` looks like a development tool and ships, because
-the retained Humming wheel requires it unconditionally.
+of an image-only addition (`types-PyYAML`). The Flash-Next launchers load the
+checkpoint with FastSafetensors, the accepted loader, so it is a runtime pin here
+(host-staged in the qualification; declared for the supported platform in
+`python/pyproject.toml` so a native install gets it without a manual step). The
+optional `flashinfer-cubin` wheel is gone from the accepted set: the SM12x target
+runs CuTe kernels and the NEXTN draft uses the SM120f provider plus the
+package-local AOT, so nothing loads that wheel's trtllm-gen payload; `install.py`
+still prunes and checks it when an environment installs it. Excluding a tool is a
+claim that nothing installed asks for it: `pyelftools` looks like a development tool
+and ships, because the retained Humming wheel requires it unconditionally.
 
 `scripts/pennyroyal/dependency_parity.py` turns that list into the frozen install:
 `requirements` prints arbitrary-equality (`===`) pins, grouped by the one index that

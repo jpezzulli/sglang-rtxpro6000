@@ -59,8 +59,9 @@ RUN [[ "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]] \
 # the image. Each group is installed from the one index that publishes those exact
 # builds and every pin is arbitrary equality, so no base version can admit a
 # local-tagged sibling of the build it qualified. The two +cu130 provider pins of
-# the FlashInfer cache family are what keep the fused-MoE extension prebuilt, and
-# the cubin wheel is the runtime input the packaging step prunes below.
+# the FlashInfer cache family are what keep the fused-MoE extension prebuilt; the
+# optional cubin wheel is no longer installed, and the packaging step prunes it
+# only when an environment still carries it.
 RUN uv python install 3.12.13 \
     && uv venv --python 3.12.13 /opt/pennyroyal/.venv \
     && for index in $(.venv/bin/python scripts/pennyroyal/dependency_parity.py indexes); do \
@@ -95,11 +96,13 @@ RUN export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG="0.5.19+g${SOURCE_REVISION:
 # configurator and no first-launch compilation; the JIT objects stay in the
 # build stage. The step also guards one stock include of <sanitizer/...> that the
 # gcc15 package above does not ship, which is why the compile needs no sanitizer
-# development headers here either. The baseline installs the flashinfer-cubin
-# wheel, so this step also removes its trtllm-gen cubins that the pinned runners
-# dispatch only on SM100/103/107: no RTX GPU can load them, and pruning at this
-# layer, before the COPY below, is what keeps their bytes out of the published
-# image instead of merely deleting them in a later one.
+# development headers here either. The accepted stack no longer installs the
+# flashinfer-cubin wheel (SM12x runs CuTe kernels and the draft uses the SM120f
+# provider and the package-local AOT), so this step removes the trtllm-gen cubins
+# only when an environment still carries the pinned wheel: the cubins dispatch on
+# SM100/103/107 only, no RTX GPU can load them, and pruning at this layer, before
+# the COPY below, is what keeps their bytes out of the published image instead of
+# merely deleting them in a later one.
 # The compile is the single most expensive layer of this image and, unlike the
 # checkout above, it does not consume the SGLang source: it consumes the patched
 # FlashInfer sources, this toolchain, these flags and this ABI. The directory

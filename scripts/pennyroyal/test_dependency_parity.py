@@ -36,7 +36,6 @@ INTERPRETER = {"python": QUALIFIED["python"], "platform": QUALIFIED["platform"]}
 INDEXES = (
     MODULE.DEFAULT_INDEX,
     "https://download.pytorch.org/whl/cu130",
-    "https://flashinfer.ai/whl",
     "https://flashinfer.ai/whl/cu130",
 )
 EXCLUDED_TOOLS = (
@@ -346,7 +345,13 @@ class DependencyParityTests(unittest.TestCase):
             grouped["https://flashinfer.ai/whl/cu130"],
         )
         self.assertIn(
-            "flashinfer-cubin===0.7.5.post1", grouped["https://flashinfer.ai/whl"]
+            "fastsafetensors===0.5.0", grouped[MODULE.DEFAULT_INDEX]
+        )
+        # flashinfer-cubin is no longer installed at all: the SM12x target runs CuTe
+        # kernels and the draft uses the SM120f provider plus the package-local AOT,
+        # so the wheel's trtllm-gen payload has no consumer here.
+        self.assertNotIn(
+            "flashinfer-cubin===0.7.5.post1", MODULE.requirements(MANIFEST)
         )
 
     def test_a_group_that_names_no_package_is_an_error(self):
@@ -360,10 +365,9 @@ class DependencyParityTests(unittest.TestCase):
             [
                 {"name": name, "version": record["version"]}
                 for name, record in MANIFEST["packages"].items()
-                if name not in ("sglang", "types-pyyaml", "flashinfer-cubin")
+                if name not in ("sglang", "types-pyyaml")
             ]
             + [
-                {"name": "flashinfer_cubin", "version": "0.7.5.post1"},
                 {"name": "nixl_cu13", "version": "1.4.0"},
                 {"name": "pip", "version": "26.2.1"},
                 {"name": "setuptools", "version": "84.0.0"},
@@ -376,7 +380,7 @@ class DependencyParityTests(unittest.TestCase):
             refreshed["packages"]["torch"],
             {**MANIFEST["packages"]["torch"], "version": "2.14.0+cu130"},
         )
-        for name in ("nixl", "nixl-cu13", "flashinfer-cubin", "pip", "setuptools"):
+        for name in ("nixl", "nixl-cu13", "pip", "setuptools"):
             self.assertIn(name, refreshed["packages"], name)
         # Only the derived identity of the checkout is real, so a refresh keeps
         # the recorded provenance of the native source checkout.
@@ -406,6 +410,60 @@ class DependencyParityTests(unittest.TestCase):
     def test_the_committed_baseline_survives_a_round_trip(self):
         """The file is data a maintainer reviews, not a formatted blob."""
         self.assertEqual(MODULE.dumps(MANIFEST), MODULE.MANIFEST_PATH.read_text())
+
+    def test_the_qualified_loader_is_pinned_and_the_unproven_cubin_is_gone(self):
+        """The 3.2 gate reflects the actual qualified native environment.
+
+        The qualified native environment loads with FastSafetensors, so it carries
+        that as a shared runtime distribution, and it does NOT carry the
+        flashinfer-cubin distribution at all: the SM12x target runs CuTe kernels
+        and the NEXTN draft uses the SM120f provider plus the package-local AOT, so
+        the wheel's trtllm-gen payload has no consumer in the accepted path. A
+        distribution with no consumer is removed rather than kept as an image-only
+        addition that would silently waive runtime parity for nothing.
+        """
+        # FastSafetensors is a runtime pin on the default index, so the image and a
+        # declared supported install both get the accepted loader without a wrapper.
+        self.assertEqual(
+            MANIFEST["packages"]["fastsafetensors"].get("class", "runtime"), "runtime"
+        )
+        self.assertEqual(
+            MANIFEST["packages"]["fastsafetensors"]["version"], "0.5.0"
+        )
+        self.assertIn(
+            "fastsafetensors===0.5.0",
+            MODULE.requirements(MANIFEST, MODULE.DEFAULT_INDEX),
+        )
+        # No cubin entry, no cubin index, no cubin in the installed set: a native or
+        # image environment without it is clean, not a parity failure.
+        self.assertNotIn("flashinfer-cubin", MANIFEST["packages"])
+        self.assertNotIn(
+            "https://flashinfer.ai/whl", MODULE.indexes(MANIFEST)
+        )
+        self.assertEqual(self.problems(qualified_environment()), [])
+        # The stale editable metadata is provenance of the actual observation, not
+        # a runtime source: check judges the checkout-derived version instead.
+        self.assertEqual(
+            MANIFEST["packages"]["sglang"]["version"], "0.5.24.dev641+g87c35c28e"
+        )
+        self.assertEqual(
+            MANIFEST["qualified"]["environment"],
+            "/opt/sglang/candidates/megamoe-3.2-20261202/venv",
+        )
+        self.assertEqual(
+            MANIFEST["qualified"]["sglang_source"],
+            "8e3106c31d127c2422882853988fdfbb046cce8f",
+        )
+        additions = sum(
+            1
+            for record in MANIFEST["packages"].values()
+            if record.get("class") == MODULE.IMAGE_ADDITION
+        )
+        self.assertEqual(
+            len(MANIFEST["packages"]) - additions,
+            MANIFEST["qualified"]["distributions"],
+        )
+        self.assertEqual(MANIFEST["qualified"]["distributions"], 232)
 
     def test_the_commands_the_image_build_runs(self):
         def run(*arguments):
@@ -534,9 +592,20 @@ class DependencyParityTests(unittest.TestCase):
             MANIFEST["packages"]["pyelftools"].get("class", "runtime"), "runtime"
         )
         self.assertEqual(
-            MANIFEST["packages"]["flashinfer-cubin"]["origin"],
-            "https://github.com/flashinfer-ai/flashinfer/releases/download/"
-            "v0.7.5.post1/flashinfer_cubin-0.7.5.post1-py3-none-any.whl",
+            MANIFEST["packages"]["fastsafetensors"]["origin"],
+            "https://files.pythonhosted.org/packages/3a/e4/b3b9feac988f3b401789ab6e4f810487e2a844a5fc8dd3021e7a21f930ff/"
+            "fastsafetensors-0.5.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+        )
+        self.assertEqual(
+            MANIFEST["packages"]["fastsafetensors"]["sha256"],
+            "cf8085203d83abbf2ea37edfb4b007cf1de521ab1cd29b46935f611d68c80d7d",
+        )
+        # The capture names the real qualified interpreter and imported source, not
+        # the earlier editable origin's stale metadata.
+        self.assertEqual(QUALIFIED["inspected"], "2026-12-03")
+        self.assertEqual(
+            QUALIFIED["sglang_source"],
+            "8e3106c31d127c2422882853988fdfbb046cce8f",
         )
         self.assertEqual(MODULE.ACCEPTED_HUMMING_INSTALLED, "0.1.10")
         self.assertEqual(

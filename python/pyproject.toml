@@ -32,6 +32,12 @@ dependencies = [
   "easydict",  # Required by remote model code (e.g. DeepSeek-OCR) loaded via trust_remote_code; validated by transformers 5.4+ check_imports
   "einops",
   "fastapi",
+  # The Flash-Next launchers load with FastSafetensors, the accepted loader. It is
+  # not an upstream SGLang dependency, so the Pennyroyal profile declares it for the
+  # one platform the wheel and qualification cover (cp312, manylinux, x86_64); a
+  # supported editable install gets it with no manual step and an unsupported host is
+  # not forced to resolve a wheel that does not exist for it.
+  "fastsafetensors==0.5.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
   "flash-attn-4>=4.0.0b18",
   "flashinfer_python[cu13]==0.7.5.post1", # keep it aligned with jit-cache version in Dockerfile
   "gguf",
