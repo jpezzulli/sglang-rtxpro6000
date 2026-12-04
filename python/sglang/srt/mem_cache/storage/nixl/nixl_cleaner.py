@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Iterable, Optional
 
 from sglang.srt.mem_cache.hicache_storage import PoolName
@@ -118,7 +119,19 @@ def warn_on_cache_filesystem_pressure(
     high_watermark: float,
 ) -> None:
     """Log a startup warning when a configured NIXL FILE cache filesystem is
-    full or at/above the configured high watermark.
+    full, reaches four fifths of the configured cleanup high watermark, or is
+    at/above that watermark.
+
+    The advisory threshold is exactly four fifths of the operator's own
+    ``high_watermark``, derived with ``Decimal`` and compared against the raw
+    integer statvfs counts (via the threshold's ``as_integer_ratio``) rather
+    than a hard-coded percentage. This scales for any preset and does not miss
+    the exact-boundary case to binary-float round-up (e.g. an 80.4% preset must
+    advise at exactly 64.32%, but the float ``80.4 * 4 / 5`` evaluates to
+    64.32000000000001 and skips it). The FULL and at/above-cleanup states are
+    decided first, and a non-finite (``nan``/``inf``) watermark -- which the
+    backend's float parser can produce -- simply skips the advisory instead of
+    raising inside the Decimal comparison.
 
     Retired-cache cleanup is owned by the user; this is a read-only inspection
     that never scans, deletes, or touches cache contents, and it runs even
@@ -163,18 +176,50 @@ def warn_on_cache_filesystem_pressure(
             exhausted = (total > 0 and available == 0) or (
                 inode_total > 0 and free_inodes == 0
             )
-            at_threshold = (
-                used_pct >= high_watermark or inode_used_pct >= high_watermark
-            )
-            if not (exhausted or at_threshold):
+            if exhausted:
+                state = "FULL"
+            elif used_pct >= high_watermark or inode_used_pct >= high_watermark:
+                state = (
+                    f"at or above the configured {high_watermark:.1f}% "
+                    "pressure threshold"
+                )
+            elif math.isfinite(high_watermark):
+                # Advisory fires at exactly four fifths of the operator's
+                # configured cleanup watermark. Express the threshold as its
+                # exact integer ratio and compare with integer cross-products,
+                # so very large statvfs counts never round through the Decimal
+                # context and a usage reading landing exactly on an 80.4%
+                # preset's 64.32% boundary is not skipped by the float
+                # ``80.4 * 4 / 5 == 64.32000000000001`` round-up. The message
+                # preserves the precise configured watermark (e.g. 85.12 ->
+                # 68.096%, not 85.1 -> 68.08%).
+                warning_watermark = Decimal(str(high_watermark)) * 4 / 5
+                ratio_num, ratio_den = warning_watermark.as_integer_ratio()
+                if (
+                    total > 0
+                    and (total - available) * 100 * ratio_den >= ratio_num * total
+                ) or (
+                    inode_total > 0
+                    and (inode_total - free_inodes) * 100 * ratio_den
+                    >= ratio_num * inode_total
+                ):
+                    advisory_pct = format(warning_watermark, "f")
+                    configured_pct = format(Decimal(str(high_watermark)), "f")
+                    state = (
+                        f"at or above the {advisory_pct}% startup advisory "
+                        f"(four fifths of the configured {configured_pct}% "
+                        "cleanup threshold)"
+                    )
+                else:
+                    continue
+            else:
+                # A nan/inf cleanup watermark has no sensible fraction; the
+                # FULL and cleanup states above already handled what applies.
                 continue
-            state = (
-                "FULL"
-                if exhausted
-                else f"at or above the configured {high_watermark:.1f}% pressure threshold"
-            )
             inode_note = (
-                f", {free_inodes} of {inode_total} inodes free" if inode_total > 0 else ""
+                f", {free_inodes} of {inode_total} inodes free"
+                if inode_total > 0
+                else ""
             )
             logger.warning(
                 "HiCacheNixl: the filesystem holding cache path %s is %s "

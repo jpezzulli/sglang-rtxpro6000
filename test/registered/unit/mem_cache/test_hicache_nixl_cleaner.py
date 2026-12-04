@@ -852,7 +852,9 @@ class TestCacheFilesystemPressureWarning(CustomTestCase):
         self.assertIn("85.0% used", message)
         self.assertIn("GiB free", message)
         self.assertIn("old cache namespaces you know are no longer used", message)
-        self.assertIn("leave this active cache path and its contents untouched", message)
+        self.assertIn(
+            "leave this active cache path and its contents untouched", message
+        )
         self.assertNotIn(self.base_dirs[1], message, "one line per filesystem")
 
     def test_adequate_space_stays_quiet(self):
@@ -873,7 +875,9 @@ class TestCacheFilesystemPressureWarning(CustomTestCase):
             probed.append(target)
             return self._vfs(1000, 0)
 
-        with mock.patch.object(os, "statvfs", side_effect=fake_statvfs), self.assertLogs(
+        with mock.patch.object(
+            os, "statvfs", side_effect=fake_statvfs
+        ), self.assertLogs(
             "sglang.srt.mem_cache.storage.nixl.nixl_cleaner", level="WARNING"
         ) as logs:
             warn_on_cache_filesystem_pressure([missing], 80.0)
@@ -887,11 +891,71 @@ class TestCacheFilesystemPressureWarning(CustomTestCase):
         self.assertIn("FULL", message)
         self.assertIn("0 of 1000 inodes free", message)
 
-    def test_configured_high_watermark_is_honored(self):
-        # 85% used stays quiet under a configured 90% threshold...
-        self._no_warn(self._vfs(1000, 150), high_watermark=90.0)
-        # ...and warns at the default 80%.
-        self.assertIn("85.0% used", self._warn_logs(self._vfs(1000, 150)))
+    def test_advisory_follows_configured_high_watermark(self):
+        # The warning threshold is four fifths of the operator's own cleanup
+        # watermark, not a fixed percentage: 85% high -> 68% advisory. Below
+        # the advisory stays quiet, exactly at it warns with both thresholds
+        # named, and at/above the cleanup watermark keeps the original report.
+        self._no_warn(self._vfs(10000, 3201), high_watermark=85.0)  # 67.99% used
+        advisory = self._warn_logs(self._vfs(10000, 3200), high_watermark=85.0)  # 68.0%
+        self.assertIn("68.0% startup advisory", advisory)
+        self.assertIn("configured 85.0% cleanup threshold", advisory)
+        # Between advisory and cleanup watermark: still the advisory wording.
+        self.assertIn(
+            "68.0% startup advisory",
+            self._warn_logs(self._vfs(10000, 1600), high_watermark=85.0),  # 84.0%
+        )
+        # At/above the configured cleanup watermark: the original report text.
+        cleanup = self._warn_logs(self._vfs(10000, 1500), high_watermark=85.0)  # 85.0%
+        self.assertIn("at or above the configured 85.0% pressure threshold", cleanup)
+        self.assertNotIn("startup advisory", cleanup)
+
+    def test_custom_high_watermark_scales_advisory(self):
+        # A 54.6% preset advises at exactly 43.68% (four fifths of 54.6), and
+        # the message prints the precise threshold, not a rounded 43.7%. Just
+        # below stays quiet; landing exactly on it warns.
+        self._no_warn(self._vfs(10000, 5634), high_watermark=54.6)  # 43.66% used
+        message = self._warn_logs(self._vfs(10000, 5632), high_watermark=54.6)  # 43.68%
+        self.assertIn("43.68% startup advisory", message)
+        self.assertIn("configured 54.6% cleanup threshold", message)
+
+    def test_exact_boundary_advise_is_not_lost_to_float_round_up(self):
+        # Confirmed red: an 80.4% preset must advise at exactly 64.32%, but the
+        # float 80.4 * 4 / 5 == 64.32000000000001 and skipped a 6,432/10,000
+        # filesystem. The Decimal threshold + integer-count comparison must fire
+        # precisely on the boundary and stay quiet a hair below it.
+        self._no_warn(self._vfs(10000, 3569), high_watermark=80.4)  # 64.31% used
+        message = self._warn_logs(self._vfs(10000, 3568), high_watermark=80.4)  # 64.32%
+        self.assertIn("64.32% startup advisory", message)
+        self.assertIn("configured 80.4% cleanup threshold", message)
+
+    def test_precise_watermark_keeps_full_threshold_precision(self):
+        # A 2-decimal preset must not be truncated in the advisory: four fifths
+        # of 85.12% is 68.096%, so the message names both precisely. Uses counts
+        # that land exactly on the threshold (2,128/3,125 == 68.096%).
+        self._no_warn(self._vfs(3125, 998), high_watermark=85.12)  # 68.064% used
+        message = self._warn_logs(self._vfs(3125, 997), high_watermark=85.12)  # 68.096%
+        self.assertIn("68.096% startup advisory", message)
+        self.assertIn("configured 85.12% cleanup threshold", message)
+
+    def test_nan_watermark_still_reports_full(self):
+        # The backend's float parser accepts 'nan'. FULL and the cleanup-watermark
+        # state are decided before any Decimal work, so a full filesystem still
+        # reports FULL and a nan advisory threshold is simply skipped rather than
+        # raising InvalidOperation and suppressing the warning.
+        message = self._warn_logs(self._vfs(1000, 0), high_watermark=float("nan"))
+        self.assertIn("FULL", message)
+        self.assertIn("0.00 GiB free", message)
+        # A nan watermark with free space has no defined fraction -> stays quiet.
+        self._no_warn(self._vfs(1000, 150), high_watermark=float("nan"))
+
+    def test_inode_use_triggers_early_advisory(self):
+        # Plenty of free bytes but inode use reaches the advisory threshold.
+        message = self._warn_logs(
+            self._vfs(10000, 5000, files=1000, favail=320), high_watermark=85.0
+        )
+        self.assertIn("68.0% startup advisory", message)
+        self.assertIn("320 of 1000 inodes free", message)
 
     def test_missing_relative_target_still_warns(self):
         # _parse_storage_dirs preserves relative paths; the probe must be
@@ -905,9 +969,7 @@ class TestCacheFilesystemPressureWarning(CustomTestCase):
 
         with mock.patch.object(
             os, "getcwd", return_value=self.test_dir
-        ), mock.patch.object(
-            os, "statvfs", side_effect=fake_statvfs
-        ), self.assertLogs(
+        ), mock.patch.object(os, "statvfs", side_effect=fake_statvfs), self.assertLogs(
             "sglang.srt.mem_cache.storage.nixl.nixl_cleaner", level="WARNING"
         ) as logs:
             warn_on_cache_filesystem_pressure([relative], 80.0)
@@ -970,9 +1032,7 @@ class TestCacheFilesystemPressureWarning(CustomTestCase):
                 if not isinstance(test, ast.Compare):
                     continue
                 left = test.left
-                if (
-                    isinstance(left, ast.Name) and left.id == "tp_rank"
-                ) or (
+                if (isinstance(left, ast.Name) and left.id == "tp_rank") or (
                     isinstance(left, ast.Attribute) and left.attr == "tp_rank"
                 ):
                     if (
