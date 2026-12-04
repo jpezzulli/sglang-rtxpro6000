@@ -39,11 +39,16 @@
 # Optional recipe knobs (PENNY_HICACHE_SIZE_GB, TP_SIZE, PENNY_PLE_BACKEND,
 # PENNY_REASONING_EFFORT, MAX_TOTAL_TOKENS, ...) are read by the startup script
 # from the container environment. This example forwards only PYTORCH_CUDA_ALLOC_CONF
-# below (and only when the caller exports it), under a private handoff name so it
+# and SERVED_MODEL_NAME below (and only when the caller exports them), the first
+# under a private handoff name so it
 # cannot leak into other container profiles; a WSL2 or any host can request
 # expandable_segments:False without editing the startup file, and an unset or empty
-# value adds no argument so the launch is unchanged. Set the other knobs in the
-# startup script, or add '-e NAME=value' to the docker arguments below.
+# value adds no argument so the launch is unchanged. A nonempty SERVED_MODEL_NAME
+# renames the OpenAI endpoint (issue #169): the maintained Flash-Next NEXTN
+# startup files serve it as one --served-model-name argument, empty or unset keeps
+# the qualified pennyroyal, and the warm-cache key note is in CONFIGURATION.md. Set
+# the other knobs in the startup script, or add '-e NAME=value' to the docker
+# arguments below.
 # The native-MTP width policy is one of those settings: the startup script names
 # it as PENNY_MTP_POLICY, with 'tiered' (the qualified default: block 8 at one
 # running request, block 4 at two or more), 'adaptive' (the v3.0.2 policy: block
@@ -152,6 +157,14 @@ docker_args=(
 # ordinary launch byte-for-byte the same.
 if [[ -n "${PYTORCH_CUDA_ALLOC_CONF:-}" ]]; then
   docker_args+=(-e "PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF=$PYTORCH_CUDA_ALLOC_CONF")
+fi
+
+# Forward an explicit serving alias (#169) so it reaches the startup script's own
+# ${SERVED_MODEL_NAME:-pennyroyal} expansion: one quoted -e pair, the whole value
+# as one variable, no eval and no word splitting. Unset or empty adds nothing, so
+# the default launch is byte-for-byte the unchanged pennyroyal name.
+if [[ -n "${SERVED_MODEL_NAME:-}" ]]; then
+  docker_args+=(-e "SERVED_MODEL_NAME=$SERVED_MODEL_NAME")
 fi
 
 # Mount the script's directory, not the file, and keep every custom location

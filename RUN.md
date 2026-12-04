@@ -8,7 +8,10 @@ native NEXTN MTP path is the maintained default and 27B's DFlash2 path is
 established and qualified; the Flash-Next DFlash2 path is an
 **experimental / alpha** opt-in that stays fully available with its existing
 recipe (see the [DFlash2 maturity note](README.md#dflash2-maturity)).
-Both profiles serve an OpenAI-compatible model named `pennyroyal`.
+Both profiles serve an OpenAI-compatible model named `pennyroyal`. The
+maintained native-MTP profiles also honour an optional `SERVED_MODEL_NAME`
+alias through every launch route (see
+[CONFIGURATION.md](CONFIGURATION.md#models-paths-and-identity)).
 
 Build the release with [BUILD.md](BUILD.md) first. Container users should
 follow the separate [container guide](docker/pennyroyal/README.md).
@@ -211,7 +214,8 @@ curl -fsS http://127.0.0.1:8001/v1/chat/completions \
 
 Run several ordinary thinking-enabled warmups before measuring. Let requests
 finish or cancel them through the protocol; terminal signals do not exercise
-normal request cleanup.
+normal request cleanup. If you set a custom `SERVED_MODEL_NAME` alias, replace
+`"model":"pennyroyal"` above with the exact id that `/v1/models` reports.
 
 ## Host memory and first start
 

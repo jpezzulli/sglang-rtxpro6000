@@ -15,7 +15,7 @@ export PENNY_PLE_PLUGIN_DIR="$REPO_ROOT/.ple-nvme"
 # must behave exactly like an unset variable (qualified defaults, untouched
 # NCCL env), so normalize them away before the recipes read them.
 for optional in PENNY_REASONING_EFFORT TP_SIZE NCCL_P2P_DISABLE PENNY_MTP_POLICY \
-    PENNY_MM_PREPROCESS_CACHE_DIR PENNY_MM_PREPROCESS_CACHE_SIZE_MB; do
+    PENNY_MM_PREPROCESS_CACHE_DIR PENNY_MM_PREPROCESS_CACHE_SIZE_MB SERVED_MODEL_NAME; do
   if [[ -z ${!optional:-} ]]; then unset "$optional"; fi
 done
 

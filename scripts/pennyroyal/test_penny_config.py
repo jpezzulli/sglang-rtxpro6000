@@ -100,6 +100,10 @@ LAUNCH_ENV_KEYS = (
     # run.sh forwards a caller-exported value into the container under a private
     # handoff name, so an ambient shell must not add that -e to the recorded argv.
     "PYTORCH_CUDA_ALLOC_CONF",
+    # Same for the served-model alias (#169): the shipped template forwards a
+    # nonempty export as one -e, so an ambient value must not rename a default
+    # argv assertion.
+    "SERVED_MODEL_NAME",
 )
 
 
@@ -3115,6 +3119,11 @@ class ContainerLaunchGenerationTests(FixtureMixin):
             # NEXTN startup files resolve; like the policy it is carried by the
             # template, not a saved or passthrough key.
             "PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF",
+            # The serving alias (#169) is likewise carried by the shipped
+            # template: run.sh forwards a nonempty export as one quoted -e under
+            # its own name and the maintained NEXTN startup files expand it, so
+            # it is template-forwarded rather than saved or passthrough.
+            "SERVED_MODEL_NAME",
             # The image preprocessing cache pair is a setting of the startup file
             # itself, on the line the save writes, exactly like the capacity
             # knobs; only the Compose path takes it from the environment.
