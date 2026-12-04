@@ -32,6 +32,17 @@ The three synthetic decode workloads started with 136-token prompts. The 37 GB h
 
 The shared GPU KV pool held **1,134,720 tokens**. The Open WebUI rate covers **929.01 seconds** of complete native decode intervals across the model turns that built and checked the presentation. Each interval fell within one request, excluding prefill and time spent running tools. John reviewed and accepted the ten-slide deck and all ten speaker notes. The deck was exported before the executor reached its time limit.
 
+### FlashInfer SM12x on one RTX PRO 6000
+
+On December 2, the Flash-Next Fast Startup build using FlashInfer CUTLASS and the SM12x target build used the same warm 128K workload, adaptive native NEXTN/FR-Spec and xhigh reasoning. These are time-weighted native decode rates from two trials per configuration at 450 W. C6 counts only intervals with six requests generating together.
+
+| Target backend | C1 mean / sampled peak tok/s | C1 intervals | Full C6 mean / sampled peak tok/s | C6 intervals | Shared GPU KV tokens |
+|---|---:|---:|---:|---:|---:|
+| FlashInfer CUTLASS | 205.41 / 341.97 | 66 | 496.44 / 659.44 | 37 | 1,079,872 |
+| FlashInfer SM12x NVFP4 | 203.32 / 411.64 | 69 | 526.31 / 629.00 | 35 | 1,140,672 |
+
+The SM12x build added **60,800 KV tokens (+5.6%)**. Mean decode rose **6.0% at C6** and fell **1.0% at C1**. The SM12x C6 result also serves as the baseline for the wider verification comparison below.
+
 ### Warm 128K decode with six requests
 
 On one 450 W RTX PRO 6000, the earlier 3.2 build and the wide-verify build ran the same warm 128K workload with six requests generating together. The screen used native NEXTN/FR-Spec at width four, FP8 KV, and xhigh reasoning. Rates are native aggregate decode across complete full-C6 intervals. The short-prompt release qualification is recorded in the table above.
