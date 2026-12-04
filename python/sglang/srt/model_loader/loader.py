@@ -111,6 +111,7 @@ from sglang.srt.model_loader.weight_utils import (
     fastsafetensors_weights_iterator,
     filter_duplicate_safetensors_files,
     filter_files_not_needed_for_inference,
+    filter_safetensors_files_by_key_hints,
     get_gguf_extra_tensor_names,
     get_quant_config,
     gguf_quant_weights_iterator,
@@ -357,14 +358,22 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: Optional[ModelConfig] = None
         """The model configuration (for checking architecture, etc)."""
 
+        load_key_hints: Optional[Tuple[str, ...]] = None
+        """Checkpoint key substrings from ``model.load_key_hints``, if the model
+        declares them. Safetensors files whose own header contains no key
+        matching any hint are not opened (see
+        ``filter_safetensors_files_by_key_hints``)."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
+            hints = getattr(model, "load_key_hints", None)
             return cls(
                 model_config.model_path,
                 model_config.revision,
                 prefix="",
                 fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True),
                 model_config=model_config,
+                load_key_hints=tuple(hints) if hints else None,
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -558,6 +567,11 @@ class DefaultModelLoader(BaseModelLoader):
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
                 )
+            if use_safetensors and getattr(source, "load_key_hints", None):
+                hf_weights_files = filter_safetensors_files_by_key_hints(
+                    hf_weights_files,
+                    source.load_key_hints,
+                )
         else:
             hf_folder = resolved_source.hf_folder
             hf_weights_files = list(resolved_source.weight_files)
@@ -724,6 +738,11 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_folder,
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
+                )
+            if use_safetensors and getattr(source, "load_key_hints", None):
+                weight_files = filter_safetensors_files_by_key_hints(
+                    weight_files,
+                    source.load_key_hints,
                 )
             resolved_sources.append(
                 DefaultModelLoader.ResolvedSource(
