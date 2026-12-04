@@ -344,9 +344,7 @@ class DependencyParityTests(unittest.TestCase):
             "flashinfer-jit-cache-sm120f===0.7.5.post1+cu130",
             grouped["https://flashinfer.ai/whl/cu130"],
         )
-        self.assertIn(
-            "fastsafetensors===0.5.0", grouped[MODULE.DEFAULT_INDEX]
-        )
+        self.assertIn("fastsafetensors===0.5.0", grouped[MODULE.DEFAULT_INDEX])
         # flashinfer-cubin is no longer installed at all: the SM12x target runs CuTe
         # kernels and the draft uses the SM120f provider plus the package-local AOT,
         # so the wheel's trtllm-gen payload has no consumer here.
@@ -427,9 +425,7 @@ class DependencyParityTests(unittest.TestCase):
         self.assertEqual(
             MANIFEST["packages"]["fastsafetensors"].get("class", "runtime"), "runtime"
         )
-        self.assertEqual(
-            MANIFEST["packages"]["fastsafetensors"]["version"], "0.5.0"
-        )
+        self.assertEqual(MANIFEST["packages"]["fastsafetensors"]["version"], "0.5.0")
         self.assertIn(
             "fastsafetensors===0.5.0",
             MODULE.requirements(MANIFEST, MODULE.DEFAULT_INDEX),
@@ -437,9 +433,7 @@ class DependencyParityTests(unittest.TestCase):
         # No cubin entry, no cubin index, no cubin in the installed set: a native or
         # image environment without it is clean, not a parity failure.
         self.assertNotIn("flashinfer-cubin", MANIFEST["packages"])
-        self.assertNotIn(
-            "https://flashinfer.ai/whl", MODULE.indexes(MANIFEST)
-        )
+        self.assertNotIn("https://flashinfer.ai/whl", MODULE.indexes(MANIFEST))
         self.assertEqual(self.problems(qualified_environment()), [])
         # The stale editable metadata is provenance of the actual observation, not
         # a runtime source: check judges the checkout-derived version instead.

@@ -123,8 +123,17 @@ uv pip install 'fastsafetensors==0.5.0'
 # flashinfer-cubin is no longer part of the accepted stack: the SM12x target runs
 # CuTe kernels and the draft uses the SM120f provider plus the package-local AOT, so
 # nothing here loads the wheel's trtllm-gen payload. It stays OPTIONAL — an
-# environment that installs the pinned wheel is still pruned and checked by
-# install.py below; an older one left in place is refused rather than guessed about.
+# environment that installs the pinned 0.7.5.post1 wheel is still pruned and checked
+# by install.py below. A 3.1.7 environment, though, still carries the older
+# flashinfer-cubin==0.7.0.post1, and install.py refuses a cubin at any version other
+# than the pin rather than guessing about it, so remove the stale wheel before the
+# compile. A uv-created venv has no pip module, so probe with uv itself rather than
+# `python -m pip show` (which would silently skip the removal on such an env):
+# `uv pip uninstall` is the direct, idempotent step and returns success when the
+# wheel is already absent. It does not weaken the gate: a cubin still present at the
+# wrong version still fails install.py, and a fresh install has none (this is the
+# upgrade path).
+uv pip uninstall --python .venv/bin/python flashinfer-cubin
 
 # The SM12x runner is a CuTe DSL kernel, so the DSL family moves with it. Let the
 # resolver bring the DSL's own dependencies (portalocker is new to the baseline
@@ -143,7 +152,10 @@ optional and absent from the accepted stack entirely: the SM12x target runs CuTe
 kernels and the draft uses the SM120f provider and the package-local AOT, so nothing
 loads the wheel's trtllm-gen payload, but an environment that still installs the
 pinned wheel is pruned and checked the same way. Uninstalling either optional part
-works, and FlashInfer then compiles or downloads what it needs on first use. FlashInfer's own import-time version check is switched off by this
+works, and FlashInfer then compiles or downloads what it needs on first use; an
+upgrade from a release that carried `flashinfer-cubin` (3.1.7 pinned 0.7.0.post1) is
+why the block above removes the stale wheel before the compile, so the version gate
+does not trip on a leftover the accepted stack no longer wants. FlashInfer's own import-time version check is switched off by this
 runtime (`gdn_flashinfer.py` defaults `FLASHINFER_DISABLE_VERSION_CHECK=1`; left
 enabled, upstream raises at import when `flashinfer-cubin` is at another version
 and warns then ignores a JIT-cache shim or provider whose version differs, and the
@@ -350,13 +362,33 @@ The maintained launchers select the four wide/grouped verify levers
 leave them unset on any topology 3.2 has not confirmed, where the runtime keeps its
 untouched-shape fallback. Export any of them before launch to opt a single lever out
 (`=0`) or to force it on at another topology; the launcher never overwrites a value
-the operator already set.
+the operator already set. The same applies to the two further switches below.
 
-Flash-Next throughput measured during this qualification also ran with two further
-operator switches, `SGLANG_TRITON_PDL=1` and `SGLANG_ADAPTIVE_TARGET_AUTOTUNE=1`,
-both default-off in the runtime and deliberately not made public launcher defaults.
-Reported numbers therefore reflect that operator tuning; they are not claimed to
-equal the throughput of a launch on a different recipe or with these switches off.
+Where to set them matters, because the launch routes differ:
+
+* Native `./run-penny`: a plain `export VAR=...` (or an inline `VAR=... ./run-penny`)
+  in the shell that starts the recipe is handed to the server as-is.
+* Container (`docker/pennyroyal/run.sh` or Compose): a value exported only in your
+  host shell is NOT picked up on its own — those routes forward the settings they
+  know about, not the whole environment. Set these where the container launch reads
+  them: as container environment (a `-e VAR=...` / compose `environment:` entry that
+  the route passes to the running image), or written into the mounted startup file
+  the image execs, the same way it carries `NIXL` or `PENNY_MTP_POLICY`.
+
+Reported throughput and the configuration behind it. The Flash-Next numbers taken
+during this qualification also ran with `SGLANG_TRITON_PDL=1` and
+`SGLANG_ADAPTIVE_TARGET_AUTOTUNE=1`, both default-off in the runtime and deliberately
+not made public launcher defaults. They are equally operator settings and follow the
+same routing rules as the levers above.
+
+Keep that measured setup apart from the public defaults, which are unchanged: the
+tiered width policy, TP1, `medium` default reasoning and the KV pool sized from
+profiled memory. The reported numbers came from a deliberately different configuration
+— the adaptive width policy, `xhigh` reasoning and C6 candidates on a fixed 32 GB
+host-RAM HiCache tier; a later local selection raised that to 37 GB, of which 4 GB was
+extra host Mamba, so it sits outside the earlier 32 GB budget rather than within it. A
+launch on the shipping defaults will not reproduce these numbers, and they are not a
+claim of parity across a different recipe or with these switches off.
 
 <a id="dependency-baseline"></a>
 

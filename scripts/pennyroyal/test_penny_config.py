@@ -666,6 +666,15 @@ class RecipeHiCacheSizeTests(unittest.TestCase):
         )
         lines.append("TOKEN_CAP_ARGS=(--max-total-tokens 824384)")
         lines.append("PLE_ARGS=(--ple-offload-embedding)")
+        # The FR-Spec block selects its target MoE runner from TP_SIZE through the
+        # real shared helper, exactly as the recipe does; bind it the same way (bash
+        # only, nothing executed) so the extracted launch_args array expands under
+        # set -u. It is harmless for the plain/27B blocks, which never reference it,
+        # and derives the same value the recipe would, so the fixture cannot drift
+        # from the helper. The independent full-path TP1/TP2 coverage stays in
+        # test_prebuilt_container_launch.py.
+        lines.append('source "$SCRIPT_DIR/qfn-execution.sh"')
+        lines.append('pennyroyal_frspec_moe_runner "$TP_SIZE"')
         if chosen is not None:
             lines.append(f"HICACHE_SIZE_GB={shlex.quote(chosen)}")
         else:

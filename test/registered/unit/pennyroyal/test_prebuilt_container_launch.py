@@ -277,9 +277,7 @@ def test_next_profiles_default_the_accepted_gdn_mode(tmp_path):
 
 def _runner_values(argv: list[str]) -> list[str]:
     return [
-        argv[i + 1]
-        for i, value in enumerate(argv)
-        if value == "--moe-runner-backend"
+        argv[i + 1] for i, value in enumerate(argv) if value == "--moe-runner-backend"
     ]
 
 
@@ -333,9 +331,7 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
         tmp_path,
         RECIPES / "serve-flash-next-frspec.sh",
         through_entrypoint=False,
-        env=qualified_env(
-            tmp_path, QWEN_J_WIDE_FP8LIN="0", QWEN_A_MQA_DEC_GRP="1"
-        ),
+        env=qualified_env(tmp_path, QWEN_J_WIDE_FP8LIN="0", QWEN_A_MQA_DEC_GRP="1"),
     )
     assert result.returncode == 0, result.stderr
     assert opted["wide_fp8lin"] == "0" and opted["mqa_grp"] == "1", opted
@@ -348,7 +344,10 @@ def test_plain_next_launcher_is_the_alternate_cutlass_path(tmp_path):
     # SM12x claim, but it shares the accepted loader and the TP1 wide verify levers.
     flags = ("wide_fp8lin", "hc_wide", "wide_lmhead", "mqa_grp")
     for startup, via_entrypoint in (
-        (prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh", True),
+        (
+            prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh",
+            True,
+        ),
         (RECIPES / "serve-flash-next.sh", False),
     ):
         result, argv, server_env, _ = launch(
