@@ -1,14 +1,19 @@
 # Penny Royal 3.2
 
-*Public release candidate — publication, build ID and image digest are pending.
-The latest published release is [3.1.7](RELEASE_NOTES_3.1.7.md).*
+*Public release candidate. A candidate image build is in progress ([Actions
+run 47239652586](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/47239652586),
+build source `f51946489275`, distinct from the native qualification source
+`8e3106c31d12`); stable publication — the immutable release tag and the verified
+image digest — is still pending. The latest published release remains
+[3.1.7](RELEASE_NOTES_3.1.7.md).*
 
 ## One maintained model
 
 As of 3.2 the maintained profile is **Qwen3.8 Flash-Next NVFP4 with native
 NEXTN MTP** — FR-Spec in the default recipe, automatic KV pool sizing, and the
-tiered concurrency width policy still the public default. The target runs on the
-**FlashInfer SM12x NVFP4** path with a **CUTLASS NEXTN draft**; `min_p` sampling
+tiered concurrency width policy still the public default. The target runs the
+**FlashInfer SM12x NVFP4** path on the TP1 FR-Spec launch (the plain NEXTN path
+and a TP2 fallback use CUTLASS), with a **CUTLASS NEXTN draft**; `min_p` sampling
 is available on native NEXTN. A fresh `./configure-penny` still starts you on
 `next`.
 
@@ -20,8 +25,8 @@ start them.
 
 ## What you get
 
-- **Faster checkpoint startup** (intentional FastSafetensors load) — less time
-  between launch and a ready API.
+- **Faster checkpoint startup** on the two native NEXTN launch paths
+  (intentional FastSafetensors load) — less time between launch and a ready API.
 - **`min_p` on native NEXTN** — credit aiueo52 (#47).
 - **Per-request cache reporting** — each request reports which tiers (device /
   host HiCache / FILE NIXL) it reused, instead of one lumped figure.
@@ -51,8 +56,7 @@ xhigh on the six-request shape, 32 GB HiCache, ordinary sampling (source
 `8e3106c31d12`, run-8e3106c31d1-wide): decode mean / sampled peak
 **217.58 / 356.23** at one request and **676.31 / 824.89** aggregate at six. A
 real 25-turn coding session averaged **264.99 tok/s**. The automatically sized KV
-pool resolved to 1,134,720 tokens; an uncapped pool had not been measured at
-that point, so this is the first recorded figure for it. Reasoning scored **9/9
+pool resolved to 1,134,720 tokens. Reasoning scored **9/9
 natural** in every run and **98.10/100** sequential; the concurrent suite reached
 **96.15/100** before an official cap, landing **35/100** after one case (C5)
 failed on idempotency — a reservation ID issued before validation. John accepted
