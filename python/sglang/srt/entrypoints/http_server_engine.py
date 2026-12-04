@@ -8,7 +8,7 @@ import torch
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.entrypoints.http_server import launch_server
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import MultiprocessingSerializer, kill_process_tree
+from sglang.srt.utils import kill_process_tree
 
 
 def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
@@ -85,22 +85,10 @@ class HttpServerEngineAdapter(EngineBase):
         load_format: Optional[str] = None,
         flush_cache: bool = False,
     ):
-        """
-        Update model weights from tensor data. The HTTP server will only post meta data, and the real weights will be copied directly from GPUs.
-        Note: The model should be on GPUs rather than CPU for this functionality to work properly.
-        If you encounter issues, ensure your model is loaded on GPU devices rather than CPU.
-        """
-
-        return self._make_request(
-            "update_weights_from_tensor",
-            {
-                "serialized_named_tensors": [
-                    MultiprocessingSerializer.serialize(named_tensors, output_str=True)
-                    for _ in range(self.server_args.tp_size)
-                ],
-                "load_format": load_format,
-                "flush_cache": flush_cache,
-            },
+        """Not supported: SRT HTTP no longer exposes the update_weights_from_tensor route."""
+        raise NotImplementedError(
+            "update_weights_from_tensor is not supported over the SRT HTTP server; "
+            "use the in-process Engine API instead."
         )
 
     def shutdown(self):

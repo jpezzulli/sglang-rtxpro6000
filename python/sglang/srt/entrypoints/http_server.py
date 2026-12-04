@@ -144,7 +144,6 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightFromDiskReqInput,
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromIPCReqInput,
-    UpdateWeightsFromTensorReqInput,
     UpdateWeightVersionReqInput,
     VertexGenerateReqInput,
 )
@@ -1367,28 +1366,6 @@ async def destroy_weights_update_group(
         success,
         message,
     ) = await _global_state.tokenizer_manager.destroy_weights_update_group(obj, request)
-    content = {"success": success, "message": message}
-    return ORJSONResponse(
-        content, status_code=200 if success else HTTPStatus.BAD_REQUEST
-    )
-
-
-@app.post("/update_weights_from_tensor")
-@auth_level(AuthLevel.ADMIN_OPTIONAL)
-async def update_weights_from_tensor(
-    obj: Annotated[UpdateWeightsFromTensorReqInput, Body()], request: Request
-):
-    """Update the weights from tensor inplace without re-launching the server.
-    Notes:
-    1. Ensure that the model is on the correct device (e.g., GPU) before calling this endpoint. If the model is moved to the CPU unexpectedly, it may cause performance issues or runtime errors.
-    2. HTTP will transmit only the metadata of the tensor, while the tensor itself will be directly copied to the model.
-    3. Any binary data in the named tensors should be base64 encoded.
-    """
-
-    success, message = await _global_state.tokenizer_manager.update_weights_from_tensor(
-        obj, request
-    )
-
     content = {"success": success, "message": message}
     return ORJSONResponse(
         content, status_code=200 if success else HTTPStatus.BAD_REQUEST
