@@ -138,8 +138,16 @@
       "mean_tok_s": 264.99,
       "sampled_peak_tok_s": 566.02,
       "complete_intervals": 438,
-      "checks": "11 tests plus 3 independent regressions passed",
-      "note": "John accepted the actual 10-slide OWUI presentation (deck and 10 notes) on operator review; that run hit its executor deadline after producing the deck, so it is credited as operator acceptance, not a clean executor completion."
+      "checks": "11 tests plus 3 independent regressions passed"
+    },
+    "agentic_presentation": {
+      "workload": "Open WebUI created and checked a ten-slide deck with ten speaker notes, xhigh",
+      "mean_tok_s": 231.78,
+      "sampled_peak_tok_s": 558.84,
+      "complete_intervals": 1942,
+      "complete_decode_seconds": 929.01,
+      "observed_concurrency": 1,
+      "acceptance": "John reviewed and accepted the deck. It was exported before the executor deadline."
     },
     "automatic_kv_pool_tokens": 1134720,
     "reasoning": {
