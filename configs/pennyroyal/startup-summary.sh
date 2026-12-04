@@ -47,16 +47,17 @@ pennyroyal_startup_summary() {
   done
   case "${setting[--speculative-algorithm]:-none}" in
     NEXTN)
-      # Native MTP is the maintained default launch path; the summary names
-      # it the same way the recipes do.
+      # Native MTP is the only maintained launch path as of 3.2; the summary
+      # names it the same way the recipes do.
       profile='Qwen3.8 Flash-Next / native NEXTN MTP'
       ;;
     DFLASH)
       # Two DFlash2 launches run this same algorithm against different targets,
       # and the path alone does not say which is which, so the recipe names
-      # itself. The default keeps the 27B report for the recipe that predates
-      # the label.
-      profile="${PENNYROYAL_PROFILE_LABEL:-Qwen3.8-27B / DFlash2 (DFLASH, no FR-Spec)}"
+      # itself. Both DFlash2 profiles are deprecated as of 3.2; the default
+      # keeps the 27B report (now labelled deprecated) for the recipe that
+      # predates the label.
+      profile="${PENNYROYAL_PROFILE_LABEL:-Qwen3.8-27B / DFlash2 (DFLASH, no FR-Spec) (deprecated)}"
       ;;
     *) profile="${setting[--speculative-algorithm]:-no speculation}" ;;
   esac

@@ -139,7 +139,7 @@ DRAFT_OVERRIDES='{"max_position_embeddings":524288,"rope_parameters":{"rope_type
 SGLANG_REV="$(git -C "$REPO_ROOT" rev-parse --short=10 HEAD)"
 TORCH_VERSION="$("$PYTHON" -c 'import torch; from sglang.srt.utils import resolve_mm_preprocess_device; resolve_mm_preprocess_device(); print(torch.__version__)')"
 echo "Media preprocessing: $SGLANG_MM_PREPROCESS_DEVICE ($IMAGE_PROCESSOR_BACKEND); model GPU: cuda:0"
-printf 'Pennyroyal profile: Qwen3.8-27B FP8 + DFlash2\n  runtime: %s\n  target: %s\n  draft: %s\n  cache root: %s\n  NIXL root: %s
+printf 'Pennyroyal profile: Qwen3.8-27B FP8 + DFlash2 (deprecated)\n  runtime: %s\n  target: %s\n  draft: %s\n  cache root: %s\n  NIXL root: %s
 ' \
   "$SGLANG_EXE" "$TARGET_MODEL" "$DRAFT_MODEL" "$CACHE_BASE" "${NIXL_STORAGE_BASE:-off}"
 if [[ "$NIXL" != on ]]; then

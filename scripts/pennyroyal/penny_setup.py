@@ -320,10 +320,12 @@ _EXPLANATIONS = {
     "USER_ID": "the numeric user that owns the writable folders inside the "
     "container",
     "GROUP_ID": "the numeric group that owns those folders",
-    "PENNYROYAL_PROFILE": "which model recipe the saved file runs; new setups "
-    "start on the native-MTP Flash-Next profile with FR-Spec; the DFlash2 "
-    "Flash-Next profile remains fully available as an opt-in, and choosing "
-    "it keeps its own draft and routing settings",
+    "PENNYROYAL_PROFILE": "which model recipe the saved file runs; the "
+    "maintained profiles are the native-MTP Flash-Next ones (FR-Spec on the "
+    "default recipe, or without it) and new setups start there; 27b and the "
+    "DFlash2 Flash-Next profile are deprecated as of 3.2 — still selectable, "
+    "still keeping their own draft and routing settings, but no longer taking "
+    "new tuning and their serving is not re-qualified",
 }
 
 # Installer plumbing that only matters when the shipped layout is not the one
