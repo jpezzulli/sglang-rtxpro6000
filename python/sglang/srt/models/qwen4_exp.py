@@ -1563,6 +1563,11 @@ class Qwen4ExpLayerExtensionMixin:
                         )
 
                         prealloc(module.weight.device)
+                        # Local patch (2026-11-24, lever J): the wide kernel's own split-K scratch.
+                        from sglang.kernels.ops.gemm import hillclimb_wide_gemm as _hw
+
+                        if _hw.j_enabled():
+                            _hw.prealloc(module.weight.device)
                     signature = (
                         type(module).__name__,
                         tuple(module.weight.shape),
@@ -1618,6 +1623,26 @@ class Qwen4ExpLayerExtensionMixin:
                         )
 
                         y = w8a16_gemv(x, layer.weight.t(), layer.weight_scale)
+                        if bias is not None:
+                            y = y + bias
+                        return y
+                    # Local patch (2026-11-24, lever J): 17..64 rows (NEXTN verify at bs 5..16) through a
+                    # W8A16 kernel instead of CUTLASS W8A8 + per-token activation quant (~40 us fixed).
+                    from sglang.kernels.ops.gemm import hillclimb_wide_gemm as _hw
+
+                    if (
+                        _hw.j_enabled()
+                        and w8a16_gemv_enabled()
+                        and online_fp8_enabled()
+                        and not self.use_marlin
+                        and not self.block_quant
+                        and not self.use_mxfp8
+                        and isinstance(x, torch.Tensor)
+                        and _hw.supported(x, layer.weight.t(), layer.weight_scale)
+                    ):
+                        y = _hw.w8a16_gemv_wide(
+                            x, layer.weight.t(), layer.weight_scale, tag="J"
+                        )
                         if bias is not None:
                             y = y + bias
                         return y

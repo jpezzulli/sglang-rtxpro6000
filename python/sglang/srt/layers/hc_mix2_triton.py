@@ -72,6 +72,19 @@ from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
 
 _HC_MIX2_MAX_ROWS = 16
 
+
+def _hillclimb_hc_wide() -> bool:
+    # Local patch (2026-11-24, lever E'): serve 17..64 rows (NEXTN verify at bs 5..16) with the same
+    # three MIX2 kernels, ROWS padded to 32/64 (hillclimb_hc_wide.py). Rows <= 16 are untouched.
+    import os
+
+    return os.environ.get("QWEN_EP_HC_WIDE", "0").lower() in ("1", "true", "yes", "on")
+
+
+def _mix2_max_rows() -> int:
+    return 64 if _hillclimb_hc_wide() else _HC_MIX2_MAX_ROWS
+
+
 # Donor FP8 geometry: bench_hc_mix2_fp8.py medians on the HC shapes. K1's wide
 # n block is what fp8 buys -- the same 2 KB tile spans 64 lowrank columns
 # instead of 16, so K1 needs a quarter of the CTAs with four k-chunks in flight.
@@ -363,7 +376,7 @@ def hc_norm_mix2_supported(
         hyper_input.is_cuda
         and hyper_input.dim() == 2
         and hyper_input.dtype == torch.bfloat16
-        and 1 <= hyper_input.shape[0] <= _HC_MIX2_MAX_ROWS
+        and 1 <= hyper_input.shape[0] <= _mix2_max_rows()
         and hyper_input.shape[1] == hc * hs
         and hyper_input.is_contiguous()
         and hc == _HC_MIX2_HC
@@ -423,6 +436,21 @@ def hc_norm_mix2(
             )
         s_down, s_up = pair
     device = hyper_input.device
+    if rows > _HC_MIX2_MAX_ROWS:
+        from sglang.srt.layers.hillclimb_hc_wide import hc_norm_mix2_wide
+
+        return hc_norm_mix2_wide(
+            hyper_input,
+            norm_w,
+            eps,
+            w_down,
+            w_up,
+            s_down,
+            s_up,
+            hc=hc,
+            hs=hs,
+            use_pdl=PDL,
+        )
     rows_pad = _HC_MIX2_MAX_ROWS
 
     mixed = torch.empty((rows, hs), dtype=hyper_input.dtype, device=device)
