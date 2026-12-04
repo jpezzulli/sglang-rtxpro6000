@@ -1,9 +1,11 @@
 # Build SGLang for NVIDIA RTX PRO 6000 Blackwell (SM120)
 
-These instructions build and install Penny Royal for Qwen3.8-27B/DFlash2
-and Qwen3.8 Flash-Next on RTX PRO 6000 Blackwell, TP1 or TP2. Choose [Fresh install](#fresh-install) for a new environment or
+These instructions build and install Penny Royal for Qwen3.8 Flash-Next and
+Qwen3.8-27B/DFlash2 on RTX PRO 6000 Blackwell, TP1 or TP2. Choose [Fresh install](#fresh-install) for a new environment or
 [Update an existing install](#update-an-existing-install) for a working setup.
-Both install the same source for the two profiles.
+Both install the same source for every profile; as of 3.2 the maintained target
+is Qwen3.8 Flash-Next with native NEXTN MTP, and the deprecated 27B and DFlash2
+profiles still build and launch from the same wheel.
 
 For a prebuilt environment, use the
 [Penny Royal container guide](docker/pennyroyal/README.md). Its GitHub

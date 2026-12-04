@@ -38,7 +38,7 @@ Select the profile with `PENNYROYAL_PROFILE`. Values marked *pinned* are fixed
 in that recipe's launch line; a saved override for them does not reach the
 server.
 
-| | `next-dflash2` (experimental / alpha) | `27b` (established and qualified) | `next` (default) | `next-plain` |
+| | `next-dflash2` (deprecated) | `27b` (deprecated) | `next` (default) | `next-plain` |
 |---|---|---|---|---|
 | Target | OrcaRouter ModelOpt NVFP4 Flash-Next | Qwen3.8-27B FP8 | Flash-Next NVFP4 | Flash-Next NVFP4 |
 | Draft | `incoai/Qwen3.8-Flash-Next-DFlash2`, BF16 unquantized | `incoai/Qwen3.8-27B-DFlash2` | none (in-checkpoint NEXTN head) | none |
@@ -121,7 +121,7 @@ no JSON to copy, no launch flag to keep in step and no wizard run needed.
 | `TARGET_MODEL` | required | Target checkpoint directory (native: absolute or relative to `REPO_ROOT`; container: the path inside `/models`). |
 | `DRAFT_MODEL` | required for `27b` and `next-dflash2` | Separate DFlash2 draft checkpoint. It is a distinct download from the target; the native-MTP profiles need no draft. |
 | `SERVED_MODEL_NAME` | unset — `pennyroyal` | Optional serving alias: the model name the OpenAI endpoints report on the maintained Flash-Next NEXTN profiles, requested in issue #169 (@partizanna). The value is one quoted `--served-model-name` argument — never eval'd or split — and unset or empty keeps the qualified `pennyroyal`; the legacy DFlash2 and 27B recipes pin it. Routes: native — prefix or export it before `./run-penny`, which inherits the launch environment; shipped `run.sh` — export it and the template forwards a nonempty value as one `-e` pair (a generated `run.sh` copies that shipped line); Compose — name it in `.env`, which `compose.yaml` forwards; direct `docker run` — pass `-e SERVED_MODEL_NAME=...`. Choose a name with no leading dash and no colon: SGLang parses the value as one CLI argument and reserves the leading-dash and `name:version` forms for options and LoRA adapters. **FILE caveat:** the disk tier keys every persisted entry by the served name with `/` folded to `-`, inside the unchanged namespace directory: a different *normalized* name reads a cold set within the same topology and storage root (`team/model` and `team-model` are one key), and switching back finds the old entries again while retention keeps them. |
-| `PENNYROYAL_PROFILE` | `next` | New setups default to the maintained native-MTP Flash-Next profile with FR-Spec (`next-plain` is the same without the map). `next-dflash2` keeps its existing recipe and stays available as an **experimental / alpha** opt-in; `27b` keeps the same recipe and is **established and qualified** - it carries no alpha label (see [README](README.md#dflash2-maturity)); saved profile choices are always preserved. |
+| `PENNYROYAL_PROFILE` | `next` | New setups default to the maintained native-MTP Flash-Next profile with FR-Spec (`next-plain` is the same without the map). As of 3.2 the two native-MTP Flash-Next profiles are the only maintained paths; `next-dflash2` and `27b` are **deprecated** but keep their existing recipes and stay selectable, and saved profile choices are always preserved (see [README](README.md#dflash2-maturity)). |
 | `REPO_ROOT` / `VENV_PATH` | native: your checkout and its `.venv` | Recipes use `$REPO_ROOT/.venv/bin/sglang` and its Python. |
 | `SGLANG_EXE` / `PYTHON` | derived | Overrides for an environment outside the checkout. |
 | `CACHE_BASE` | native `~/.cache/pennyroyal`; container `/cache` mount | Compiler/JIT and runtime caches; recipes create subdirectories. WSL2 note below. |
@@ -244,7 +244,7 @@ export PENNY_MM_PREPROCESS_CACHE_SIZE_MB=3072
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7` | Use matching launch files and image tags. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. The shared image cache requires 3.1.6 or newer. |
+| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0` | Use matching launch files and image tags. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. The shared image cache requires 3.1.6 or newer. |
 | `PENNYROYAL_PORT` / `--port` | 8001 | Published API port. |
 | `PENNYROYAL_USER` / `--user`, `USER_ID`/`GROUP_ID` | `1000:1000` | Numeric identity that must own the writable cache mounts. |
 | `PENNYROYAL_STARTUP` / `--startup` | `config/start-flash-next-frspec.sh` | Selected host startup file; the whole directory is mounted read-only at `/config`. |
@@ -280,14 +280,15 @@ instead of a startup script.
 - **WSL2 and cache mounts.** Pinned allocation plus writable cache directories
   owned by the running UID/GID; the container path keeps using the numeric
   identity.
-- **Native-MTP profiles are maintained.** `next` and `next-plain` launch
-  with their existing recipes and their fixed concurrency widths (block 8 at
-  one running request, block 4 at two or more, from the pinned policy), remain
-  the default for new setups, and keep receiving updates; `next-dflash2` is
-  the **experimental / alpha** opt-in alternative, verified through FlashInfer's
-  SM120 kernel, while `27b` DFlash2 is **established and qualified** and carries
-  no alpha label (see [README](README.md#dflash2-maturity)). The concurrency width is the one
-  thing on these profiles an operator can pick, with `PENNY_MTP_POLICY`, and
+- **The native-MTP Flash-Next profiles are the maintained ones.** As of 3.2
+  `next` and `next-plain` are the only maintained paths: they launch with their
+  existing recipes and their fixed concurrency widths (block 8 at one running
+  request, block 4 at two or more, from the pinned policy), remain the default
+  for new setups, and keep receiving updates. `next-dflash2` and `27b` are
+  **deprecated** — their recipes stay in the image and a saved selection keeps
+  launching, but they no longer take new tuning (see
+  [README](README.md#dflash2-maturity)). The concurrency width is the one
+  thing on the maintained profiles an operator can pick, with `PENNY_MTP_POLICY`, and
   leaving it unset launches exactly what it launched before the setting existed.
 
 ## Restarts and cache effects

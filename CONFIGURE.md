@@ -70,13 +70,14 @@ and manage the files yourself. Restart the server to apply changed settings.
 ## What the settings mean
 
 - **Profile:** Flash-Next with native NEXTN MTP and the FR-Spec map
-  (`next`, the default for new setups) or without it (`next-plain`),
+  (`next`, the default for new setups) or without it (`next-plain`) — as of 3.2
+  these two are the only maintained profiles. The wizard also still offers
   Flash-Next with the DFlash2 draft and the FR-Spec map
-  (`next-dflash2`, **experimental / alpha**), or 27B with its DFlash2 draft
-  (`27b`, the established and qualified 27B path — see
+  (`next-dflash2`) and 27B with its DFlash2 draft
+  (`27b`), both now **deprecated** (see
   [DFlash2 maturity](README.md#dflash2-maturity)).
-  Every profile keeps its existing recipe, and an explicitly saved
-  choice is never rewritten by the default. The two DFlash2 profiles need both
+  Every profile keeps its existing recipe, a deprecated one still launches, and
+  an explicitly saved choice is never rewritten by the default. The two DFlash2 profiles need both
   model folders. FR-Spec and
   fixed concurrency width routing work together on `next-dflash2`; they are not
   competing profile choices. See

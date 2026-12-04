@@ -169,10 +169,12 @@ v2.3 installation does not need this maintenance update urgently.
   completed-request rates.
 - DFlash2 and native-MTP acceptance vary with content and context and explain a
   large part of throughput variation.
-- The **Flash-Next DFlash2 profile (`next-dflash2`) is experimental / alpha**:
+- As of 3.2 **both DFlash2 profiles are deprecated** (no new tuning; saved
+  selections still launch). Before that: the **Flash-Next DFlash2 profile
+  (`next-dflash2`) was experimental / alpha**:
   available for experimentation, but still newer in the field, untested on
   two-GPU hardware, and not requalified on the October 27 candidate. The **27B
-  DFlash2 profile is established and qualified** and carries no alpha label; on
+  DFlash2 profile was established and qualified** and carried no alpha label; on
   that candidate it served the reasoning, tool, image and long-context checks and
   restored a fresh-process cache end to end, and it remains 27B's speculative path
   here. The #115 decode-checkpoint (Mamba `extra_buffer` /

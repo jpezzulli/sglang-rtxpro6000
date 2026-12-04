@@ -1,0 +1,180 @@
+{
+  "schema": "release-notes/3.2",
+  "version": "3.2.0",
+  "status": {
+    "is_draft": true,
+    "publication_approved": false,
+    "published": false,
+    "container": "Not built yet: no publication, build ID or image digest exists. Planned artifact convention 3.2.0 / pennyroyal-v3.2.0 / v3.2.0. Latest published downloads stay 3.1.7 until publication."
+  },
+  "source": {
+    "previous_public_release": {
+      "version": "3.1.7",
+      "source": "ed41c9dd0fbd45800ed73f3522c444f95a704814"
+    },
+    "accepted_qualification_source": "8e3106c31d127c2422882853988fdfbb046cce8f",
+    "candidate_ref": "work/3.2rc1",
+    "candidate_note": "Public release candidate. The runtime work is already on the branch; this release preparation moves version assets, the container image default, user-visible profile labels and documentation, and adds these notes and the Dec 3 qualification rows. No runtime feature change and no image build are included here.",
+    "release_tag": "pennyroyal-v3.2.0",
+    "release_tag_note": "The immutable annotated tag is cut at publication; it is not created here and no SHA is assumed.",
+    "publication": "pending",
+    "image": {
+      "tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0",
+      "digest": null,
+      "build_run": null,
+      "note": "Publication and image fields are pending; nothing is asserted before it exists."
+    }
+  },
+  "profile_policy": {
+    "maintained": ["next", "next-plain"],
+    "deprecated": ["next-dflash2", "27b"],
+    "default": "next",
+    "note": "As of 3.2 only Qwen3.8 Flash-Next native NEXTN MTP is maintained (FR-Spec in the default recipe, automatic KV sizing, tiered width policy as the public default). 27B and all DFlash2 profiles are deprecated: legacy IDs and saved selections stay selectable, but they take no new tuning and their serving is not re-qualified on this candidate (best-effort). Deprecated labels appear in the configurator interactive menu, its PENNYROYAL_PROFILE help, the saved-config summary and --show-config, the native and mounted launch banners, and the container entrypoint --help. No model, weight-format, feature, cache-allocator or argument-parsing change is in this preparation."
+  },
+  "changes": [
+    {
+      "summary": "Faster checkpoint startup via intentional FastSafetensors load.",
+      "profiles": ["Every profile"],
+      "note": "Packaging/Dockerfile, dependency pins and the FlashInfer/FastSafetensors runtime launch parity belong to the separate package-integration task."
+    },
+    {
+      "summary": "Target runs the FlashInfer SM12x NVFP4 path with a CUTLASS NEXTN draft.",
+      "profiles": ["Flash-Next native NEXTN MTP"]
+    },
+    {
+      "summary": "min_p sampling available on native NEXTN.",
+      "profiles": ["Flash-Next native NEXTN MTP"],
+      "credit": "aiueo52 (#47)"
+    },
+    {
+      "summary": "Cache-tier reporting now states, per request, the device / host (HiCache) / FILE (NIXL) tokens actually reused rather than one lumped figure.",
+      "profiles": ["Flash-Next native NEXTN MTP"]
+    },
+    {
+      "summary": "HiCache/NIXL recovery and admission fixes.",
+      "profiles": ["Flash-Next native NEXTN MTP"]
+    },
+    {
+      "pr": 181,
+      "summary": "Container Prometheus multiprocess metrics land on the shared memory mount.",
+      "profiles": ["Every container profile"],
+      "credit": "Ray Chang / @CJRChang via the original PR #181; wide/grouped QSA lineage from Lesilva"
+    },
+    {
+      "issue": 169,
+      "summary": "Optional SERVED_MODEL_NAME renames the served OpenAI model on the maintained profiles across every launch route; unset keeps the qualified pennyroyal name.",
+      "profiles": ["Flash-Next native NEXTN MTP (next, next-plain)"],
+      "credit": "Requested by @partizanna (issue #169). The disk tier keys persisted entries by the served name; see CONFIGURATION.md."
+    },
+    {
+      "issue": 177,
+      "summary": "Explicit WSL2 TP1 allocator override: a nonempty PYTORCH_CUDA_ALLOC_CONF (e.g. expandable_segments:False) reaches the startup process at any TP through every route.",
+      "profiles": ["Flash-Next native NEXTN MTP at TP1"],
+      "credit": "Workaround reported by @lordfist; the qualification here is launcher propagation, not WSL2 hardware behaviour."
+    },
+    {
+      "kind": "compatibility",
+      "summary": "The direct tensor-update HTTP endpoint /update_weights_from_tensor was removed. The /update_weights_from_disk, /update_weights_from_distributed and /update_weights_from_ipc routes are unchanged."
+    },
+    {
+      "summary": "Version assets, container image default and release documentation move to 3.2: pennyroyal.version, penny_config.DEFAULT_IMAGE, compose.yaml, launch/run.sh (default + help), .env.example and test_penny_recipes.RELEASED_IMAGE, plus README/RUN/CONFIGURATION/CONFIGURE/BUILD/docker docs, env examples, llms.txt, PROVENANCE, CHANGES, this record and the Dec 3 rows in RESULTS.md. Public policy is otherwise unchanged: tiered stays the width-policy default, standard public reasoning/cache defaults hold, and stall diagnostics stay off (a loaded local diagnostic profile is a separate operator preference)."
+    }
+  ],
+  "out_of_scope_for_3.2": {
+    "excluded": ["#159", "four parser changes", "experimental speculative heads"],
+    "operator_profile_not_public_default": ["37 GB HiCache inclusive of 4 GB extra host Mamba", "adaptive width policy", "xhigh reasoning effort", "loaded local diagnostics"],
+    "note": "Those are the operator's live preference, not public defaults. The 37 GB / 4 GB figure is the everyday operator selection and is kept separate from the 32 GB qualification measurements below."
+  },
+  "validation": {
+    "review": "Release preparation: version, labels, documentation and the Dec 3 measurement rows. No runtime feature change here, no image build, no publication assertion. A new version does not change an already-running service.",
+    "cpu": "Configurator, recipe and startup identity checks run on CPU: the standalone pennyroyal setup/config/recipes/startup-summary suite and the container-launch, startup-version and Flash-Next DFlash2 profile unit tests pass with the 3.2 version asset, the deprecated profile labels (including the wizard PENNYROYAL_PROFILE help) and the v3.2.0 image default. Fresh defaults start on native NEXTN next; legacy saved deprecated selections still load and validate; --help output and version parity checked.",
+    "serving": "Serving was re-run on the maintained Flash-Next native NEXTN profile only. The deprecated 27B / DFlash2 serving is not re-qualified on this candidate; label-only reclassification does not trigger full legacy requalification.",
+    "tp2": "3.2 TP2 awaits community confirmation on the maintained profile; report a TP_SIZE=2 start, graph capture and served request in #161."
+  },
+  "measurements": {
+    "date": "2026-12-03",
+    "source": "8e3106c31d127c2422882853988fdfbb046cce8f",
+    "run_id": "run-8e3106c31d1-wide",
+    "hardware": "one NVIDIA RTX PRO 6000 Blackwell (SM120), TP1",
+    "config": "Flash-Next native NEXTN MTP, FR-Spec, wide verify + grouped QSA (operator PDL/autotune enabled), adaptive width policy at xhigh, six-request shape (6 requests / 36 Mamba slots), 32 decimal GB HiCache, normal non-greedy sampling",
+    "note": "Verified against the native journal and request intervals; means are elapsed-weighted over complete native decode intervals, peaks the highest eligible native rate in the same windows, C4/C6 given as full-batch aggregates (see RESULTS.md 'How we measure current Penny performance'). These supersede, for the 3.2 baseline, the dated 3.1.x numbers, which stay as recorded.",
+    "native_decode": {
+      "C1": {"mean_tok_s": 217.58, "sampled_peak_tok_s": 356.23, "complete_intervals": 192},
+      "C4_aggregate": {"mean_tok_s": 561.76, "sampled_peak_tok_s": 721.03, "complete_intervals": 176},
+      "C6_aggregate": {"mean_tok_s": 676.31, "sampled_peak_tok_s": 824.89, "complete_intervals": 139}
+    },
+    "agentic_coding": {
+      "workload": "actual Pi coding session, 25 xhigh model turns",
+      "mean_tok_s": 264.99,
+      "sampled_peak_tok_s": 566.02,
+      "complete_intervals": 438,
+      "checks": "11 tests plus 3 independent regressions passed",
+      "note": "John accepted the actual 10-slide OWUI presentation (deck and 10 notes) on operator review; that run hit its executor deadline after producing the deck, so it is credited as operator acceptance, not a clean executor completion."
+    },
+    "automatic_kv_pool_tokens": 1134720,
+    "reasoning": {
+      "natural_completeness": "9/9 natural in each run",
+      "sequential_score": 98.10,
+      "concurrent_raw_before_cap": 96.15,
+      "official_after_cap": 35,
+      "official_max": 100,
+      "failure": "A concurrent case (C5) failed on idempotency: a reservation ID was issued before validation. Report the official 35/100 with this caveat rather than leading with the raw 96.15."
+    },
+    "cold_retrieval": {
+      "prompt_tokens": 489921,
+      "needles_found": "3/3",
+      "ttft_seconds": 46.73,
+      "repeat": "3/3 returned, logged zero cached-token reuse"
+    },
+    "nixl_file_restore": {
+      "fresh_process_restart": true,
+      "input_tokens": 31947,
+      "kv_tokens_reused": 31936,
+      "mamba_states_reused": 2,
+      "following_turn_reused_tokens": 32064,
+      "heavier_churn": "a heavier-churn host case loaded 2 Mamba states / 63,872 device-resident KV and recomputed rather than mis-restored."
+    },
+    "fastsafetensors_startup_comparison": {
+      "date": "2026-12-02",
+      "source": "b2634bb6e0f4",
+      "conditions": "cold checkpoint, warm compiler caches",
+      "load_seconds": {"with": 83.71, "without": 171.17},
+      "first_generation_seconds": {"with": 208.28, "without": 296.40},
+      "note": "Intermediate startup comparison on b2634bb6e0f4, distinct from the final 3.2 stack measured Dec 3 and from the 3.1.7 baseline; not a matched-baseline throughput claim."
+    },
+    "performance_scope": "One-card (TP1) native figures. Broad speed, determinism and multi-hardware validation are not claimed here; no prior native qualification number is reused as the new baseline."
+  },
+  "contributors": [
+    {
+      "name": "Ray Chang",
+      "url": "https://github.com/CJRChang",
+      "contribution": "Container metrics, via the original PR #181"
+    },
+    {
+      "name": "Lesilva",
+      "url": "https://github.com/Lesilva",
+      "contribution": "Wide / grouped QSA lineage"
+    },
+    {
+      "name": "aiueo52",
+      "url": "https://github.com/aiueo52",
+      "contribution": "Native NEXTN min_p path (#47)"
+    },
+    {
+      "name": "partizanna",
+      "url": "https://github.com/partizanna",
+      "contribution": "Requested the optional SERVED_MODEL_NAME serving alias (issue #169)"
+    },
+    {
+      "name": "lordfist",
+      "url": "https://github.com/lordfist",
+      "contribution": "Reported the WSL2 TP1 expandable-segments override (issue #177)"
+    },
+    {
+      "name": "Penny Royal",
+      "email": "Pennyroyal@agentmail.to",
+      "contribution": "Deprecation labels, release version assets, documentation and the Dec 3 qualification record"
+    }
+  ],
+  "credit_preservation": "Dated earlier credits remain in their own release records (RELEASE_NOTES_3.1.7.md and release-3.1.7.json onward, including JustinTong0323's upstream backport and paulorsjr's #161 report); this record adds the 3.2 contributors without restating prior ones."
+}

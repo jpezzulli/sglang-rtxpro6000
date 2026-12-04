@@ -2,16 +2,16 @@
 
 This is the native launch guide for Penny Royal. The same source runs
 Qwen3.8 Flash-Next NVFP4 with native NEXTN MTP and FR-Spec, the same target
-with the separate DFlash2 draft, or Qwen3.8-27B FP8 with its own DFlash2
-draft, on NVIDIA RTX PRO 6000 Blackwell (SM120), TP1 or TP2. The Flash-Next
-native NEXTN MTP path is the maintained default and 27B's DFlash2 path is
-established and qualified; the Flash-Next DFlash2 path is an
-**experimental / alpha** opt-in that stays fully available with its existing
-recipe (see the [DFlash2 maturity note](README.md#dflash2-maturity)).
-Both profiles serve an OpenAI-compatible model named `pennyroyal`. The
-maintained native-MTP profiles also honour an optional `SERVED_MODEL_NAME`
-alias through every launch route (see
-[CONFIGURATION.md](CONFIGURATION.md#models-paths-and-identity)).
+without the map, or — as legacy opt-ins — the same target with the separate
+DFlash2 draft and Qwen3.8-27B FP8 with its own DFlash2 draft, on NVIDIA RTX PRO
+6000 Blackwell (SM120), TP1 or TP2. As of 3.2 the Flash-Next native NEXTN MTP
+paths (`next`, `next-plain`) are the only maintained profiles and `next` is the
+default; 27B's DFlash2 and the Flash-Next DFlash2 paths are **deprecated** but
+stay fully launchable with their existing recipes and saved selections (see the
+[DFlash2 maturity note](README.md#dflash2-maturity)).
+Both the maintained native-MTP profiles serve an OpenAI-compatible model named
+`pennyroyal` and honour an optional `SERVED_MODEL_NAME` alias through every
+launch route (see [CONFIGURATION.md](CONFIGURATION.md#models-paths-and-identity)).
 
 Build the release with [BUILD.md](BUILD.md) first. Container users should
 follow the separate [container guide](docker/pennyroyal/README.md).
@@ -29,10 +29,10 @@ from the inference cards.
 
 Start with [Common setup](#common-setup), then choose
 [Flash-Next with FR-Spec](#launch-flash-next-with-fr-spec) — the default newly
-generated setup — [27B with DFlash2](#launch-27b-with-dflash2), or one of the
-optional native-MTP and DFlash2 recipes,
-[Flash-Next with DFlash2](#launch-flash-next-with-dflash2) and the
-[non-FR alternative](#launch-flash-next-without-fr-spec-alternative).
+generated setup — the [non-FR alternative](#launch-flash-next-without-fr-spec-alternative),
+or one of the deprecated legacy recipes,
+[27B with DFlash2](#launch-27b-with-dflash2) and
+[Flash-Next with DFlash2](#launch-flash-next-with-dflash2).
 Stop and restart the server after changing configuration.
 
 The optional [beta configurator](CONFIGURE.md) can write the settings for you.
@@ -89,8 +89,9 @@ the launcher. Stop and restart the server after changing them.
 
 **Maintained native MTP, the default.** This recipe remains what new setups start
 on and keeps its measured model, memory and capacity settings; the verify-width
-routing described below is new in 3.1. The opt-in
-[Flash-Next with DFlash2](#launch-flash-next-with-dflash2) is a separate choice.
+routing described below arrived in 3.1. The deprecated
+[Flash-Next with DFlash2](#launch-flash-next-with-dflash2) is a separate, legacy
+choice.
 Native NEXTN MTP is part of the target checkpoint, so only the target model is
 required:
 
@@ -148,7 +149,9 @@ and state pools in the resolved server output.
 
 ## Launch 27B with DFlash2
 
-> The 27B DFlash2 integration is **established and qualified**: it launches and
+> **Deprecated as of 3.2.** The 27B DFlash2 integration stays launchable with its
+> existing recipe and saved selection, but it no longer takes new tuning. It was
+> **established and qualified**: it launches and
 > serves as this profile's speculative path, and the October 27 checks on the
 > 3.1.3 candidate covered reasoning, tools, images, long-context retrieval and a
 > fresh-process cache restore on it. What still needs explicit validation on your
@@ -470,19 +473,19 @@ export TARGET_MODEL=/path/to/RadixArk-Qwen3.8-Flash-Next-NVFP4
 | Other tensors | BF16 excluded/unquantized tensors and recurrent state |
 | Target/native-MTP KV | FP8 E4M3 |
 | Speculation and context | Native NEXTN, width fixed by concurrency (block 8 at C1, block 4 at C2+; the same pinned policy as the FR-Spec recipe); 524,288-token YaRN context |
-| State and host cache | 24 Mamba slots; RecoverSSM `none`; 32 GiB HiCache; NIXL POSIX |
+| State and host cache | 24 Mamba slots; RecoverSSM `none`; 32 GB HiCache; NIXL POSIX |
 | Linear attention | Explicit FlashInfer GDN decode/prefill, FP16-accumulate MMA mode |
 
 The online-FP8 and PLE-placement options also apply to this recipe.
 
 ## Launch Flash-Next with DFlash2
 
-`PENNYROYAL_PROFILE=next-dflash2` is the optional Flash-Next DFlash2 choice;
-select it explicitly (or keep a saved file that names it) to use it. This
-profile is **experimental / alpha** - the label belongs to it alone, not to
-27B's qualified DFlash2 path (see the
-[DFlash2 maturity note](README.md#dflash2-maturity)); native NEXTN MTP remains
-the default profile. It runs the same accepted NVFP4 target and the bundled FR-Spec
+`PENNYROYAL_PROFILE=next-dflash2` is the Flash-Next DFlash2 legacy choice;
+select it explicitly (or keep a saved file that names it) to use it. As of 3.2
+this profile is **deprecated** - it no longer takes new tuning, and so is
+27B's DFlash2 path (see the
+[DFlash2 maturity note](README.md#dflash2-maturity)); the native NEXTN MTP
+profiles remain the maintained default. It runs the same accepted NVFP4 target and the bundled FR-Spec
 64K token map against the separate
 `incoai/Qwen3.8-Flash-Next-DFlash2` draft — its own download, next to the
 target:
