@@ -3540,8 +3540,8 @@ class Scheduler(
                 # Pop the L3-loaded span. Unified cache exposes its absolute
                 # start so cache-mode L2/L3 attribution survives L3-tail
                 # eviction and declined load-backs.
-                loaded_tokens, loaded_start = (
-                    self.tree_cache.pop_prefetch_loaded_span(req.rid)
+                loaded_tokens, loaded_start = self.tree_cache.pop_prefetch_loaded_span(
+                    req.rid
                 )
                 if loaded_tokens > 0:
                     req.storage_hit_length = loaded_tokens
