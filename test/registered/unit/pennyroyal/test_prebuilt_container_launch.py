@@ -59,6 +59,7 @@ CONTROLLED = (
     "PENNY_MTP_POLICY",
     "TILELANG_CACHE_DIR",
     "PYTORCH_CUDA_ALLOC_CONF",
+    "PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF",
     "PYTORCH_ALLOC_CONF",
     "CUDA_VISIBLE_DEVICES",
     "FAKE_CUDA_DEVICES",
@@ -1372,9 +1373,10 @@ def test_an_unusable_mtp_policy_stops_the_launch_with_a_reason(tmp_path):
 
 
 def test_the_launcher_adds_no_environment_of_its_own(tmp_path):
-    # run.sh inherits nothing and forwards only what the generated settings put
-    # in its docker arguments, so the width policy a container runs is the one in
-    # the startup script: no ambient shell can reach it.
+    # For the width policy run.sh inherits nothing and forwards only what the
+    # generated settings put in its docker arguments, so a container runs the
+    # PENNY_MTP_POLICY in the startup script: no ambient shell can reach it. (The
+    # allocator override is a separate, opt-in forward and is not exported here.)
     startup = prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh"
     models, cache, nixl = host_dirs(tmp_path)
     options = [
