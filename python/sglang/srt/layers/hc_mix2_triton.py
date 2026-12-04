@@ -84,6 +84,7 @@ def _hillclimb_hc_wide() -> bool:
 def _mix2_max_rows() -> int:
     return 64 if _hillclimb_hc_wide() else _HC_MIX2_MAX_ROWS
 
+
 # Donor FP8 geometry: bench_hc_mix2_fp8.py medians on the HC shapes. K1's wide
 # n block is what fp8 buys -- the same 2 KB tile spans 64 lowrank columns
 # instead of 16, so K1 needs a quarter of the CTAs with four k-chunks in flight.
@@ -439,7 +440,16 @@ def hc_norm_mix2(
         from sglang.srt.layers.hillclimb_hc_wide import hc_norm_mix2_wide
 
         return hc_norm_mix2_wide(
-            hyper_input, norm_w, eps, w_down, w_up, s_down, s_up, hc=hc, hs=hs, use_pdl=PDL
+            hyper_input,
+            norm_w,
+            eps,
+            w_down,
+            w_up,
+            s_down,
+            s_up,
+            hc=hc,
+            hs=hs,
+            use_pdl=PDL,
         )
     rows_pad = _HC_MIX2_MAX_ROWS
 
