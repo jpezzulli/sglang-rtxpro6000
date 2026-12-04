@@ -414,9 +414,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Scratch handed to CUDA graph capture, keyed by packed-K data_ptr: the
         # graphs keep raw pointers to it after a larger eager batch replaces the
         # live pair in _fa2_scratch, so the backend must hold it alive.
-        self._fa2_graph_scratch: Dict[
-            int, Tuple[torch.Tensor, torch.Tensor]
-        ] = {}
+        self._fa2_graph_scratch: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._qsa_prefill_compressed_scratch: Dict[
             Tuple[int, int, torch.dtype, torch.device], torch.Tensor
         ] = {}
@@ -1242,9 +1240,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             self.req_to_token_pool, "req_to_token", self.req_to_token
         )
         row_width_tokens = (
-            req_to_token.shape[1]
-            if req_to_token is not None
-            else self.max_context_len
+            req_to_token.shape[1] if req_to_token is not None else self.max_context_len
         )
         max_blocks = math.ceil(row_width_tokens / self.compress_ratio)
         max_pages = max(
