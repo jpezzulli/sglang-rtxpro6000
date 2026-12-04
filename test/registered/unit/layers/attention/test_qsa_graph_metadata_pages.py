@@ -81,7 +81,15 @@ def _buffers(rows, max_pages, device):
     }
 
 
-def _inputs(rows, max_pages, num_requests=8, device="cpu", seed=1234, row_pages=None, row_tokens=None):
+def _inputs(
+    rows,
+    max_pages,
+    num_requests=8,
+    device="cpu",
+    seed=1234,
+    row_pages=None,
+    row_tokens=None,
+):
     """Draft-loop-shaped row set: one request per row, long growing contexts.
 
     The kernel reads ``req_to_token[req, seq_len - 1]`` unmasked, so the fixture
@@ -92,7 +100,9 @@ def _inputs(rows, max_pages, num_requests=8, device="cpu", seed=1234, row_pages=
     is what exercises the last in-row page start in a trailing partial page.
     """
     generator = torch.Generator(device="cpu").manual_seed(seed)
-    stride = row_tokens if row_tokens is not None else (row_pages or max_pages) * FULL_PAGE
+    stride = (
+        row_tokens if row_tokens is not None else (row_pages or max_pages) * FULL_PAGE
+    )
     req_to_token = torch.randint(
         0,
         1 << 20,
@@ -346,7 +356,14 @@ class TestKernelParity(unittest.TestCase):
     """Flag on vs off must be bit-identical on every output buffer."""
 
     def _compare(
-        self, rows, max_pages, num_groups, page_block=None, device=None, row_pages=None, row_tokens=None
+        self,
+        rows,
+        max_pages,
+        num_groups,
+        page_block=None,
+        device=None,
+        row_pages=None,
+        row_tokens=None,
     ):
         device = device or _device()
         seq, req, req_to_token = _inputs(

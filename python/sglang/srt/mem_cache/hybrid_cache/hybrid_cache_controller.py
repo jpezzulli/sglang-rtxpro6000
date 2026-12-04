@@ -770,9 +770,7 @@ class HybridCacheController(BaseHiCacheController):
             # evidence, it is the vouch the drain asks for. A failed required
             # sidecar leaves it 0 and the drain votes the span down from this
             # rank's ack instead of vouching it.
-            operation.completed_tokens = (
-                len(operation.hash_value) * self.page_size
-            )
+            operation.completed_tokens = len(operation.hash_value) * self.page_size
 
     def should_backup(self, transfer: PoolTransfer) -> bool:
         if not self.backup_skip:
