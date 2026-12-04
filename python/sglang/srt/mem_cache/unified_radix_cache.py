@@ -2340,9 +2340,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 # diverge admission. Ranks with no required sidecar keep
                 # voting neutral.
                 written = [
-                    0
-                    if getattr(op, "sidecar_backed", None) is False
-                    else (req or 0)
+                    0 if getattr(op, "sidecar_backed", None) is False else (req or 0)
                     for op, req in zip(acked, requested)
                 ]
             else:

@@ -29,7 +29,11 @@ from unittest import mock
 import torch
 
 from sglang.srt.managers.cache_controller import StorageOperation
-from sglang.srt.mem_cache.base_prefix_cache import DecLockRefParams, InsertParams, MatchPrefixParams
+from sglang.srt.mem_cache.base_prefix_cache import (
+    DecLockRefParams,
+    InsertParams,
+    MatchPrefixParams,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     STORAGE_BATCH_SIZE,
     HiCacheStorage,
@@ -172,10 +176,14 @@ def _build_cache(
     import sglang.srt.mem_cache.pool_host.mha as pool_host_mha
 
     cleanup.enter_context(
-        mock.patch.object(pool_host_base, "host_memory_budget_bytes", return_value=1 << 30)
+        mock.patch.object(
+            pool_host_base, "host_memory_budget_bytes", return_value=1 << 30
+        )
     )
     cleanup.enter_context(
-        mock.patch.object(pool_host_mha, "host_memory_budget_bytes", return_value=1 << 30)
+        mock.patch.object(
+            pool_host_mha, "host_memory_budget_bytes", return_value=1 << 30
+        )
     )
     extra_config = None
     if storage_dir is not None:
@@ -345,9 +353,7 @@ class TestStorageBackupSettlement(_SettlementCase):
         _tick_until(self.cache, lambda: not self.cache.ongoing_backup)
         self.assertEqual(self.writes.call_count, 2)
         self.assertEqual(self._shortfall_tokens(), [_TAIL])
-        self.assertEqual(
-            self._backuped_tokens(), [STORAGE_BATCH_SIZE, _PAGES]
-        )
+        self.assertEqual(self._backuped_tokens(), [STORAGE_BATCH_SIZE, _PAGES])
         self.assertEqual(_host_lock_ref(self.cache, self.leaf), 0)
         self.cache.sanity_check()
 
@@ -534,7 +540,10 @@ class TestBufferModeBeliefSlicing(unittest.TestCase):
 
         node = mock.Mock(id=5, hash_value=list(hashes))
         intent = _UnifiedBackupIntent(
-            node=node, node_id=node.id, hash_values=list(hashes), key=RadixKey(array("q"))
+            node=node,
+            node_id=node.id,
+            hash_values=list(hashes),
+            key=RadixKey(array("q")),
         )
         entry = _UnifiedBufferBackupEntry(
             intent=intent,
@@ -560,7 +569,11 @@ class TestBufferModeBeliefSlicing(unittest.TestCase):
         return cache
 
     def _settle(self, written_pages):
-        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+        # Import for the module load itself (buffer_mode registration); the
+        # name is unused here because self._pipeline() builds the object.
+        from sglang.srt.mem_cache.buffer_mode.pipeline import (  # noqa: F401
+            BufferModePipeline,
+        )
 
         hashes = [f"h{i}" for i in range(_PAGES)]
         cache = self._cache_stub()
@@ -581,15 +594,11 @@ class TestBufferModeBeliefSlicing(unittest.TestCase):
 
     def test_full_write_believes_the_whole_chain(self):
         cache, pipeline, hashes = self._settle(_PAGES)
-        self.assertTrue(
-            cache.storage_existence_cache.contains_all(PoolName.KV, hashes)
-        )
+        self.assertTrue(cache.storage_existence_cache.contains_all(PoolName.KV, hashes))
 
     def test_write_without_a_count_believes_everything(self):
         cache, pipeline, hashes = self._settle(None)
-        self.assertTrue(
-            cache.storage_existence_cache.contains_all(PoolName.KV, hashes)
-        )
+        self.assertTrue(cache.storage_existence_cache.contains_all(PoolName.KV, hashes))
 
     def test_the_drain_feeds_the_written_prefix_into_the_pipeline(self):
         """End to end on a real cache: the drain's agreed token count reaches
