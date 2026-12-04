@@ -18,7 +18,7 @@ are recorded on publication. Convention `3.2.0` / `pennyroyal-v3.2.0` /
   reporting (which tiers each
   request reused), and HiCache/NIXL recovery and admission
   fixes. The FlashInfer SM12x NVFP4 target applies to the TP1 FR-Spec path
-  (plain NEXTN and a TP2 fallback use CUTLASS), with a CUTLASS NEXTN draft.
+  (plain NEXTN and a TP2 fallback use CUTLASS).
 - Compatibility: the direct tensor-update HTTP endpoint
   (`/update_weights_from_tensor`) was removed; `from_disk`, `from_distributed`
   and `from_ipc` are unchanged.

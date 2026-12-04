@@ -13,8 +13,9 @@ As of 3.2 the maintained profile is **Qwen3.8 Flash-Next NVFP4 with native
 NEXTN MTP** — FR-Spec in the default recipe, automatic KV pool sizing, and the
 tiered concurrency width policy still the public default. The target runs the
 **FlashInfer SM12x NVFP4** path on the TP1 FR-Spec launch (the plain NEXTN path
-and a TP2 fallback use CUTLASS), with a **CUTLASS NEXTN draft**; `min_p` sampling
-is available on native NEXTN. A fresh `./configure-penny` still starts you on
+and a TP2 fallback use CUTLASS); the native NEXTN drafter runs its BF16 routed
+experts on the FlashInfer CUTLASS backend. `min_p` sampling is available on
+native NEXTN. A fresh `./configure-penny` still starts you on
 `next`.
 
 **27B and every DFlash2 profile are deprecated.** Saved profile IDs stay

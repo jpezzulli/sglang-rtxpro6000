@@ -41,7 +41,7 @@
       "profiles": ["Flash-Next native NEXTN MTP (next, next-plain)"]
     },
     {
-      "summary": "The FlashInfer SM12x NVFP4 target path applies to the TP1 FR-Spec launch; the plain NEXTN path and the TP2 fallback use CUTLASS. The draft is a CUTLASS NEXTN draft.",
+      "summary": "The FlashInfer SM12x NVFP4 target path applies to the TP1 FR-Spec launch; the plain NEXTN path and the TP2 fallback use CUTLASS. The native NEXTN drafter's BF16 routed experts use the FlashInfer CUTLASS backend.",
       "profiles": ["Flash-Next native NEXTN MTP"]
     },
     {
