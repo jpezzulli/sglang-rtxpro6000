@@ -47,7 +47,7 @@
       "credit": "aiueo52 (#47)"
     },
     {
-      "summary": "Cache-tier reporting now states, per request, the device / host (HiCache) / FILE (NIXL) tokens actually reused rather than one lumped figure.",
+      "summary": "Per-request cache-tier reporting: which tiers (device / host HiCache / FILE NIXL) each request reused, rather than one lumped figure.",
       "profiles": ["Flash-Next native NEXTN MTP"]
     },
     {
@@ -55,10 +55,15 @@
       "profiles": ["Flash-Next native NEXTN MTP"]
     },
     {
+      "summary": "Wide verify and grouped QSA paths (used in the Dec 3 measurement).",
+      "profiles": ["Flash-Next native NEXTN MTP"],
+      "credit": "Lesilva (wide/grouped QSA lineage)"
+    },
+    {
       "pr": 181,
       "summary": "Container Prometheus multiprocess metrics land on the shared memory mount.",
       "profiles": ["Every container profile"],
-      "credit": "Ray Chang / @CJRChang via the original PR #181; wide/grouped QSA lineage from Lesilva"
+      "credit": "Ray Chang / @CJRChang via the original PR #181"
     },
     {
       "issue": 169,

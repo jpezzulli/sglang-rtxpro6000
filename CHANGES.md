@@ -12,8 +12,8 @@ exists; the planned convention is `3.2.0` / `pennyroyal-v3.2.0` /
   selections keep launching, no new tuning — and are labelled deprecated in the
   configurator, the launch banners and the container `--help`.
 - Everyday-path work: faster checkpoint startup (intentional FastSafetensors
-  load), `min_p` on native NEXTN, real cache-tier reporting (the device / host /
-  FILE tokens each request reuses), and HiCache/NIXL recovery and admission
+  load), `min_p` on native NEXTN, per-request cache reporting (which tiers each
+  request reused), and HiCache/NIXL recovery and admission
   fixes. The target runs FlashInfer SM12x NVFP4 with a CUTLASS NEXTN draft.
 - Compatibility: the direct tensor-update HTTP endpoint
   (`/update_weights_from_tensor`) was removed; `from_disk`, `from_distributed`

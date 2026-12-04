@@ -140,12 +140,14 @@ choice runs and launches.
 
 The extra BF16 draft head uses 320 MiB. The recipe asks for no KV pool size:
 SGLang profiles the free GPU memory and fits the pool inside the static memory
-fraction the launch sets, before the graphs are captured. The qualified
+fraction the launch sets, before the graphs are captured. The older qualified
 single-GPU boot reported 824,384 KV tokens, and that launch had asked for
-exactly that cap; the capacity an uncapped FR-Spec boot reaches here has not
-been measured. Context is 524,288 tokens with four concurrent requests and 24
-Mamba slots. During startup, confirm the token map, reduced draft head, graphs,
-and state pools in the resolved server output.
+exactly that cap. Left unset, the December 3 TP1 qualification resolved an
+automatically sized pool of **1,134,720 tokens** on the six-request shape
+(see [RESULTS.md](RESULTS.md#penny-royal-32-december-3-2026)); the four-request
+default resolves to whatever the machine fits. Context is 524,288 tokens with
+four concurrent requests and 24 Mamba slots. During startup, confirm the token
+map, reduced draft head, graphs, and state pools in the resolved server output.
 
 ## Launch 27B with DFlash2
 
@@ -422,9 +424,11 @@ preprocessing with this pool to leave more GPU memory for requests.
 Leave `MAX_TOTAL_TOKENS` unset or blank and both Flash-Next recipes take the
 pool size SGLang profiles from the free memory, within the static memory
 fraction the recipe sets. The 824,384-token figure in the records below is the
-older FR-Spec boot that asked for exactly that cap; an uncapped capacity has
-not been measured here. See
-[RESULTS.md](RESULTS.md#explicit-1000000-token-capacity-option) for timings.
+older FR-Spec boot that asked for exactly that cap; left unset, the December 3
+TP1 qualification resolved a 1,134,720-token automatic pool on the six-request
+shape (see [RESULTS.md](RESULTS.md#penny-royal-32-december-3-2026)). See
+[RESULTS.md](RESULTS.md#explicit-1000000-token-capacity-option) for the explicit
+cap timings.
 
 ## Optional six-request Flash-Next profile
 

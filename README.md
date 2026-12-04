@@ -9,7 +9,8 @@
 
 Run long conversations, coding agents, and tool-heavy workflows on your own
 hardware. Penny Royal is an SGLang-derived runtime tuned for **NVIDIA RTX PRO
-6000 Blackwell (SM120), with one card (TP1) or two (TP2)**.
+6000 Blackwell (SM120)** — qualified on one card (TP1); two-card (TP2) support
+awaits community confirmation.
 
 **Persistent conversation caching is at the heart of Penny.** HiCache and NIXL
 keep reusable state in system RAM and on NVMe, beyond what fits on the GPU,
@@ -40,7 +41,7 @@ Flash-Next expandable segments off, image
 
 <a id="dflash2-maturity"></a>
 
-> **DFlash2 (deprecated as of 3.2):** 27B and Flash-Next DFlash2 remain launchable with saved selections, but neither takes new tuning. Both needed extra host RAM for the draft cache — **24.83 GB extra** in our 27B run. The maintained path is Flash-Next native NEXTN MTP. [RAM guidance](CONFIGURATION.md#capacity-and-memory).
+> **DFlash2 (deprecated as of 3.2):** 27B and Flash-Next DFlash2 saved profile IDs stay selectable, but neither takes new tuning. Both needed extra host RAM for the draft cache — **24.83 GB extra** in our 27B run. The maintained path is Flash-Next native NEXTN MTP. [RAM guidance](CONFIGURATION.md#capacity-and-memory).
 
 <a id="hicache-and-nixl"></a>
 
