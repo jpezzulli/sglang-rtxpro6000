@@ -217,7 +217,9 @@ def warn_on_cache_filesystem_pressure(
                 # FULL and cleanup states above already handled what applies.
                 continue
             inode_note = (
-                f", {free_inodes} of {inode_total} inodes free" if inode_total > 0 else ""
+                f", {free_inodes} of {inode_total} inodes free"
+                if inode_total > 0
+                else ""
             )
             logger.warning(
                 "HiCacheNixl: the filesystem holding cache path %s is %s "

@@ -230,9 +230,7 @@ def _two_rank_stop_drains_in_flight_transfers(rank, rendezvous):
     sync_group = torch.distributed.new_group(ranks=[0, 1], backend="gloo")
     try:
         cc = _controller()
-        cc.prefetch_hits_sync_groups = cc.prefetch_completion_sync_groups = [
-            sync_group
-        ]
+        cc.prefetch_hits_sync_groups = cc.prefetch_completion_sync_groups = [sync_group]
         gated = "x" if rank == 0 else "w"
         entered, release = threading.Event(), threading.Event()
         reads = []
@@ -296,9 +294,7 @@ def _two_rank_worker_death_under_the_stop_event(rank, rendezvous):
     sync_group = torch.distributed.new_group(ranks=[0, 1], backend="gloo")
     try:
         cc = _controller()
-        cc.prefetch_hits_sync_groups = cc.prefetch_completion_sync_groups = [
-            sync_group
-        ]
+        cc.prefetch_hits_sync_groups = cc.prefetch_completion_sync_groups = [sync_group]
 
         def kv_batch(operation, hashes, *_):
             if rank == 1:
@@ -327,9 +323,9 @@ def _two_rank_worker_death_under_the_stop_event(rank, rendezvous):
         assert elapsed < 6, elapsed
         gathered = [None, None]
         torch.distributed.all_gather_object(gathered, outcome)
-        assert gathered[0] == "Failed to stop HiCache storage threads cleanly.", (
-            gathered
-        )
+        assert (
+            gathered[0] == "Failed to stop HiCache storage threads cleanly."
+        ), gathered
         assert gathered[1].startswith(
             "HiCache storage worker thread(s) exited on an exception: "
             "hicache-prefetch-io (RuntimeError('bad operation'))"

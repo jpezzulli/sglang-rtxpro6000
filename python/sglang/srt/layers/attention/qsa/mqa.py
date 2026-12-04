@@ -511,7 +511,9 @@ def _mqa_decode_grouped_enabled() -> bool:
     )
 
 
-def grouped_decode_rows(rows: int, heads_in: int, score_heads: int, group_rows: int) -> int:
+def grouped_decode_rows(
+    rows: int, heads_in: int, score_heads: int, group_rows: int
+) -> int:
     """The verify-group width the grouped scorer can serve, or 1 for per-row.
 
     Pure host arithmetic on shapes (no tensor, no device read), so the dispatch
@@ -744,7 +746,9 @@ def tilelang_qsa_mqa_decode(
             f"8/16/32/64 (64-row GEMM sub-page packing), got {page_size}"
         )
     real_heads = int(q.shape[1]) if score_heads is None else int(score_heads)
-    group_rows = grouped_decode_rows(q.shape[0], int(q.shape[1]), real_heads, group_rows)
+    group_rows = grouped_decode_rows(
+        q.shape[0], int(q.shape[1]), real_heads, group_rows
+    )
     logits = torch.full(
         (q.shape[0], max_model_len),
         -float("inf"),
