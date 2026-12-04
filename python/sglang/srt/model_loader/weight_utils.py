@@ -1214,7 +1214,7 @@ def fastsafetensors_weights_iterator(
                     t = fb.get_tensor(k)
                     yield k, t
             finally:
-                pass
+                fb.close()
         finally:
             loader.close()
         if drop_cache_after_load:
