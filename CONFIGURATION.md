@@ -1,10 +1,6 @@
 # Penny Royal configuration reference
 
-This is the complete list of user-facing settings for Penny Royal 3.1: what
-each one does, its default, where you set it, what it interacts with, and
-whether changing it costs you cache. It covers the same surface the launch
-recipes, environment example, container startup files and the beta
-configurator already use — nothing here is a new option.
+This reference covers the launch settings for Penny Royal 3.2, their defaults, and how changing them affects a restart or the conversation cache.
 
 The two primary setup routes are the [native build](BUILD.md) with the recipes
 in `configs/pennyroyal` (guide: [RUN.md](RUN.md)) and the
@@ -38,37 +34,26 @@ Select the profile with `PENNYROYAL_PROFILE`. Values marked *pinned* are fixed
 in that recipe's launch line; a saved override for them does not reach the
 server.
 
-| | `next-dflash2` (deprecated) | `27b` (deprecated) | `next` (default) | `next-plain` |
-|---|---|---|---|---|
-| Target | OrcaRouter ModelOpt NVFP4 Flash-Next | Qwen3.8-27B FP8 | Flash-Next NVFP4 | Flash-Next NVFP4 |
-| Draft | `incoai/Qwen3.8-Flash-Next-DFlash2`, BF16 unquantized | `incoai/Qwen3.8-27B-DFlash2` | none (in-checkpoint NEXTN head) | none |
-| Speculation | DFLASH; FR-Spec 65,536-ID map; width routed: block **6** at one running request, **4** at two or more; accepted draft tokens verified by FlashInfer's SM120 kernel | DFLASH, fixed block 8 | NEXTN MTP + FR-Spec; width fixed by concurrency: block **8** at one running request, **4** at two or more | NEXTN MTP only |
-| `--mem-fraction-static` | 0.95 | 0.92 (pinned) | 0.97 | 0.981 |
-| Requests / Mamba slots | 6 / 36 | 4 / 24 (pinned) | 4 / 24 | 4 / 24 |
+|  | `next` (default) | `next-plain` | `next-dflash2` (deprecated) | `27b` (deprecated) |
+| --- | --- | --- | --- | --- |
+| Target | Flash-Next NVFP4 | Flash-Next NVFP4 | RadixArk Flash-Next NVFP4 | Qwen3.8-27B FP8 |
+| Draft | none (in-checkpoint NEXTN head) | none | `incoai/Qwen3.8-Flash-Next-DFlash2`, BF16 unquantized | `incoai/Qwen3.8-27B-DFlash2` |
+| Speculation | NEXTN MTP + FR-Spec; width fixed by concurrency: block **8** at one running request, **4** at two or more | NEXTN MTP only | DFLASH; FR-Spec 65,536-ID map; width routed: block **6** at one running request, **4** at two or more; accepted draft tokens verified by FlashInfer's SM120 kernel | DFLASH, fixed block 8 |
+| `--mem-fraction-static` | 0.97 | 0.981 | 0.95 | 0.92 (pinned) |
+| Requests / Mamba slots | 4 / 24 | 4 / 24 | 6 / 36 | 4 / 24 (pinned) |
 | Context | 524,288 (pinned) | 524,288 (pinned) | 524,288 (pinned) | 524,288 (pinned) |
-| Draft window | 2,048 (pinned) | 2,048 (pinned) | — | — |
-| KV pool | sized automatically; `MAX_TOTAL_TOKENS` optional | automatic | automatic | automatic |
-| HiCache default | 32 decimal GB | 96 decimal GB | 32 | 32 |
-| NIXL config | `nixl-posix.toml` | `nixl-posix.toml` | `nixl-posix-frspec.toml` | `nixl-posix.toml` |
-| TP | 1 default; 2 accepted | 1 (pinned) | 1 default; 2 accepted | 1 default; 2 accepted |
-| PLE placement | `ram` or `nvme` | `ram` only | `ram` or `nvme` | `ram` or `nvme` |
+| Draft window | — | — | 2,048 (pinned) | 2,048 (pinned) |
+| KV pool | automatic | automatic | sized automatically; `MAX_TOTAL_TOKENS` optional | automatic |
+| HiCache default | 32 | 32 | 32 decimal GB | 96 decimal GB |
+| NIXL config | `nixl-posix-frspec.toml` | `nixl-posix.toml` | `nixl-posix.toml` | `nixl-posix.toml` |
+| TP | 1 default; 2 accepted | 1 default; 2 accepted | 1 default; 2 accepted | 1 (pinned) |
+| PLE placement | `ram` or `nvme` | `ram` or `nvme` | `ram` or `nvme` | `ram` only |
 
-The verify width on every maintained Flash-Next profile is fixed by active
-concurrency through a bundled policy file: the native-MTP recipes read
-`configs/pennyroyal/adaptive-next.json` (block **8** at one running request,
-block **4** at two or more) and
-the DFlash2 profile reads `configs/pennyroyal/adaptive-dflash2.json` (block 6
-at one running request, block 4 at two or more). One candidate width per tier,
-and each launch carries the widest routed block (`--speculative-num-steps 7
---speculative-num-draft-tokens 8` native; `--speculative-num-steps 5
---speculative-num-draft-tokens 6` DFlash2). The DFlash2 profile verifies
-accepted draft tokens with FlashInfer's SM120 kernel
-(`--linear-attn-verify-backend flashinfer`), fixed in the recipe and startup
-files; there is no public toggle for it. The 3.0-era
-`SPECULATIVE_NUM_DRAFT_TOKENS` setting therefore does not exist on this
-profile — setup names it as unavailable rather than forwarding a value the
-policy would ignore. The routed profile also keeps a batch-1 decode graph
-bucket and runs with `--disable-prefill-cuda-graph`.
+The supported Flash-Next recipes use the native NEXTN head. `next` restricts proposals to the FR-Spec vocabulary, while `next-plain` uses the full head. Both accept `min_p` sampling. See the [backend guide](BACKENDS.md) for target and draft kernel selection and the [build guide](BUILD.md#operator-tuning) for kernel overrides.
+
+### Legacy profiles
+
+`27b` and `next-dflash2` are deprecated in 3.2. Setup preserves their saved IDs and launch files. Their serving evidence belongs to earlier releases. Both need a separate draft checkpoint and additional draft host RAM. [Memory budgets](#capacity-and-memory) · [3.1.3 qualification](RELEASE_NOTES_3.1.3.md)
 
 <a id="speculation-width-policy"></a>
 
@@ -100,6 +85,7 @@ no JSON to copy, no launch flag to keep in step and no wizard run needed.
   ```bash
   PENNY_MTP_POLICY=fixed-w4 ./run-penny            # nothing saved: the shell decides
   PENNY_MTP_POLICY=adaptive ./run-penny --profile next-plain
+  # For the 3.2 candidate, set PENNYROYAL_IMAGE in the Compose .env first (see below).
   PENNY_MTP_POLICY=tiered   docker compose -f docker/pennyroyal/compose.yaml up
   ```
 
@@ -121,7 +107,7 @@ no JSON to copy, no launch flag to keep in step and no wizard run needed.
 | `TARGET_MODEL` | required | Target checkpoint directory (native: absolute or relative to `REPO_ROOT`; container: the path inside `/models`). |
 | `DRAFT_MODEL` | required for `27b` and `next-dflash2` | Separate DFlash2 draft checkpoint. It is a distinct download from the target; the native-MTP profiles need no draft. |
 | `SERVED_MODEL_NAME` | unset — `pennyroyal` | Optional serving alias: the model name the OpenAI endpoints report on the maintained Flash-Next NEXTN profiles, requested in issue #169 (@partizanna). The value is one quoted `--served-model-name` argument — never eval'd or split — and unset or empty keeps the qualified `pennyroyal`; the legacy DFlash2 and 27B recipes pin it. Routes: native — prefix or export it before `./run-penny`, which inherits the launch environment; shipped `run.sh` — export it and the template forwards a nonempty value as one `-e` pair (a generated `run.sh` copies that shipped line); Compose — name it in `.env`, which `compose.yaml` forwards; direct `docker run` — pass `-e SERVED_MODEL_NAME=...`. Choose a name with no leading dash and no colon: SGLang parses the value as one CLI argument and reserves the leading-dash and `name:version` forms for options and LoRA adapters. **FILE caveat:** the disk tier keys every persisted entry by the served name with `/` folded to `-`, inside the unchanged namespace directory: a different *normalized* name reads a cold set within the same topology and storage root (`team/model` and `team-model` are one key), and switching back finds the old entries again while retention keeps them. |
-| `PENNYROYAL_PROFILE` | `next` | New setups default to the maintained native-MTP Flash-Next profile with FR-Spec (`next-plain` is the same without the map). As of 3.2 the two native-MTP Flash-Next profiles are the only maintained paths; `next-dflash2` and `27b` are **deprecated** but keep their existing recipes and stay selectable, and saved profile choices are always preserved (see [README](README.md#dflash2-maturity)). |
+| `PENNYROYAL_PROFILE` | `next` | New setups default to the maintained native-MTP Flash-Next profile with FR-Spec (`next-plain` is the same without the map). As of 3.2 the two native-MTP Flash-Next profiles are the only maintained paths; `next-dflash2` and `27b` are **deprecated** but keep their existing recipes and stay selectable, and saved profile choices are always preserved (see [legacy profiles](#legacy-profiles)). |
 | `REPO_ROOT` / `VENV_PATH` | native: your checkout and its `.venv` | Recipes use `$REPO_ROOT/.venv/bin/sglang` and its Python. |
 | `SGLANG_EXE` / `PYTHON` | derived | Overrides for an environment outside the checkout. |
 | `CACHE_BASE` | native `~/.cache/pennyroyal`; container `/cache` mount | Compiler/JIT and runtime caches; recipes create subdirectories. WSL2 note below. |
@@ -153,16 +139,14 @@ target KV plus 16.63 GB of Mamba state - the 96 GB target/Mamba budget - and a
 further 24.83 GB of draft sliding-window cache, about 120.91 GB of caches
 before other process memory. The actual amount scales with the target's logical
 slots and the draft's geometry, so size host RAM from what the boot reports
-rather than from the HiCache setting alone. This release documents the bill and
-changes no allocator: we will look into optimizing this soon if we can prove
-any speed increases with DFlash2 vs native MTP.
+rather than from the HiCache setting alone. These are measurements from the earlier releases that qualified those recipes.
 
 ## GPUs, TP and media
 
 | Setting | Default | Notes |
 |---|---|---|
 | `GPU` (native saved settings) / `NVIDIA_GPU` (Compose `.env`) / `--gpu` in `run.sh` | `0` | The inference GPU (index or UUID). Exported as `CUDA_VISIBLE_DEVICES` natively; Compose reserves exactly that device. |
-| `TP_SIZE` | 1 | Tensor-parallel ranks, positive integer. TP1 is the qualified default on every profile; `27b` pins 1. The launcher refuses a TP size the visible GPUs cannot serve; expose both cards (`run.sh --gpu 0,1`, or edit the Compose device reservation) and keep a sidecar out of the TP pair. On the maintained Flash-Next NEXTN profiles (`next`, `next-plain`) the launchers default `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` at TP1 and `expandable_segments:False` above it: the community TP2 report attributes its CUDA-graph capture failure to the legacy IPC registration path, which cannot export expandable-segments memory, and maintainer TP2 qualification is still pending. A nonempty `PYTORCH_CUDA_ALLOC_CONF` now wins at any TP (compound values pass verbatim); leaving it unset or empty (when no other override is supplied) selects that per-topology default. Force `expandable_segments:False` at TP1 as the workaround reported in issue #177 (@lordfist) — the qualification here is that the launcher propagates the value into the startup process, not WSL2 hardware behaviour. It is PyTorch's CUDA caching allocator, distinct from the pinned HiCache host pool that `SGLANG_HICACHE_TORCH_PINNED_ALLOC` selects. Native: `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False ./run-penny` (inherits the launch environment). `run.sh`: export the same variable before `./run.sh` — it forwards it under a private handoff name so it cannot leak to other profiles — but this needs the downloaded `run.sh` AND the selected mounted startup file both refreshed to the fixed versions (a direct `docker run -e PYTORCH_CUDA_ALLOC_CONF=...` still works). Compose: add `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` to `.env`, needing the updated image/recipe AND this Compose file. |
+| `TP_SIZE` | 1 | Tensor-parallel ranks, positive integer. TP1 is the qualified 3.2 topology for Flash-Next native NEXTN. The legacy `27b` recipe pins 1. The launcher refuses a TP size the visible GPUs cannot serve; expose both cards (`run.sh --gpu 0,1`, or edit the Compose device reservation) and keep a sidecar out of the TP pair. On the maintained Flash-Next NEXTN profiles (`next`, `next-plain`) the launchers default `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` at TP1 and `expandable_segments:False` above it: the community TP2 report attributes its CUDA-graph capture failure to the legacy IPC registration path, which cannot export expandable-segments memory, and maintainer TP2 qualification is still pending. A nonempty `PYTORCH_CUDA_ALLOC_CONF` now wins at any TP (compound values pass verbatim); leaving it unset or empty (when no other override is supplied) selects that per-topology default. Force `expandable_segments:False` at TP1 as the workaround reported in issue #177 (@lordfist) — the qualification here is that the launcher propagates the value into the startup process, not WSL2 hardware behaviour. It is PyTorch's CUDA caching allocator, distinct from the pinned HiCache host pool that `SGLANG_HICACHE_TORCH_PINNED_ALLOC` selects. Native: `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False ./run-penny` (inherits the launch environment). `run.sh`: export the same variable before `./run.sh` — it forwards it under a private handoff name so it cannot leak to other profiles — but this needs the downloaded `run.sh` AND the selected mounted startup file both refreshed to the fixed versions (a direct `docker run -e PYTORCH_CUDA_ALLOC_CONF=...` still works). Compose: add `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` to `.env`, needing the updated image/recipe AND this Compose file. |
 | `SGLANG_MM_PREPROCESS_DEVICE` | `cpu` | Media preprocessing: `cpu` (PIL, keeps JPEG work off the model GPU), or `cuda:N` for the model GPU (`N=0`) or a second GPU (`N≥1`, Torchvision backend). CUDA choices spend serving headroom; image dimensions and concurrency set the requirement. Backend pixel differences select a new persistence identity; older cache directories remain. |
 | `PENNY_MM_PREPROCESS_CACHE_DIR` | unset — off | Private directory the tokenizer workers share for image preprocessing artifacts. Unset or blank is no shared cache and nothing is created; inside a container the path is the container's own (`/cache/<name>` or `/dev/shm/<name>`). Requires a positive `PENNY_MM_PREPROCESS_CACHE_SIZE_MB`. See [Shared image preprocessing cache](#shared-image-preprocessing-cache). |
 | `PENNY_MM_PREPROCESS_CACHE_SIZE_MB` | unset — the runtime's own default | Budget for that cache in **MiB** (`1 MiB = 1024×1024` bytes) — not the decimal GB of the RAM tier or the GiB of the NIXL disk budget. On its own it sizes the existing per-worker cache, and `0` there turns that cache off. A directory needs a positive value. |
@@ -244,7 +228,7 @@ export PENNY_MM_PREPROCESS_CACHE_SIZE_MB=3072
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0` | Use matching launch files and image tags. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. The shared image cache requires 3.1.6 or newer. |
+| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0` | For the candidate, set the [tested image digest](docker/pennyroyal/README.md#start-and-verify) and use matching launch files. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. The shared image cache requires 3.1.6 or newer. |
 | `PENNYROYAL_PORT` / `--port` | 8001 | Published API port. |
 | `PENNYROYAL_USER` / `--user`, `USER_ID`/`GROUP_ID` | `1000:1000` | Numeric identity that must own the writable cache mounts. |
 | `PENNYROYAL_STARTUP` / `--startup` | `config/start-flash-next-frspec.sh` | Selected host startup file; the whole directory is mounted read-only at `/config`. |
@@ -280,16 +264,7 @@ instead of a startup script.
 - **WSL2 and cache mounts.** Pinned allocation plus writable cache directories
   owned by the running UID/GID; the container path keeps using the numeric
   identity.
-- **The native-MTP Flash-Next profiles are the maintained ones.** As of 3.2
-  `next` and `next-plain` are the only maintained paths: they launch with their
-  existing recipes and their fixed concurrency widths (block 8 at one running
-  request, block 4 at two or more, from the pinned policy), remain the default
-  for new setups, and keep receiving updates. `next-dflash2` and `27b` are
-  **deprecated** — their recipes stay in the image and a saved selection keeps
-  launching, but they no longer take new tuning (see
-  [README](README.md#dflash2-maturity)). The concurrency width is the one
-  thing on the maintained profiles an operator can pick, with `PENNY_MTP_POLICY`, and
-  leaving it unset launches exactly what it launched before the setting existed.
+- **Width policy.** New setups use `next` and `tiered`. Select `adaptive` or `fixed-w4` with `PENNY_MTP_POLICY`. [Speculation width](#speculation-width-policy)
 
 ## Restarts and cache effects
 

@@ -58,7 +58,9 @@ real 25-turn coding session averaged **264.99 tok/s**. The automatically sized K
 pool resolved to 1,134,720 tokens. Reasoning scored **9/9
 natural** in every run and **98.10/100** sequential; the concurrent suite reached
 **96.15/100** before an official cap, landing **35/100** after one case (C5)
-failed on idempotency — a reservation ID issued before validation. John accepted
+failed on idempotency — the reasoning answer's proposed transfer patch
+rejected a noninteger amount before claiming the request ID, so a retry reusing
+that ID with a corrected amount could execute. John accepted
 the 10-slide OWUI presentation (deck and notes) on operator review. Broad
 determinism and multi-hardware numbers are not claimed here. Full configuration,
 retrieval and cache-restore detail is in

@@ -52,15 +52,7 @@ PYTHON="$PWD/.venv/bin/python" bash tools/ple_nvme/install.sh
 Build tooling may download dependencies. Serving from an already prepared
 snapshot works offline.
 
-The reader checks the runtime's source signatures. When upgrading to v2.5.1,
-install the reader from the new checkout; its QSA signature has changed.
-The installer preserves existing destinations, so choose a new directory and
-keep that setting for launch:
-
-```bash
-export PENNY_PLE_PLUGIN_DIR="$PWD/.ple-nvme-v251"
-PYTHON="$PWD/.venv/bin/python" bash tools/ple_nvme/install.sh
-```
+When upgrading the native reader, install the version in your checkout into an unused `PENNY_PLE_PLUGIN_DIR` and select it at launch. The 3.1.1 patch retired the whole-module source-hash check. [3.1.1 release notes](RELEASE_NOTES_3.1.1.md)
 
 A previously prepared 48 GiB overlay can be reused when the normal preflight
 accepts the source config/index/header identity, prepared ordinary-weight
@@ -130,7 +122,7 @@ contention; use separate fast local devices when predictable latency matters.
 
 ## Measured tradeoff
 
-Both modes retained 524,288-token context, the 824,384-token KV pool, page
+In the v2.5.0 measurements, both modes retained 524,288-token context, the 824,384-token KV pool, page
 size 64, native NEXTN/FR-Spec graphs, 32 GiB HiCache and NIXL. These RAM/NVMe
 measurements and the 553,728-token restore used online FP8 **off**. Combined
 mode results are listed separately below.

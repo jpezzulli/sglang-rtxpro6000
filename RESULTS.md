@@ -1,10 +1,6 @@
 # Qwen3.8 SGLang benchmarks on one RTX PRO 6000
 
-This record contains local benchmarks for Qwen3.8 Flash-Next NVFP4 with
-native NEXTN MTP or optional DFlash2, and Qwen3.8-27B FP8 with DFlash2, on
-one NVIDIA RTX PRO 6000 Blackwell 96 GB GPU (SM120). Dated sections retain
-their measured configurations. External results identify their contributors,
-hardware and scope.
+The December 3 measurements below cover the maintained Qwen3.8 Flash-Next NVFP4 model with its native NEXTN head on one NVIDIA RTX PRO 6000 Blackwell 96 GB GPU (SM120). Earlier campaigns retain their original profiles, settings and methods.
 
 **Looking for other users' experience?** [Community results](COMMUNITY-RESULTS.md)
 keeps credited external field reports separate from our measurements, including
@@ -22,10 +18,7 @@ non-greedy sampling. Means are elapsed-weighted over complete native decode
 intervals, peaks the highest eligible native rate in the same windows, and C4/C6
 are full-batch aggregates, as defined in
 [How we measure current Penny performance](#how-we-measure-current-penny-performance).
-These rows are the 3.2 baseline; they do **not** reuse the dated 3.1.x numbers,
-which stay below as recorded. The everyday operator selection (37 GB inclusive of
-4 GB extra host Mamba) is separate from and not mixed into these 32 GB
-qualification figures.
+The three synthetic decode workloads started with 136-token prompts. The 37 GB host cache selected for everyday use came after this qualification.
 
 ### Decode rates (native NEXTN MTP, TP1)
 
@@ -44,19 +37,18 @@ clean executor completion.
 
 ### Correctness, cache and behaviour on this candidate
 
-- **Reasoning:** 9/9 natural completions in each run; sequential suite
-  **98.10/100**. The three-user concurrent suite scored **96.15/100** before the
-  official cap, and **35/100** after it, because case **C5** failed on
-  idempotency — a reservation ID was issued before validation. The official
-  figure is reported with that caveat, not in place of the raw score alone.
-- **Cold retrieval:** a 489,921-token prompt returned **3/3** needles with a
-  **46.73 s** time to first token; the repeat pass again returned **3/3** and
-  logged **zero** cached-token reuse.
-- **Fresh-process NIXL FILE restore:** on a separate native FILE restart, the
-  first turn reused **31,936 of 31,947** KV tokens plus **2** Mamba states, and
-  the following turn reused **32,064** tokens. In a separate host-cache test,
-  the server reloaded **2** Mamba states for **63,872** KV tokens already
-  resident on the GPU. Under heavier churn, it recomputed the prefix.
+| Check | What happened |
+|---|---|
+| Reasoning | Both schedules completed all nine answers naturally. Sequential scored **98.10/100**. The three-user score was **35/100** (96.15 before the fatal-error cap). In C5 the proposed patch rejected a noninteger transfer amount before claiming the request ID, allowing a retry with that ID and a different amount to execute. |
+| Tools | All 30 selections and JSON arguments matched. The literal full-answer gate passed 26/30. Two replies reformatted ISO dates and two used “not a valid date” where the scorer expected “invalid.” The 58,784-token tool case retrieved the expected value. |
+| Vision | The screenshot check passed with 1,408 visual tokens. The model correctly identified which speaker wrote the upper and lower messages. |
+| Cold prefill and retrieval | At 63,906 tokens, time to first token was **4.79 s** and the answer was `READY`. At 489,921 tokens all three needles were recovered, with **46.73 s** to first token. The repeat also recovered 3/3 at **42.11 s**, with zero cached tokens. |
+| Host cache | After churn, the server reused 63,872 GPU-resident KV tokens and reloaded two host Mamba states at **0.73 s** to first token. After heavier churn it recomputed the prefix and returned `READY` at **5.06 s**. |
+| NIXL FILE restart | A fresh process restored **31,936 of 31,947 KV tokens and two Mamba states**, recovered all three needles, and reached first token in **1.41 s** (prime **2.67 s**). The next turn reused 32,064 GPU-resident tokens. |
+| Simulated agent | Six model turns and five mock tool calls completed. The model revised its artifact after inspection and passed the final check. |
+| Natural decode control | The model completed the 3,072-token window. The recorder captured zero direct token IDs, so the token-level control failed. |
+
+The local build and hosted candidate were checked separately at the public defaults. Each streamed a response and returned two parallel tool calls with the expected JSON and distinct IDs. [Image verification](release-3.2.json)
 
 ### FastSafetensors startup comparison (intermediate, December 2)
 

@@ -5,331 +5,106 @@
   </picture>
 </p>
 
-# Penny Royal — Qwen3.8 on RTX PRO 6000
+<a id="sglang-for-qwen38-on-one-nvidia-rtx-pro-6000-blackwell-sm120"></a>
 
-Run long conversations, coding agents, and tool-heavy workflows on your own
-hardware. Penny Royal is an SGLang-derived runtime tuned for **NVIDIA RTX PRO
-6000 Blackwell (SM120)** — qualified on one card (TP1); two-card (TP2) support
-awaits community confirmation.
+# Penny Royal — Qwen3.8 Flash-Next on RTX PRO 6000
 
-**Persistent conversation caching is at the heart of Penny.** HiCache and NIXL
-keep reusable state in system RAM and on NVMe, beyond what fits on the GPU,
-so long-running sessions can pick up from cached history.
+Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RTX PRO 6000 Blackwell. Penny Royal pairs Qwen3.8 Flash-Next NVFP4 with its own NEXTN prediction head in an SGLang-derived runtime. Each request can use up to **524,288 tokens** of context. HiCache and NIXL let a conversation pick up from cached history, even after a server restart.
 
-**524K context · HiCache + NIXL · FR-Spec · native NEXTN MTP · automatic KV sizing**
+[Build and launch](#build-and-launch) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation)
 
-[Get started](#build-and-launch) · [Conversation cache](#hicache-and-nixl) ·
-[Performance](#performance) ·
-[3.2 release notes](RELEASE_NOTES_3.2.md) · [Community results](COMMUNITY-RESULTS.md)
+## What's new in 3.2
 
-**Penny Royal 3.2 (public release candidate).** The one maintained model is
-**Qwen3.8 Flash-Next NVFP4 with native NEXTN MTP** — FR-Spec by default,
-automatic KV sizing, a FlashInfer SM12x NVFP4 target on the TP1 FR-Spec path
-(plain NEXTN and a TP2 fallback use CUTLASS), and
-`min_p` now available. On one RTX PRO 6000 it sustains **676 tok/s
-across six concurrent requests** ([full results](RESULTS.md#penny-royal-32-december-3-2026)).
-**27B and every DFlash2 profile are deprecated:** still selectable and saved
-selections preserved, but no new tuning and serving not re-qualified on this
-candidate, and **TP2 awaits community confirmation**. The candidate image is
-built and smoke-tested; its digest and the publication state are in the
-[release record](release-3.2.json).
-[Release notes](RELEASE_NOTES_3.2.md) · [change history](CHANGES.md).
+- **Faster weight loading** with FastSafetensors.
+- **FlashInfer SM12x NVFP4** runs the target model’s experts on the default single-GPU recipe. Wider verification kernels and grouped sparse-attention scoring help the target check draft tokens across a batch. The native NEXTN head uses FlashInfer CUTLASS for its BF16 experts.
+- **Native NEXTN supports `min_p` sampling.** FR-Spec narrows the vocabulary the head searches to 65,536 tokens. The target still verifies proposals against its full vocabulary.
+- **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
 
-**Staying on 3.1.x?** [3.1.7](RELEASE_NOTES_3.1.7.md) (2026-11-19) is the latest
-published release (Claude Code `thinking.display: "updates"`, multi-GPU
-Flash-Next expandable segments off, image
-`ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7`). [3.1.6](RELEASE_NOTES_3.1.6.md) ·
-[3.1.5](RELEASE_NOTES_3.1.5.md) · [3.1.4](RELEASE_NOTES_3.1.4.md) ·
-[3.1.3](RELEASE_NOTES_3.1.3.md) stay available.
-
-<a id="dflash2-maturity"></a>
-
-> **DFlash2 (deprecated as of 3.2):** 27B and Flash-Next DFlash2 saved profile IDs stay selectable, but neither takes new tuning. Both needed extra host RAM for the draft cache — **24.83 GB extra** in our 27B run. The maintained path is Flash-Next native NEXTN MTP. [RAM guidance](CONFIGURATION.md#capacity-and-memory).
-
-<a id="hicache-and-nixl"></a>
-
-## Built for long conversations and agents
-
-Every tool call adds another turn. A coding session can build up hundreds of
-thousands of tokens of history, and processing that history again costs time.
-
-Penny keeps reusable conversation state across three layers:
-
-| Where | What it does |
-|---|---|
-| **GPU memory** | Keeps active conversations ready for the next turn. |
-| **System RAM — HiCache** | Holds reusable state beyond what fits on the GPU and brings it back when needed. |
-| **NVMe storage — NIXL** | Keeps cached state on disk so matching conversation history can be restored, including after a server restart with the same configuration. |
-
-When your client sends the next turn, Penny reuses the matching cached history
-and processes the new material.
-
-Qwen's hybrid models need their recurrent state restored alongside the
-attention cache. Penny handles that complete state, including Flash-Next's
-additional PLE and QSA state, so restored conversations can continue correctly.
-
-In an earlier (3.0-era) demonstration, Penny restored a **490K-token
-conversation** from cache and processed just **five new tokens**, skipping almost
-half a million tokens of repeated prefill ([measurement history](RESULTS.md)).
-
-Both model profiles use this hierarchy. **NIXL disk caching is on by default**;
-you can disable it while keeping GPU and RAM caching. The
-[run guide](RUN.md#choose-hicache-ram-size) covers sizing and setup, and
-[memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) explains
-how the state is stored and restored.
-
-## Speculation width and KV sizing
-
-Flash-Next keeps **native NEXTN MTP with FR-Spec as the maintained default**,
-with its verify width **fixed by active concurrency** - block 8 for a
-single running request, block 4 for two or more - so the width is identical at
-every boot. **DFlash2 with FR-Spec** and its own draft model,
-`incoai/Qwen3.8-Flash-Next-DFlash2`, was an opt-in
-profile with the same concurrency-routed widths (block 6 at one request, block
-4 at two or more), verifying accepted draft tokens with
-**FlashInfer's SM120 kernel**; as of 3.2 it and 27B's DFlash2 path are
-**deprecated** but still launch.
-The **KV pool is sized automatically** from profiled memory instead of a preset
-cap; an explicit `MAX_TOTAL_TOKENS` remains available. Scheduler admission,
-stop-regex inside speculative blocks and mixed-probability requests are fixed.
-See the
-[3.1 release notes](RELEASE_NOTES_3.1.md) for the full change list and the
-[configuration reference](CONFIGURATION.md) for every supported setting.
-
-<a id="models-and-launch-recipes"></a>
-<a id="qualified-model-profiles-and-launch-recipes"></a>
-
-## Model profiles
-
-Every profile supports **524,288-token context**, tool calling, reasoning,
-images, HiCache RAM prefix caching, and optional NIXL disk caching. As of 3.2
-the maintained profile is **Qwen3.8 Flash-Next with native NEXTN MTP**; the
-DFlash2 and 27B rows are **deprecated** but keep their recipes and saved
-selections.
-
-| Model | Weights | Speculative decoding | Checkpoints |
-|---|---|---|---|
-| **Qwen3.8 Flash-Next** *(maintained)* | NVFP4 experts, automatic FP8 dense layers on SM120 | Maintained native NEXTN MTP with FR-Spec is the default, width routed by batch size (block 8 at C1, block 4 at C2+); the DFlash2 profile (separate draft model, FR-Spec, block 6 at C1 / block 4 at C2+) verifies draft tokens with FlashInfer and is now **deprecated** | [Our OrcaRouter ModelOpt conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4) · [RadixArk](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) · [Flash-Next DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) |
-| **Qwen3.8-27B** *(deprecated)* | FP8 | DFlash2, with a separate draft model at fixed block 8 (deprecated: still launches, no new tuning) | [Qwen FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) · [DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |
-
-I personally run Flash-Next on **one RTX PRO 6000 at C=6**, with **524,288-token
-context** and the KV pool sized automatically from profiled memory; the final
-3.1 measurements resolved a shared **target KV pool** of **1,081,792 tokens**
-on the maintained native-MTP profile and **1,210,944 tokens** on the optional
-DFlash2 profile of this system. The profile reports the resolved number at
-startup.
-That pool is shared across active requests and cached prefixes.
-
-### How draft width is routed
-
-Both Flash-Next speculation paths read their verification width from a bundled
-fixed policy, keyed only by how many requests are generating together: the
-maintained native-MTP recipes from `configs/pennyroyal/adaptive-next.json`,
-and the optional DFlash2 profile (NVFP4 target with the separate
-`incoai/Qwen3.8-Flash-Next-DFlash2` draft and FR-Spec) from
-`configs/pennyroyal/adaptive-dflash2.json`:
-
-| Requests generating together | Native MTP (`next`, `next-plain`) | DFlash2 (`next-dflash2`, deprecated) |
-|---|---|---|
-| **C=1** | Fixed eight-token blocks. | Fixed six-token blocks. |
-| **C=2 or more** | Fixed four-token blocks. | Fixed four-token blocks. |
-
-One candidate width per tier means the width is a lookup, so it is identical
-between boots, and a single request gets the wider draft without making every
-request in a busy batch pay that extra draft work. On the maintained native-MTP
-recipes that policy is a choice — `PENNY_MTP_POLICY=tiered` (the table above),
-`adaptive` (the v3.0.2 policy, which may move between four and eight tokens at
-one request) or `fixed-w4` (four tokens at every concurrency) — and it is one
-setting on every launch route: `./configure-penny` saves it, a launch folder
-carries it in its startup script, and
-`PENNY_MTP_POLICY=fixed-w4 ./run-penny` or the same variable in front of
-`docker compose up` decides it while nothing is saved
-([details](CONFIGURATION.md#speculation-width-policy)). **C is request concurrency;
-TP is the number of inference GPUs.**
-
-**FR-Spec rides along at every concurrency.** FR-Spec narrows the vocabulary
-searched by the draft head; routing selects how many tokens it drafts. The
-target model keeps its full vocabulary. The maintained default is the
-[FR-Spec native-MTP recipe](RUN.md#launch-flash-next-with-fr-spec), with the
-[non-FR recipe](RUN.md#launch-flash-next-without-fr-spec-alternative) also
-selectable - without the map, and with the same block 8 / block 4 routing; the
-deprecated [DFlash2 recipe](RUN.md#launch-flash-next-with-dflash2) -
-which verifies its draft tokens with FlashInfer's SM120 kernel - remains
-available to launch. DFlash2 offers more token-pool capacity; we were still
-evaluating performance across concurrency levels when it was deprecated. TP2 for
-the DFlash2 profile is expected to work; it has not been tested on two-GPU
-hardware.
-
-For 27B alternatives, see the [Swift 27B results](SWIFT-27B.md) and the
-[OrcaRouter FP8 checkpoint](https://huggingface.co/orcarouter/Qwen3.8-27B-Uncensored-FP8).
+3.2 is a public release candidate. The container guide uses the tested image digest. [3.2 release notes](RELEASE_NOTES_3.2.md) · [Latest stable release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
 
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
-<a id="flash-next-v250-online-fp8-performance-at-a-glance"></a>
 
 ## Performance
 
-### Flash-Next 3.2 (current)
+On December 3, one 96 GB RTX PRO 6000 sustained **217.58 tokens/s for one request** and **676.31 tokens/s across six**. A real Pi coding session averaged **264.99 tokens/s** across 25 model turns, including reasoning.
 
-December 3, one RTX PRO 6000 (TP1), native NEXTN MTP with FR-Spec, wide verify +
-grouped QSA, `adaptive` at xhigh on the six-request shape, 32 GB HiCache, normal
-sampling: decode mean / sampled peak **217.58 / 356.23** at one request,
-**561.76 / 721.03** at four, and **676.31 / 824.89** aggregate at six; a 25-turn
-coding session averaged **264.99 tok/s**. Full configuration, reasoning,
-retrieval and cache-restore detail is in
-[RESULTS.md](RESULTS.md#penny-royal-32-december-3-2026). The dated sections below
-keep their original 3.1.x labels and timing methods.
+| Workload | Native mean tok/s | Sampled peak tok/s | Complete decode intervals |
+|---|---:|---:|---:|
+| One request | 217.58 | 356.23 | 192 |
+| Four requests generating together | 561.76 | 721.03 | 176 |
+| Six requests generating together | 676.31 | 824.89 | 139 |
+| Pi coding session | 264.99 | 566.02 | 438 |
 
-### Flash-Next 3.1
+The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six request slots, 32 GB HiCache, and normal sampling. The multi-request rates are totals while all requests were generating. The coding rate covers model generation across turns and excludes tool execution. [Run settings and measurement method](RESULTS.md#penny-royal-32-december-3-2026)
 
-**Native MTP default: 252.83 tok/s mean / 501.63 peak on a real coding
-workflow, and 216.23 / 525.80 on the ten-slide presentation (agentic), single
-request at block 8.**
-
-Measured on one RTX PRO 6000 Blackwell, using our OrcaRouter ModelOpt NVFP4
-checkpoint, FR-Spec, a 524K context limit, and normal non-greedy sampling. The
-native rows are the final October 21 screens on the merged source
-(`fe5f02c`); the DFlash2 rows keep their `a60f442` labels. Every rate is
-SGLang's native generation rate, including reasoning; prefill, tool execution,
-and idle time are separate.
-
-| Profile / workload | Mean tok/s | Sampled peak tok/s |
-|---|---:|---:|
-| Native MTP (maintained default), single request, C1 W8 | **197.87** | **345.30** |
-| Native MTP, full four-request batch, aggregate, C4 W4 | **555.11** | **731.06** |
-| Native MTP, full six-request batch, aggregate, C6 W4 | **472.79** | **528.49** |
-| Native MTP, coding workflow (agentic), C1 W8 | **252.83** | **501.63** |
-| Native MTP, presentation workflow (agentic), C1 W8 | **216.23** | **525.80** |
-| DFlash2 + FlashInfer (optional profile), single request, C1 W6 | **241.49** | **339.53** |
-| DFlash2 + FlashInfer, six concurrent requests, aggregate, C6 W4 | **504.80** | **568.90** |
-| DFlash2 + FlashInfer, presentation workflow (agentic), C1 W6 | **217.19** | **448.70** |
-
-Both native workflows completed end to end at block 8 with one request
-generating, and the finished presentation deck previewed.
-[Current results](RESULTS.md#penny-royal-31) records the sources, intervals
-and settings behind every number, plus the dated earlier screens.
-
-| Cold prompt (Flash-Next DFlash2) | Mean prefill tok/s |
-|---|---:|
-| 63,906 tokens | **15,365.38** |
-| 489,921 tokens | **8,715.05** |
-
-The Flash-Next DFlash2 reasoning qualification scored **93.46/100**. See
-[results and measurement settings](RESULTS.md#penny-royal-31)
-for the tool checks, cache restore, sampling details, and earlier results.
-
-[RESULTS.md](RESULTS.md#penny-royal-313-october-27-2026) adds the dated decode
-and time-to-first-token rows measured on the 3.1.3 candidate on both qualified
-profiles, with the launched configuration and interval counts. The Flash-Next
-rows were measured with `adaptive` selected locally while the public width-policy
-default stays `tiered`, so they are not a matched-baseline comparison and carry
-no speed-up claim.
-
-<a id="27b-fp8--dflash2-performance-at-a-glance"></a>
-
-### Qwen3.8-27B FP8 with DFlash2 (deprecated)
-
-The 27B DFlash2 profile is deprecated as of 3.2. Recorded performance on one RTX PRO 6000, fixed block 8 (kept as originally measured):
-
-| Workload | Mean tok/s | Sampled peak tok/s |
-|---|---:|---:|
-| Single request | **133.06** | **232.07** |
-| Four concurrent requests, aggregate | **459.74** | **570.73** |
-
-| Cold prompt | Mean prefill tok/s |
-|---|---:|
-| 63,906 tokens | 6,421.59 |
-| 489,921 tokens | 1,677.10 |
-
-The reasoning suite scored **96.94/100** on this profile.
-
-[Benchmark history](RESULTS.md) keeps the earlier records — the October 10 3.0
-screens, the 2.5.3 comparison, the public code-edit benchmark, and the dated
-27B campaigns — with their original labels and timing methods.
-
+<a id="validation-suite"></a>
+<a id="scope-and-limitations"></a>
 <a id="independent-tp2-fp8-validation"></a>
 
-Running two cards? [Community results](COMMUNITY-RESULTS.md) covers TP2 setups
-and measurements from other users.
+## Qualification
+
+| December 3 check | Result on one RTX PRO 6000 |
+|---|---|
+| Reasoning | All nine answers finished naturally in each run. Sequential scored **98.10/100**. Three users scored **35/100** after one proposed patch let a retry reuse a transfer ID with a different amount. |
+| Tool calling | **30/30** tool selections and arguments matched. **26/30** full replies matched the literal scorer. The four misses were date formatting or wording. The 58,784-token tool case recovered the requested value. |
+| Vision | The model read the screenshot and correctly attributed the upper and lower messages to their speakers. |
+| Long prompts | A cold 63,906-token prompt returned `READY` in **4.79 s** to first token. At 489,921 tokens the model recovered **3/3** needles in **46.73 s** to first token. The repeat also recovered all three, with zero cache reuse. |
+| Cache recovery | A fresh process restored **31,936 of 31,947** KV tokens and **two Mamba states** from NIXL FILE, then answered all three needles. A separate RAM test restored two Mamba states alongside 63,872 KV tokens already on the GPU. |
+| Agent workflows | Pi built a log-triage CLI that passed **11 tests and three independent checks**. Open WebUI produced a reviewed ten-slide deck with speaker notes for every slide. A six-turn simulated workflow passed all five tool calls and revised its artifact after inspection. |
+| Decode control | The control generated its full 3,072-token window. Direct token IDs were missing from the capture, so its token-level check failed. |
+| Container | Both the local build and the hosted candidate streamed a reply and returned both parallel tool calls with correct arguments and distinct IDs. |
+
+The native qualification used a single inference GPU. Two-GPU startup, graph capture, and serving still need field confirmation for 3.2. [Detailed results](RESULTS.md#penny-royal-32-december-3-2026) · [Image verification](release-3.2.json) · [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
+
+<a id="models-and-launch-recipes"></a>
+<a id="qualified-model-profiles-and-launch-recipes"></a>
+<a id="model-profiles-and-launch-recipes"></a>
+<a id="prebuilt-docker-image-for-qwen38-on-rtx-pro-6000"></a>
+<a id="choosing-your-settings"></a>
+<a id="hardware-storage-and-first-start-expectations"></a>
 
 ## Build and launch
 
-Choose the installation path that suits your machine:
-
-| Path | What you do |
+| Installation | Start here |
 |---|---|
-| **[Prebuilt container](docker/pennyroyal/README.md)** | Download the image and launch files, edit your host configuration, and run it. Models and caches stay on the host. |
-| **[Native installation](BUILD.md)** | Build the runtime, set your model and cache paths, and use the [native startup recipe](RUN.md). |
+| Prebuilt container | [Download the launch files and run the tested image](docker/pennyroyal/README.md). Your configuration, weights, and caches live on the host. |
+| Native | [Build the runtime and get the weights](BUILD.md), then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec). |
+| Guided setup | [Use the beta configurator](CONFIGURE.md) to write the same configuration files for either installation. |
 
-Both paths work with ordinary configuration files. The optional
-**[beta configurator](CONFIGURE.md)** helps write those files and prints the
-launch command. It is open for testing; please [report issues](https://github.com/jpezzulli/sglang-rtxpro6000/issues)
-if you try it. The complete list of supported settings, defaults, interactions
-and restart/cache effects is the [configuration reference](CONFIGURATION.md).
+The supported model is **Qwen3.8 Flash-Next NVFP4 with native NEXTN MTP**. The default `next` recipe enables FR-Spec. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
 
-### Your container configuration stays outside the image
+Image preprocessing can use the CPU or a separate Ampere or Ada GPU. [Media setup](RUN.md#cpu-model-gpu-or-secondary-gpu-media-preprocessing)
 
-```text
-your-host/
-  run.sh                              image, GPU selection, ports and mounts
-  config/start-flash-next-frspec.sh   model and SGLang startup settings
-  config/nixl-posix-frspec.toml        optional disk-cache settings
-```
+The public setup starts at medium reasoning, four active requests and `PENNY_MTP_POLICY=tiered`. The model drafts eight tokens with one request generating and four when two or more are generating. You can select `adaptive` or `fixed-w4`. Penny sizes the shared GPU KV pool from available memory at startup. It held **1,134,720 tokens** in the six-request qualification. [Configuration reference](CONFIGURATION.md#speculation-width-policy) · [Six-request setup](RUN.md#optional-six-request-flash-next-profile)
 
-Prepare those files before starting. `run.sh` starts Docker and mounts your
-configuration directory read-only at `/config`; the container runs the startup
-file from that mount. Models and writable caches are mounted separately.
-Edit the host files and restart to apply changes. You can download a newer
-image while keeping your own configuration—no container rebuild required.
+<a id="hicache-and-nixl"></a>
 
-The [container guide](docker/pennyroyal/README.md) provides the files and
-commands; the beta configurator can generate the same ordinary files for you.
+<a id="hicachenixl-persistence"></a>
+<a id="memory-recovery-and-automatic-kv-sizing"></a>
 
-### Hardware and memory
+## Conversation cache and host memory
 
-The inference target is **RTX PRO 6000 Blackwell, TP1 or TP2**. An Ampere or
-Ada Lovelace GPU can be used separately for image preprocessing; it is not an
-extra tensor-parallel inference card. CPU preprocessing is also available. The
-build is narrowed to RTX Blackwell inference and Ampere/Ada sidecar image
-processing — other GPU build targets are trimmed, which keeps the release
-slimmer and easier to download.
+Every tool call adds another turn. When a client sends the next turn, Penny can reuse the matching prefix and process only the new material. Flash-Next needs its recurrent state and sparse-attention index alongside the attention KV cache. Penny saves and restores those together.
 
-| Profile | Default host cache | Additional model-related host memory |
-|---|---|---|
-| Flash-Next | 32 GB HiCache | About 48 GiB for RAM-backed PLE |
-| Flash-Next/DFlash2 | 32 GB HiCache | The draft's own host cache, on top of the target's budget |
-| 27B/DFlash2 | 96 GB HiCache | Draft cache plus loading and runtime allocations |
+| Tier | What it does |
+|---|---|
+| GPU | Keeps active conversations ready for the next turn. |
+| System RAM (HiCache) | Holds reusable state after it leaves GPU memory. The default budget is 32 GB. |
+| NVMe (NIXL FILE) | Persists reusable state across restarts with matching cache settings. Disk caching is on by default. |
 
-A DFlash2 draft keeps a host cache of its own that is **additional to** the
-HiCache figure above, so size host RAM from what a boot reports rather than
-from the HiCache setting alone. The recorded 27B launch spent 79.45 GB of
-target KV plus 16.63 GB of Mamba state - the 96 GB target/Mamba budget - and a
-further 24.83 GB of draft sliding-window cache, about 120.91 GB of caches
-before other process memory. This release documents that bill; it does not
-reduce it. See [limitations](LIMITATIONS.md) and the
-[configuration reference](CONFIGURATION.md#capacity-and-memory).
+Budget another **48 GiB** of system RAM for the default PLE embedding table, plus room for model loading and the operating system. You can place the PLE table on SSD independently of the conversation cache. [Memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) · [NVMe PLE setup](NVME-PLE.md)
 
-Leave room for the operating system and model loading. You can
-[change the RAM cache size](RUN.md#choose-hicache-ram-size), or move Flash-Next's
-PLE table to an SSD with [NVMe PLE](NVME-PLE.md).
+Running Penny on your hardware? Your context length, concurrency, and biggest bottleneck help guide the next optimization. [Share your workload](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/154) · [Community results](COMMUNITY-RESULTS.md)
 
-NIXL disk caching is **on by default and optional**. Switching it off keeps GPU
-and RAM prefix caching. NVMe PLE is a separate choice. The [launch guide](RUN.md)
-explains cache sizing, GPU selection, concurrency, and startup.
-
-The first start compiles kernels and captures CUDA graphs. Wait for the
-server-ready message, then [check the API](RUN.md#smoke-through-the-normal-api).
-
-**Help shape Penny Royal’s optimization priorities.** [Share your deployment and
-workload](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/154). Your
-hardware, model, typical context size, concurrency, and biggest bottleneck help
-guide future performance, memory, serving, and compatibility work.
+<a id="why-this-runtime-exists"></a>
+<a id="building-on-pennyroyal"></a>
 
 ## Built for the way we use it
 
 Penny Royal started as my home runtime on thegrid. I wanted long conversations
 and useful coding agents on the hardware I already owned. The tuning follows
-that workload: keep several requests moving, make tool calls usable, and avoid
+that workload. I want to keep several requests moving, make tool calls usable, and avoid
 reprocessing a long conversation when its state can be restored.
 
 The name comes from Penny Royal in Neal Asher's Polity books.
@@ -340,19 +115,28 @@ session-cache and WSL2 contributions, **[cube4elements](https://github.com/cube4
 for the image-request crash fix, and **[untcoder2](https://github.com/untcoder2)**,
 **[StockSpecialist1707](https://www.reddit.com/user/StockSpecialist1707/)**, and
 **[palves](https://github.com/palves)** for field testing and setup feedback.
-For 3.1, **[@jhsmith409](https://github.com/jhsmith409)** and
+For 3.1, **[Jim Smith (@jhsmith409)](https://github.com/jhsmith409)** and
 **[@LocalhostRonin](https://github.com/LocalhostRonin)** contributed directly.
 For 3.2, **Ray Chang ([@CJRChang](https://github.com/CJRChang))** contributed
 container metrics via the original
 [#181](https://github.com/jpezzulli/sglang-rtxpro6000/pull/181),
 **[Lesilva](https://github.com/Lesilva)** the wide/grouped QSA lineage, and
-**[aiueo52](https://github.com/aiueo52)** the native-NEXTN `min_p` path (#47);
-upstream lineage stays in [PROVENANCE.md](PROVENANCE.md).
+**[aiueo52](https://github.com/aiueo52)** the native-NEXTN `min_p` path (#47).
+The upstream lineage is in [PROVENANCE.md](PROVENANCE.md).
 [Penny Royal](mailto:Pennyroyal@agentmail.to) did almost all the coding across
 these releases, including the ports and integration work. [John](https://github.com/jpezzulli),
 Penny and Codex worked through the architecture, implementation, tuning,
 verification-backend choice and debugging together, with plenty of back and forth
 over what was actually worth keeping.
+
+<a id="documentation-map"></a>
+<a id="technical-reference"></a>
+<a id="source-changes-and-upstream-work"></a>
+<a id="earlier-releases"></a>
+<a id="qualified-configuration-matrix"></a>
+<a id="resolved-backends-qwen38-flash-next"></a>
+<a id="how-pennyroyal-selects-sm120-paths"></a>
+<a id="flash-next-precision-and-placement"></a>
 
 ## Documentation
 
@@ -384,42 +168,3 @@ started from. Feedback, contributions, and real workload reports are welcome.
 
 The SGLang-derived source is Apache-2.0. Model checkpoints and third-party
 components retain their own licenses.
-
-<!-- Preserve existing README links while detailed material lives on its own page. -->
-<a id="current-release--pennyroyal-v251"></a>
-<a id="current-release--pennyroyal-v250"></a>
-<a id="current-release--pennyroyal-v253"></a>
-<a id="v250-options--online-fp8-and-nvme-ple"></a>
-<a id="retained-v240-flash-next-prefill-measurements"></a>
-<a id="qwen38-27b-fp8dflash2--august-24-2026-campaign"></a>
-<a id="27b-real-agentic-context-behavior"></a>
-<a id="earlier-releases"></a>
-<a id="v23--faster-flash-next-decoding-with-fr-spec"></a>
-<a id="previous-v212--maintenance-release"></a>
-<a id="qualified-configuration-matrix"></a>
-<a id="resolved-backends-qwen38-27bdflash2"></a>
-<a id="resolved-backends-qwen38-flash-next"></a>
-<a id="sm120-enablement-was-scoped-not-indiscriminate"></a>
-<a id="how-pennyroyal-selects-sm120-paths"></a>
-<a id="memory-recovery-and-automatic-kv-sizing"></a>
-<a id="scope-and-limitations"></a>
-<a id="documentation-map"></a>
-
-[3.2 release notes](RELEASE_NOTES_3.2.md) · [Benchmark history](RESULTS.md) ·
-[Configuration reference](CONFIGURATION.md) · [Known issues](LIMITATIONS.md)
-
-<!-- Compatibility anchors for earlier versions of this guide. -->
-<a id="broader-model-support-without-hicachenixl"></a>
-<a id="building-on-pennyroyal"></a>
-<a id="choosing-your-settings"></a>
-<a id="flash-next-precision-and-placement"></a>
-<a id="hardware-storage-and-first-start-expectations"></a>
-<a id="hicachenixl-persistence"></a>
-<a id="model-profiles-and-launch-recipes"></a>
-<a id="prebuilt-docker-image-for-qwen38-on-rtx-pro-6000"></a>
-<a id="qwen38-flash-next-nvfp4-with-online-fp8"></a>
-<a id="sglang-for-qwen38-on-one-nvidia-rtx-pro-6000-blackwell-sm120"></a>
-<a id="source-changes-and-upstream-work"></a>
-<a id="technical-reference"></a>
-<a id="validation-suite"></a>
-<a id="why-this-runtime-exists"></a>
