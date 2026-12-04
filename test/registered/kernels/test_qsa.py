@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
+    _extend_token_to_batch_idx,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -1318,6 +1319,88 @@ def test_qsa_short_extend_prepares_all_visible_scratch_and_skips_pack(num_tokens
     assert metadata.prefill_compressed_cu_seqlens is None
     assert metadata.prefill_row_starts is None
     assert metadata.prefill_row_ends is None
+
+
+def test_qsa_extend_row_map_sized_from_host_lens():
+    """The eager extend row map must match the old device-only expansion when
+    host lens are supplied, when they are absent (the fallback keeps the device
+    read) and when they do not line up with the device tensor (mismatched
+    length or shape) -- including an empty request."""
+    lens = [4, 0, 7, 1]
+    device_lens = torch.tensor(lens, dtype=torch.int32)
+    want = torch.repeat_interleave(
+        torch.arange(4, dtype=torch.int32), device_lens.to(torch.long)
+    )
+    assert want.tolist() == [0] * 4 + [2] * 7 + [3]
+    assert torch.equal(_extend_token_to_batch_idx(device_lens, lens, 4, "cpu"), want)
+    # No host lens: the fallback still sizes the map from the device tensor.
+    assert torch.equal(_extend_token_to_batch_idx(device_lens, None, 4, "cpu"), want)
+    # Host lens that do not line up keep the device read instead of trusting it.
+    assert torch.equal(
+        _extend_token_to_batch_idx(device_lens, lens[:2], 4, "cpu"), want
+    )
+    assert torch.equal(_extend_token_to_batch_idx(device_lens, [1] * 5, 4, "cpu"), want)
+    # Host-derived CPU tensors keep the fast path...
+    assert torch.equal(
+        _extend_token_to_batch_idx(device_lens, torch.tensor(lens), 4, "cpu"), want
+    )
+
+
+def test_qsa_extend_row_map_without_the_optional_host_lens():
+    """A batch without the optional scheduler host-lens attribute still builds
+    the eager extend metadata (device read-back fallback) instead of raising
+    AttributeError -- callers read it with getattr."""
+    runner, pool, req_pool = _make_qsa_runner_and_pool()
+    backend = QwenSparseAttnBackend(runner)
+    num_tokens = 8
+    forward_batch = SimpleNamespace(
+        token_to_kv_pool=pool,
+        req_to_token_pool=req_pool,
+        req_pool_indices=torch.tensor([1], dtype=torch.int32),
+        seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([num_tokens], dtype=torch.int32),
+        forward_mode=ForwardMode.EXTEND,
+        # extend_seq_lens_cpu deliberately absent.
+        extend_seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
+        extend_prefix_lens=torch.zeros(1, dtype=torch.int32),
+        extend_prefix_lens_cpu=[0],
+        positions=torch.arange(num_tokens, dtype=torch.int64),
+        mrope_positions=None,
+        input_ids=torch.zeros(num_tokens, dtype=torch.int32),
+        out_cache_loc=torch.arange(num_tokens, dtype=torch.int32),
+        _original_forward_mode=None,
+    )
+    backend.init_forward_metadata(forward_batch)
+    assert (
+        backend.forward_metadata.indexer_metadata.token_to_batch_idx.tolist()
+        == [0] * num_tokens
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_qsa_extend_rows_take_the_host_lens_without_a_sync():
+    """With the output size taken from host lengths, building the extend row
+    map enqueues no read-back: on CUDA it runs with sync-debug mode armed so
+    any stream sync fails the test. Without host lens the device read stays."""
+    lens = [4, 0, 7, 1]
+    device_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    want = _extend_token_to_batch_idx(device_lens, None, len(lens), "cuda")
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        got = _extend_token_to_batch_idx(device_lens, lens, len(lens), "cuda")
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert torch.equal(got, want)
+    assert got.tolist() == [0] * 4 + [2] * 7 + [3]
+    # Lengths that live on the device must not size the expansion: iterating
+    # them would sync once per element.  The fallback legitimately reads the
+    # size back, so compare its output outside the armed window; the mirror
+    # holds per-request values differing from the real lens at the same
+    # total, which the guard must ignore entirely.
+    device_mirror = torch.tensor([1, 0, 4, 7], dtype=torch.int32, device="cuda")
+    guarded = _extend_token_to_batch_idx(device_lens, device_mirror, len(lens), "cuda")
+    assert torch.equal(guarded, want)
 
 
 def test_qsa_all_visible_host_guard_boundaries():
