@@ -13,8 +13,9 @@ With the flag on the page dimension moves to ``program_id(1)``: one program per
 slot, logical position, ring state slot, trailing-group ring slots) are written
 by the row's first page program only.  Every store is the same value at the
 same address as the serial launch, so the buffers must come out bit-identical
--- that is what the parity and reference cases check, at the fixed W4 and W8
-ring widths the pool derives (and one generic multi-group width).
+-- that is what the parity and reference cases check, at each of the three ring
+widths the pool derives: the one-row non-speculative layout, the fixed W4
+launch and the fixed W8 launch.
 
 Run on CPU (no GPU, triton's interpret mode executes the kernel on CPU):
     TRITON_INTERPRET=1 python -m pytest test/registered/unit/layers/attention/test_qsa_graph_metadata_pages.py
@@ -45,16 +46,22 @@ RATIO = 4
 SENTINEL = -7
 INTERPRET = triton.knobs.runtime.interpret
 
-# The shipped ring widths come from the pool derivation, not from a guess: W4 is
-# the default window, W8 the optional fixed build (PENNY_SPEC_WIDTH).
+# The shipped ring widths come from the pool derivation, not from a guess: a
+# non-speculative launch keeps the shipped single group, W4 is the default
+# window and W8 the optional fixed build (PENNY_SPEC_WIDTH).  Since #130
+# (5ee31ece97d) a W4 launch takes two groups, because the published window can
+# land on slots a retained prefix group still has to read (see
+# ``pending_ring_groups_required``), so all three widths are distinct.
+NO_SPEC_GROUPS = QSATokenToKVPool.pending_ring_num_groups(
+    max_num_draft_tokens=None, compress_ratio=RATIO
+)
 W4_GROUPS = QSATokenToKVPool.pending_ring_num_groups(
     max_num_draft_tokens=4, compress_ratio=RATIO
 )
 W8_GROUPS = QSATokenToKVPool.pending_ring_num_groups(
     max_num_draft_tokens=8, compress_ratio=RATIO
 )
-GENERIC_GROUPS = 2
-RING_WIDTHS = (W4_GROUPS, W8_GROUPS, GENERIC_GROUPS)
+RING_WIDTHS = (NO_SPEC_GROUPS, W4_GROUPS, W8_GROUPS)
 
 
 def _device() -> str:
@@ -223,9 +230,16 @@ class TestRowMetadataGrid(unittest.TestCase):
 
     def test_shipped_ring_widths_are_the_pool_derivation(self):
         """Labels used below must match the pool, not a hard-coded assumption."""
-        self.assertEqual(W4_GROUPS, 1, "fixed W4/default stays a single group")
+        self.assertEqual(
+            NO_SPEC_GROUPS, 1, "only a one-row window keeps the single-group layout"
+        )
+        self.assertEqual(
+            W4_GROUPS, 2, "fixed W4/R4 spans the window plus the retained prefix"
+        )
         self.assertEqual(W8_GROUPS, 3, "fixed W8/R4 spans 3 ring groups")
-        self.assertEqual(len(set(RING_WIDTHS)), 3, "W8 differs from W4 and generic")
+        self.assertEqual(
+            sorted(RING_WIDTHS), [1, 2, 3], "three distinct widths, every one covered"
+        )
 
     def test_ragged_page_count_rounds_up(self):
         self.assertEqual(gm.qsa_row_metadata_grid(2, 129, 128, True), (2, 2))
@@ -413,8 +427,10 @@ class TestKernelParity(unittest.TestCase):
             )
 
     def test_bit_exact_at_the_served_page_count(self):
-        # The table the current recipes actually allocate: 8192 pages, so the
-        # serial form walks 64 trips while the parallel form spreads 64 CTAs.
+        # The nominal served width, 524288 tokens at 64-token pages -- the graph
+        # table is sized from the served geometry rather than the physical KV
+        # allocation -- so the serial form walks 64 trips while the parallel
+        # form spreads 64 CTAs.
         self._compare(1, SERVED_PAGES, num_groups=W4_GROUPS)
 
     def test_bit_exact_at_the_donors_measured_page_count(self):
@@ -431,9 +447,10 @@ class TestKernelParity(unittest.TestCase):
                 self._compare(2, pages, num_groups=W4_GROUPS)
 
     def test_bit_exact_for_every_supported_ring_width(self):
-        # Fixed W4/default (1 group), the optional fixed W8 (3 groups at R4) and
-        # a generic multi-group width: the page split must not move a single ring
-        # or state slot at any of them.
+        # Every width the pool can hand out: the non-speculative layout (1
+        # group), fixed W4 (2 groups at R4) and the optional fixed W8 (3 groups
+        # at R4).  The page split must not move a single ring or state slot at
+        # any of them.
         for num_groups in RING_WIDTHS:
             with self.subTest(num_groups=num_groups):
                 self._compare(4, 512, num_groups=num_groups)
