@@ -852,7 +852,9 @@ class TestCacheFilesystemPressureWarning(CustomTestCase):
         self.assertIn("85.0% used", message)
         self.assertIn("GiB free", message)
         self.assertIn("old cache namespaces you know are no longer used", message)
-        self.assertIn("leave this active cache path and its contents untouched", message)
+        self.assertIn(
+            "leave this active cache path and its contents untouched", message
+        )
         self.assertNotIn(self.base_dirs[1], message, "one line per filesystem")
 
     def test_adequate_space_stays_quiet(self):
@@ -873,7 +875,9 @@ class TestCacheFilesystemPressureWarning(CustomTestCase):
             probed.append(target)
             return self._vfs(1000, 0)
 
-        with mock.patch.object(os, "statvfs", side_effect=fake_statvfs), self.assertLogs(
+        with mock.patch.object(
+            os, "statvfs", side_effect=fake_statvfs
+        ), self.assertLogs(
             "sglang.srt.mem_cache.storage.nixl.nixl_cleaner", level="WARNING"
         ) as logs:
             warn_on_cache_filesystem_pressure([missing], 80.0)
@@ -965,9 +969,7 @@ class TestCacheFilesystemPressureWarning(CustomTestCase):
 
         with mock.patch.object(
             os, "getcwd", return_value=self.test_dir
-        ), mock.patch.object(
-            os, "statvfs", side_effect=fake_statvfs
-        ), self.assertLogs(
+        ), mock.patch.object(os, "statvfs", side_effect=fake_statvfs), self.assertLogs(
             "sglang.srt.mem_cache.storage.nixl.nixl_cleaner", level="WARNING"
         ) as logs:
             warn_on_cache_filesystem_pressure([relative], 80.0)
@@ -1030,9 +1032,7 @@ class TestCacheFilesystemPressureWarning(CustomTestCase):
                 if not isinstance(test, ast.Compare):
                     continue
                 left = test.left
-                if (
-                    isinstance(left, ast.Name) and left.id == "tp_rank"
-                ) or (
+                if (isinstance(left, ast.Name) and left.id == "tp_rank") or (
                     isinstance(left, ast.Attribute) and left.attr == "tp_rank"
                 ):
                     if (

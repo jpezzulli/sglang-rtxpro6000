@@ -1640,7 +1640,9 @@ class Qwen4ExpLayerExtensionMixin:
                         and isinstance(x, torch.Tensor)
                         and _hw.supported(x, layer.weight.t(), layer.weight_scale)
                     ):
-                        y = _hw.w8a16_gemv_wide(x, layer.weight.t(), layer.weight_scale, tag="J")
+                        y = _hw.w8a16_gemv_wide(
+                            x, layer.weight.t(), layer.weight_scale, tag="J"
+                        )
                         if bias is not None:
                             y = y + bias
                         return y
