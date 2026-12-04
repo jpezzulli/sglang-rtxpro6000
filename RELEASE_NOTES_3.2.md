@@ -25,8 +25,7 @@ start them.
 
 ## What you get
 
-- **Faster checkpoint startup** on the two native NEXTN launch paths
-  (intentional FastSafetensors load) — less time between launch and a ready API.
+- **Faster weight loading with FastSafetensors.**
 - **`min_p` on native NEXTN** — credit aiueo52 (#47).
 - **Per-request cache reporting** — each request reports which tiers (device /
   host HiCache / FILE NIXL) it reused, instead of one lumped figure.
