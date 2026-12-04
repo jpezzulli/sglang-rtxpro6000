@@ -282,6 +282,113 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
                 self.assertIn(TOKEN_MAP_SHA256, text)
                 self.assertIn("tokenizer.json", text)
 
+    def test_every_frspec_launcher_selects_the_target_runner_by_topology(self):
+        # The accepted 3.2 server reports moe_runner_backend=flashinfer_sm12x_nvfp4,
+        # but SM12x refuses a sharded MoE (moe_tp_size != 1), so the recipe and its
+        # mounted copy must choose the kernel once from TP_SIZE through the shared
+        # helper: SM12x at TP1, the incumbent CUTLASS kernel above it. A literal
+        # --moe-runner-backend here would launch-break TP2.
+        helper = self.text(CONFIGS / "qfn-execution.sh")
+        self.assertIn("PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4", helper)
+        self.assertIn("PENNY_MOE_RUNNER_BACKEND=flashinfer_cutlass", helper)
+        for launcher in FRSPEC_LAUNCHERS:
+            text = self.text(launcher)
+            with self.subTest(launcher=str(launcher)):
+                self.assertIn(
+                    'pennyroyal_frspec_moe_runner "$TP_SIZE"', text
+                )
+                self.assertIn(
+                    '--moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND"', text
+                )
+        # Exactly one runner flag per FR-Spec launch line, TP1 and TP2 resolved once.
+        self.assertEqual(self._resolve_execution("1", {})["runner"], "flashinfer_sm12x_nvfp4")
+        self.assertEqual(self._resolve_execution("2", {})["runner"], "flashinfer_cutlass")
+
+    def test_the_plain_next_launcher_leaves_the_runner_to_auto(self):
+        # The Fast Startup alternative is the existing alternate CUTLASS path: it
+        # names no runner and lets SM120 auto-resolution pick flashinfer_cutlass, so
+        # it earns no FR-Spec / SM12x qualification claim at any topology.
+        for launcher in PLAIN_LAUNCHERS:
+            text = self.text(launcher)
+            with self.subTest(launcher=str(launcher)):
+                self.assertNotIn("--moe-runner-backend", text)
+
+    def test_every_next_launcher_selects_the_accepted_loader(self):
+        # The accepted native server loads with FastSafetensors; the maintained
+        # launchers select it directly so a distinct install on the supported
+        # platform needs no host-specific wrapper appending --load-format. The
+        # retired DFlash2/27B recipes keep their own loader and are untouched.
+        for launcher in NEXT_LAUNCHERS:
+            text = self.text(launcher)
+            with self.subTest(launcher=str(launcher)):
+                self.assertIn("--load-format fastsafetensors", text)
+                self.assertNotIn("--load-format safetensors", text)
+
+    WIDE_FLAGS = (
+        "QWEN_J_WIDE_FP8LIN",
+        "QWEN_EP_HC_WIDE",
+        "QWEN_I_WIDE_LMHEAD",
+        "QWEN_A_MQA_DEC_GRP",
+    )
+
+    def _resolve_execution(self, tp: str, preset: dict[str, str]) -> dict[str, str]:
+        """Run both selectors and report the flags plus the chosen runner value.
+
+        A flag the helper left out of the environment is reported as __absent__ (a
+        topology with no qualified default), not as an empty string.
+        """
+        import subprocess
+
+        helper = CONFIGS / "qfn-execution.sh"
+        self.assertTrue(helper.is_file(), f"execution helper missing: {helper}")
+        names = " ".join(self.WIDE_FLAGS)
+        prelude = "; ".join(
+            [f"unset {name}" for name in self.WIDE_FLAGS]
+            + [f"export {name}={value}" for name, value in preset.items()]
+        )
+        script = (
+            f'{prelude}; source "{helper}" && '
+            f"pennyroyal_select_wide_verify {tp} && "
+            f"pennyroyal_frspec_moe_runner {tp} && "
+            'for name in ' + names + '; do printf "%s=%s " "$name" '
+            '"${!name-__absent__}"; done; '
+            'printf "runner=%s" "$PENNY_MOE_RUNNER_BACKEND"; echo'
+        )
+        out = subprocess.run(
+            ["bash", "-c", script, "bash"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        resolved = dict(pair.split("=", 1) for pair in out)
+        result = {name: resolved[name] for name in self.WIDE_FLAGS}
+        result["runner"] = resolved["runner"]
+        return result
+
+    def test_the_wide_verify_paths_are_a_tp1_default_honoring_operator_control(self):
+        qualified = {name: "1" for name in self.WIDE_FLAGS}
+        # Supported single-GPU QFN launch: the qualified paths default on.
+        self.assertEqual(
+            {k: v for k, v in self._resolve_execution("1", {}).items() if k != "runner"},
+            qualified,
+        )
+        # An operator's own value is never overwritten, in either direction.
+        resolved = self._resolve_execution(
+            "1", {"QWEN_J_WIDE_FP8LIN": "0", "QWEN_A_MQA_DEC_GRP": "1"}
+        )
+        self.assertEqual(
+            {k: v for k, v in resolved.items() if k != "runner"},
+            {**qualified, "QWEN_J_WIDE_FP8LIN": "0"},
+        )
+        # TP2 has no 3.2 serving confirmation: no wide flag is exported, so the
+        # runtime keeps its untouched-shape fallback rather than a TP1-only default
+        # landing on an unsupported topology (the runner still resolves, to cutlass).
+        absent = {name: "__absent__" for name in self.WIDE_FLAGS}
+        self.assertEqual(
+            {k: v for k, v in self._resolve_execution("2", {}).items() if k != "runner"},
+            absent,
+        )
+
     def test_the_non_frspec_alternative_stays_explicit(self):
         for launcher in PLAIN_LAUNCHERS:
             text = self.text(launcher)

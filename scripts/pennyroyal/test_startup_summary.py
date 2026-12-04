@@ -342,16 +342,47 @@ class StartupSummaryTest(unittest.TestCase):
                 self.assertNotIn("Pennyroyal startup — requested settings", base_output)
                 self.assertIn("Pennyroyal startup — requested settings", current_output)
                 # The approved 3.0 default swaps the Next launchers' static
-                # NEXTN 3/1/4 profile for the adaptive one; outside that one
-                # segment, and outside the one memory-fraction value the
-                # retained-MTP update is allowed to carry, the two argvs must
-                # stay byte-identical.
+                # NEXTN 3/1/4 profile for the adaptive one; the accepted 3.2
+                # execution stack swaps the loader to FastSafetensors and, for
+                # the FR-Spec recipe, names the SM12x NVFP4 target runner; and
+                # outside the one memory-fraction value the retained-MTP update
+                # is allowed to carry, the two argvs must stay byte-identical.
                 self.assertEqual(
-                    self._retained_frspec_fraction(
-                        self._adaptive_30_default(base_argv), launcher
+                    self._accepted_execution_stack(
+                        self._retained_frspec_fraction(
+                            self._adaptive_30_default(base_argv), launcher
+                        )
                     ),
-                    self._retained_frspec_fraction(current_argv, launcher),
+                    self._accepted_execution_stack(
+                        self._retained_frspec_fraction(current_argv, launcher)
+                    ),
                 )
+
+    # The 3.2 execution stack makes two recorded changes to the Next launch lines
+    # over the 3.0 comparison base: it loads with FastSafetensors (the accepted
+    # loader, selected in the launcher rather than appended by a host wrapper) and
+    # the FR-Spec recipe names the target MoE runner for the target (the
+    # unquantized draft keeps flashinfer_cutlass through the runtime's own
+    # default). Both are guarded by name in test_penny_recipes.py and
+    # test_flashinfer_sm12x_nvfp4_default.py; here they are normalised so the rest
+    # of the launch line stays pinned byte-for-byte. The strip is strict: it accepts
+    # no runner (base and the plain/27B recipes) or exactly one carrying the kernel
+    # this block's topology selects, so a duplicate, a bare flag or a wrong value
+    # still fails rather than passing through the removal.
+    @classmethod
+    def _accepted_execution_stack(cls, argv: list[str]) -> list[str]:
+        updated = list(argv)
+        if "--load-format" in updated:
+            updated[updated.index("--load-format") + 1] = "fastsafetensors"
+        positions = [i for i, value in enumerate(updated) if value == "--moe-runner-backend"]
+        if positions:
+            assert len(positions) == 1, f"duplicate --moe-runner-backend in {argv}"
+            value = updated[positions[0] + 1]
+            assert value in {"flashinfer_sm12x_nvfp4", "flashinfer_cutlass"}, (
+                f"unexpected target runner {value!r}"
+            )
+            del updated[positions[0] : positions[0] + 2]
+        return updated
 
     # The FR-Spec native-MTP recipe is the one launcher whose static fraction is
     # an accepted, recorded change rather than a regression: .981 as booted in the
@@ -430,6 +461,11 @@ class StartupSummaryTest(unittest.TestCase):
             "TARGET_MODEL": "/models/target model [v1]",
             "DRAFT_MODEL": "/models/draft model (small)",
             "TP_SIZE": "2",
+            # The extracted block runs in isolation, so the shared helper that
+            # derives this never executes: give it the value TP2 selects (the
+            # CUTLASS fallback above TP1); _accepted_execution_stack verifies and
+            # removes the single runner flag the current block emits.
+            "PENNY_MOE_RUNNER_BACKEND": "flashinfer_cutlass",
             "COMPUTE_DTYPE": "bfloat16",
             "KV_DTYPE": "fp8_e4m3",
             "TARGET_KV_DTYPE": "fp8_e4m3",

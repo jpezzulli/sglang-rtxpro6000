@@ -85,6 +85,12 @@ if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
   echo "TP_SIZE must be a positive integer" >&2
   exit 1
 fi
+# Select the qualified wide-verify paths (TP-aware; see the helper). This native
+# NEXTN recipe is the alternate CUTLASS target path: it names no target-runner flag
+# and leaves SM120 auto-resolution to flashinfer_cutlass, so it carries no FR-Spec /
+# SM12x target claim. It shares the model-level wide verify levers and the loader.
+source "$SCRIPT_DIR/qfn-execution.sh"
+pennyroyal_select_wide_verify "$TP_SIZE"
 COMPUTE_DTYPE=bfloat16
 KV_DTYPE=fp8_e4m3
 MAMBA_SSM_DTYPE=bfloat16
@@ -240,7 +246,10 @@ fi
 launch_args=(serve \
   --warmups=structured_output \
   --model-path "$TARGET_MODEL" \
-  --load-format safetensors \
+  # The accepted loader: FastSafetensors, host-staged in the qualified run, reads
+  # the host-RAM PLE / n-gram shards with the buffered CPU reader and the
+  # header-selected NEXTN shards separately. The image selects it with no wrapper.
+  --load-format fastsafetensors \
   --served-model-name "${SERVED_MODEL_NAME:-pennyroyal}" \
   --host 0.0.0.0 --port 8001 --tp "$TP_SIZE" \
   --dtype "$COMPUTE_DTYPE" --quantization modelopt_fp4 --kv-cache-dtype "$KV_DTYPE" \
