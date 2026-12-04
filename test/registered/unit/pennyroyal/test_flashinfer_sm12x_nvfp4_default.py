@@ -261,6 +261,7 @@ def test_a_filtered_disk_update_is_refused_before_anything_moves(monkeypatch):
     mutation, and only for a layer actually built on this backend.
     """
     import torch
+
     from sglang.srt.model_executor.model_runner_components.weight_updater import (
         WeightUpdater,
     )
@@ -313,6 +314,7 @@ def test_raw_expert_writes_are_refused_before_the_first_writer(monkeypatch):
     import types
 
     import torch
+
     from sglang.srt.model_executor.model_runner_components import weight_updater as wu
 
     monkeypatch.setattr(wu, "_unsupported_derived_weight_cache_error", lambda: None)
@@ -452,6 +454,7 @@ def test_an_admitted_prefill_capture_size_is_inside_the_ceiling(monkeypatch):
     captured shape one forward and one warm bucket.
     """
     import torch
+
     from sglang.srt.model_executor.cuda_graph_config import Backend
 
     def bag(prefill_backend, prefill_bs, prefill_max_bs=None):
@@ -837,6 +840,7 @@ def test_the_config_handed_to_the_donor_is_the_real_api(monkeypatch):
     """
     import torch
     from flashinfer.fused_moe import QuantFormat, SM12xNvfp4Config
+
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
     captured = {}

@@ -1340,9 +1340,7 @@ def test_qsa_extend_row_map_sized_from_host_lens():
     assert torch.equal(
         _extend_token_to_batch_idx(device_lens, lens[:2], 4, "cpu"), want
     )
-    assert torch.equal(
-        _extend_token_to_batch_idx(device_lens, [1] * 5, 4, "cpu"), want
-    )
+    assert torch.equal(_extend_token_to_batch_idx(device_lens, [1] * 5, 4, "cpu"), want)
     # Host-derived CPU tensors keep the fast path...
     assert torch.equal(
         _extend_token_to_batch_idx(device_lens, torch.tensor(lens), 4, "cpu"), want
@@ -1374,9 +1372,10 @@ def test_qsa_extend_row_map_without_the_optional_host_lens():
         _original_forward_mode=None,
     )
     backend.init_forward_metadata(forward_batch)
-    assert backend.forward_metadata.indexer_metadata.token_to_batch_idx.tolist() == [
-        0
-    ] * num_tokens
+    assert (
+        backend.forward_metadata.indexer_metadata.token_to_batch_idx.tolist()
+        == [0] * num_tokens
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -1401,9 +1400,7 @@ def test_qsa_extend_rows_take_the_host_lens_without_a_sync():
     # holds per-request values differing from the real lens at the same
     # total, which the guard must ignore entirely.
     device_mirror = torch.tensor([1, 0, 4, 7], dtype=torch.int32, device="cuda")
-    guarded = _extend_token_to_batch_idx(
-        device_lens, device_mirror, len(lens), "cuda"
-    )
+    guarded = _extend_token_to_batch_idx(device_lens, device_mirror, len(lens), "cuda")
     assert torch.equal(guarded, want)
 
 
