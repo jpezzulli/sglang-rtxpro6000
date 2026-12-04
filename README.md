@@ -15,9 +15,9 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 
 ## What's new in 3.2
 
+- **A Blackwell MoE backend for Flash-Next.** On the default single-GPU recipe, FlashInfer’s SM12x kernel runs the target model’s NVFP4 experts. In our warm 128K test, the new backend configuration added **60,800 tokens of GPU KV capacity** and raised mean throughput across six requests by **6.0%**. The native NEXTN head uses CUTLASS for its BF16 experts. [Backend measurements](RESULTS.md#flashinfer-sm12x-on-one-rtx-pro-6000)
 - **37.2% higher decode throughput with six active requests** in our warm 128K comparison on one RTX PRO 6000. The earlier 3.2 build averaged **526 tok/s** across the six requests. The build with wider verification kernels averaged **722 tok/s**. Jim Smith pointed us to Lesilva’s repository, which supplied the wide-verify kernels. [Measurements](RESULTS.md#warm-128k-decode-with-six-requests) · [Lesilva’s repository](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv)
-- **Faster weight loading** with FastSafetensors.
-- **FlashInfer SM12x NVFP4** runs the target model’s experts on the default single-GPU recipe. The native NEXTN head uses FlashInfer CUTLASS for its BF16 experts.
+- **Faster weight loading for the model and its prediction head.** Penny uses FastSafetensors to load the target weights. For the native NEXTN head, it reads checkpoint headers and loads only the shards containing draft weights. On our Flash-Next checkpoint that second pass needed **3 of 206 shards**.
 - **Native NEXTN supports `min_p` sampling.** FR-Spec narrows the vocabulary the head searches to 65,536 tokens. The target still verifies proposals against its full vocabulary.
 - **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
 

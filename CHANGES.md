@@ -14,12 +14,8 @@ in the [release record](release-3.2.json). The immutable release tag and the
   default). **27B and every DFlash2 profile are deprecated** — recipes and saved
   selections remain available — and are labelled deprecated in the
   configurator, the launch banners and the container `--help`.
-- Everyday-path work: faster checkpoint startup on the two native NEXTN paths
-  (intentional FastSafetensors load), `min_p` on native NEXTN, per-request cache
-  reporting (which tiers each
-  request reused), and HiCache/NIXL recovery and admission
-  fixes. The FlashInfer SM12x NVFP4 target applies to the TP1 FR-Spec path
-  (plain NEXTN and a TP2 fallback use CUTLASS).
+- The default TP1 FR-Spec recipe runs the target’s NVFP4 experts on FlashInfer SM12x. On the warm 128K workload this added 60,800 GPU KV tokens and increased six-request mean decode by 6.0%. The subsequent wide-verify build increased it a further 37.2% in the recorded comparison. [Measurements](RESULTS.md#flashinfer-sm12x-on-one-rtx-pro-6000)
+- Faster weight loading combines FastSafetensors for the target with header-based shard selection for the native NEXTN prediction head. On the measured checkpoint the draft loader read weights from 3 of 206 shards. Native NEXTN also gains `min_p` sampling, and requests report cache reuse by tier.
 - Compatibility: the direct tensor-update HTTP endpoint
   (`/update_weights_from_tensor`) was removed; `from_disk`, `from_distributed`
   and `from_ipc` are unchanged.
