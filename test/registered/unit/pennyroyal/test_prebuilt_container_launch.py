@@ -58,6 +58,10 @@ CONTROLLED = (
     "FLASHINFER_GDN_FP16_ACCUM_MMA",
     "PENNY_MTP_POLICY",
     "SERVED_MODEL_NAME",
+    "QWEN_J_WIDE_FP8LIN",
+    "QWEN_EP_HC_WIDE",
+    "QWEN_I_WIDE_LMHEAD",
+    "QWEN_A_MQA_DEC_GRP",
     "TILELANG_CACHE_DIR",
     "PYTORCH_CUDA_ALLOC_CONF",
     "PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF",
@@ -269,6 +273,92 @@ def test_next_profiles_default_the_accepted_gdn_mode(tmp_path):
         )
         assert result.returncode == 0, (startup, result.stderr)
         assert opted_out["namespace"] == server_env["namespace"], startup
+
+
+def _runner_values(argv: list[str]) -> list[str]:
+    return [
+        argv[i + 1] for i, value in enumerate(argv) if value == "--moe-runner-backend"
+    ]
+
+
+def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
+    # The three FR-Spec routes -- native recipe, the image's built-in profile, and
+    # the operator's mounted startup file -- must reach the same accepted 3.2
+    # execution stack for the topology they are launched on: FastSafetensors loader,
+    # exactly one target MoE runner (SM12x on the single qualified device, the
+    # incumbent CUTLASS kernel above it because SM12x refuses a sharded MoE), and
+    # the four wide/grouped verify levers on at TP1 only, so an unconfirmed TP2
+    # topology keeps the runtime fallback. An operator's own lever value is carried
+    # verbatim. TP2 is field-unverified for serving; this only prevents a launch-time
+    # refusal, it is not a second qualification.
+    flags = ("wide_fp8lin", "hc_wide", "wide_lmhead", "mqa_grp")
+    qualified = {name: "1" for name in flags}
+
+    def frspec_routes(tp: str):
+        """(label, launch kwargs) for TP1/TP2 across native, built-in, mounted."""
+        edit = {"TP_SIZE": tp}  # recipes read TP_SIZE from the environment
+        mounted = prepared_config(tmp_path, "start-flash-next-frspec.sh", tp=tp)
+        return (
+            ("native", RECIPES / "serve-flash-next-frspec.sh", False, {}),
+            ("built-in", None, True, {"profile": "next"}),
+            ("mounted", mounted / "start-flash-next-frspec.sh", True, {}),
+        ), edit
+
+    for tp, runner in (("1", "flashinfer_sm12x_nvfp4"), ("2", "flashinfer_cutlass")):
+        routes, edit = frspec_routes(tp)
+        for label, startup, via_entrypoint, profile in routes:
+            result, argv, server_env, _ = launch(
+                tmp_path,
+                startup,
+                through_entrypoint=via_entrypoint,
+                env=qualified_env(tmp_path, **edit),
+                **profile,
+            )
+            assert result.returncode == 0, (label, tp, result.stderr)
+            # The topology actually reaches the server.
+            assert argv_after(argv, "--tp") == tp, (label, tp)
+            # Exactly one target runner, the kernel this topology selects.
+            assert _runner_values(argv) == [runner], (label, tp, _runner_values(argv))
+            # The accepted loader, host-staged in the qualified run.
+            assert argv_after(argv, "--load-format") == "fastsafetensors", (label, tp)
+            # The wide/grouped verify levers: on at TP1, untouched fallback at TP2.
+            expect = qualified if tp == "1" else {name: "unset" for name in flags}
+            assert {name: server_env[name] for name in flags} == expect, (label, tp)
+
+    # An operator opt-out on one lever is carried verbatim and never re-defaulted,
+    # while the untouched levers still take the qualified TP1 value.
+    result, _, opted, _ = launch(
+        tmp_path,
+        RECIPES / "serve-flash-next-frspec.sh",
+        through_entrypoint=False,
+        env=qualified_env(tmp_path, QWEN_J_WIDE_FP8LIN="0", QWEN_A_MQA_DEC_GRP="1"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert opted["wide_fp8lin"] == "0" and opted["mqa_grp"] == "1", opted
+    assert opted["hc_wide"] == "1" and opted["wide_lmhead"] == "1", opted
+
+
+def test_plain_next_launcher_is_the_alternate_cutlass_path(tmp_path):
+    # next-plain is the existing alternate CUTLASS target path: it names no target
+    # runner (SM120 auto resolves to flashinfer_cutlass), so it earns no FR-Spec /
+    # SM12x claim, but it shares the accepted loader and the TP1 wide verify levers.
+    flags = ("wide_fp8lin", "hc_wide", "wide_lmhead", "mqa_grp")
+    for startup, via_entrypoint in (
+        (
+            prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh",
+            True,
+        ),
+        (RECIPES / "serve-flash-next.sh", False),
+    ):
+        result, argv, server_env, _ = launch(
+            tmp_path, startup, through_entrypoint=via_entrypoint
+        )
+        assert result.returncode == 0, (startup, result.stderr)
+        assert _runner_values(argv) == [], startup  # auto, no explicit target runner
+        assert argv_after(argv, "--load-format") == "fastsafetensors", startup
+        assert {name: server_env[name] for name in flags} == {
+            name: "1" for name in flags
+        }
 
 
 def test_launcher_default_startup_keeps_the_script_own_nixl_config(tmp_path):
@@ -557,6 +647,10 @@ def image_root(tmp_path: Path) -> tuple[Path, Path, Path]:
         'printf "ple_backend=%s\\n" "${PENNY_PLE_BACKEND:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "nccl_p2p_disable=%s\\n" "${NCCL_P2P_DISABLE:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "gdn_fp16_accum_mma=%s\\n" "${FLASHINFER_GDN_FP16_ACCUM_MMA:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "wide_fp8lin=%s\\n" "${QWEN_J_WIDE_FP8LIN:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "hc_wide=%s\\n" "${QWEN_EP_HC_WIDE:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "wide_lmhead=%s\\n" "${QWEN_I_WIDE_LMHEAD:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "mqa_grp=%s\\n" "${QWEN_A_MQA_DEC_GRP:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "alloc_conf=%s\\n" "${PYTORCH_CUDA_ALLOC_CONF:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "alloc_alias=%s\\n" "${PYTORCH_ALLOC_CONF:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
     )

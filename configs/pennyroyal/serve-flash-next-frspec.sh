@@ -91,6 +91,10 @@ if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
   echo "TP_SIZE must be a positive integer" >&2
   exit 1
 fi
+# Select the qualified Flash-Next execution paths (TP-aware; see the helper).
+source "$SCRIPT_DIR/qfn-execution.sh"
+pennyroyal_select_wide_verify "$TP_SIZE"
+pennyroyal_frspec_moe_runner "$TP_SIZE"
 COMPUTE_DTYPE=bfloat16
 KV_DTYPE=fp8_e4m3
 MAMBA_SSM_DTYPE=bfloat16
@@ -269,7 +273,12 @@ fi
 
 launch_args=(serve \
   --model-path "$TARGET_MODEL" \
-  --load-format safetensors \
+  # The qualified native server loads the checkpoint with FastSafetensors (the
+  # accepted loader): the host-staged qualification reads the host-RAM PLE /
+  # n-gram shards with the buffered CPU reader and the header-selected NEXTN
+  # shards separately. Selecting it here means a distinct install on the supported
+  # platform gets the accepted loader with no host-specific wrapper appending it.
+  --load-format fastsafetensors \
   --served-model-name "${SERVED_MODEL_NAME:-pennyroyal}" \
   --host 0.0.0.0 --port 8001 --tp "$TP_SIZE" \
   --dtype "$COMPUTE_DTYPE" --quantization modelopt_fp4 --kv-cache-dtype "$KV_DTYPE" \
@@ -281,13 +290,12 @@ launch_args=(serve \
   --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype "$MAMBA_SSM_DTYPE" \
   --max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE" --gdn-mtp-cache-mode none \
   --linear-attn-decode-backend flashinfer --linear-attn-prefill-backend flashinfer \
-  # Penny Royal 3.2 is Flash-Next only, so this recipe names the SM120 NVFP4
-  # CuTe-DSL MoE runner directly rather than leaving it to auto-resolution:
-  # trtllm-gen MoE kernels are SM100-only and this is the backend the pinned
-  # FlashInfer qualifies for SM120. The matched same-version CUTLASS control is
-  # the same recipe with SGLANG_EXE pointing at a wrapper that appends
-  # --moe-runner-backend flashinfer_cutlass, on its own NIXL root.
-  --moe-runner-backend flashinfer_sm12x_nvfp4 \
+  # The target MoE runner is chosen once from TP_SIZE by the helper above: the
+  # SM12x NVFP4 CuTe-DSL kernel on the single qualified device, and the incumbent
+  # CUTLASS kernel on any larger tensor-parallel topology (SM12x refuses a sharded
+  # MoE). The unquantized NEXTN draft keeps flashinfer_cutlass through the runtime's
+  # own default. Exactly one --moe-runner-backend reaches the server.
+  --moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND" \
   --mamba-track-interval "$MAMBA_TRACK_INTERVAL" \
   --enable-hierarchical-cache --hicache-size "$HICACHE_SIZE_GB" --hicache-host-memory-mode cache \
   --hicache-write-policy write_through --hicache-io-backend kernel \
