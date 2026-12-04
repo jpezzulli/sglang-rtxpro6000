@@ -3402,7 +3402,10 @@ class Scheduler(
                 self._add_request_to_queue(req)
 
         if self.enable_hierarchical_cache or get_memory().enable_flexkv:
-            self.tree_cache.check_hicache_events()
+            if self.tree_cache.check_hicache_events():
+                # A completed D2H backup can free device KV even though the
+                # running decode batch has not changed; reopen admission.
+                running_batch.batch_is_full = False
 
         if self.enable_priority_preemption or self.is_hybrid_swa:
             # Reset batch_is_full to try preemption with a prefill adder.
