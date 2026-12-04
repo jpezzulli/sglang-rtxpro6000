@@ -1,5 +1,28 @@
 # Penny Royal release history
 
+## 3.2 — Flash-Next native NEXTN is the only maintained profile
+
+**Released December 4, 2026.** Git tag `pennyroyal-v3.2.0` and container `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0`. The versioned image uses the digest verified on the RTX PRO 6000. [GitHub release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.0) · [Release record](release-3.2.json)
+
+- As of 3.2 the maintained profile is Qwen3.8 Flash-Next with native NEXTN MTP
+  (FR-Spec in the default recipe, automatic KV sizing, tiered width policy by
+  default). **27B and every DFlash2 profile are deprecated** — recipes and saved
+  selections remain available — and are labelled deprecated in the
+  configurator, the launch banners and the container `--help`.
+- The default TP1 FR-Spec recipe runs the target’s NVFP4 experts on FlashInfer SM12x. On the warm 128K workload this added 60,800 GPU KV tokens and increased six-request mean decode by 6.0%. The subsequent wide-verify build increased it a further 37.2% in the recorded comparison. [Measurements](RESULTS.md#flashinfer-sm12x-on-one-rtx-pro-6000)
+- Faster weight loading combines FastSafetensors for the target with header-based shard selection for the native NEXTN prediction head. On the measured checkpoint the draft loader read weights from 3 of 206 shards. Native NEXTN also gains `min_p` sampling, and requests report cache reuse by tier.
+- Compatibility: the direct tensor-update HTTP endpoint
+  (`/update_weights_from_tensor`) was removed; `from_disk`, `from_distributed`
+  and `from_ipc` are unchanged.
+- Container metrics credit Ray Chang / @CJRChang via the original [#181](https://github.com/jpezzulli/sglang-rtxpro6000/pull/181); the wide/grouped QSA lineage credits Lesilva; native NEXTN `min_p` credits aiueo52 (#47); optional `SERVED_MODEL_NAME` follows [#169](https://github.com/jpezzulli/sglang-rtxpro6000/issues/169); an explicit WSL2 TP1 allocator override follows [#177](https://github.com/jpezzulli/sglang-rtxpro6000/issues/177).
+- #159, the four parser changes and the experimental speculative heads are out.
+  Dec 3 native measurements are in [RESULTS.md](RESULTS.md#penny-royal-32-december-3-2026).
+  3.2 TP2 awaits community confirmation; one concurrent-reasoning case (C5)
+  failed on idempotency (official 35/100 after cap). John accepted the 10-slide
+  OWUI presentation on operator review.
+
+[Release notes](RELEASE_NOTES_3.2.md) · [Release record](release-3.2.json)
+
 ## 3.1.7 — Claude Code compatibility and multi-GPU Flash-Next startup
 
 Published November 19, 2026 as `pennyroyal-v3.1.7` with image `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7`.

@@ -1,17 +1,8 @@
 # Run Penny Royal on RTX PRO 6000 Blackwell
 
-This is the native launch guide for Penny Royal. The same source runs
-Qwen3.8 Flash-Next NVFP4 with native NEXTN MTP and FR-Spec, the same target
-with the separate DFlash2 draft, or Qwen3.8-27B FP8 with its own DFlash2
-draft, on NVIDIA RTX PRO 6000 Blackwell (SM120), TP1 or TP2. The Flash-Next
-native NEXTN MTP path is the maintained default and 27B's DFlash2 path is
-established and qualified; the Flash-Next DFlash2 path is an
-**experimental / alpha** opt-in that stays fully available with its existing
-recipe (see the [DFlash2 maturity note](README.md#dflash2-maturity)).
-Both profiles serve an OpenAI-compatible model named `pennyroyal`. The
-maintained native-MTP profiles also honour an optional `SERVED_MODEL_NAME`
-alias through every launch route (see
-[CONFIGURATION.md](CONFIGURATION.md#models-paths-and-identity)).
+Penny Royal 3.2 supports Qwen3.8 Flash-Next NVFP4 with its native NEXTN prediction head on RTX PRO 6000 Blackwell. Use `next` for the default FR-Spec recipe or `next-plain` for the same head with its full vocabulary. The December 3 qualification covered one inference GPU. Two-GPU serving awaits field confirmation.
+
+The OpenAI-compatible model name is `pennyroyal`. Set `SERVED_MODEL_NAME` to use your own alias. The configurator preserves saved legacy profile IDs. [Model settings](CONFIGURATION.md#models-paths-and-identity)
 
 Build the release with [BUILD.md](BUILD.md) first. Container users should
 follow the separate [container guide](docker/pennyroyal/README.md).
@@ -29,10 +20,10 @@ from the inference cards.
 
 Start with [Common setup](#common-setup), then choose
 [Flash-Next with FR-Spec](#launch-flash-next-with-fr-spec) — the default newly
-generated setup — [27B with DFlash2](#launch-27b-with-dflash2), or one of the
-optional native-MTP and DFlash2 recipes,
-[Flash-Next with DFlash2](#launch-flash-next-with-dflash2) and the
-[non-FR alternative](#launch-flash-next-without-fr-spec-alternative).
+generated setup — the [non-FR alternative](#launch-flash-next-without-fr-spec-alternative),
+or one of the deprecated legacy recipes,
+[27B with DFlash2](#launch-27b-with-dflash2) and
+[Flash-Next with DFlash2](#launch-flash-next-with-dflash2).
 Stop and restart the server after changing configuration.
 
 The optional [beta configurator](CONFIGURE.md) can write the settings for you.
@@ -89,8 +80,9 @@ the launcher. Stop and restart the server after changing them.
 
 **Maintained native MTP, the default.** This recipe remains what new setups start
 on and keeps its measured model, memory and capacity settings; the verify-width
-routing described below is new in 3.1. The opt-in
-[Flash-Next with DFlash2](#launch-flash-next-with-dflash2) is a separate choice.
+routing described below arrived in 3.1. The deprecated
+[Flash-Next with DFlash2](#launch-flash-next-with-dflash2) is a separate, legacy
+choice.
 Native NEXTN MTP is part of the target checkpoint, so only the target model is
 required:
 
@@ -137,29 +129,20 @@ at the next start. See
 [CONFIGURATION.md](CONFIGURATION.md#speculation-width-policy) for what each
 choice runs and launches.
 
-The extra BF16 draft head uses 320 MiB. The recipe asks for no KV pool size:
+FR-Spec selects 65,536 target-head rows and their scales when online FP8 is active. The shared KV pool is sized at startup.
 SGLang profiles the free GPU memory and fits the pool inside the static memory
-fraction the launch sets, before the graphs are captured. The qualified
+fraction the launch sets, before the graphs are captured. The older qualified
 single-GPU boot reported 824,384 KV tokens, and that launch had asked for
-exactly that cap; the capacity an uncapped FR-Spec boot reaches here has not
-been measured. Context is 524,288 tokens with four concurrent requests and 24
-Mamba slots. During startup, confirm the token map, reduced draft head, graphs,
-and state pools in the resolved server output.
+exactly that cap. Left unset, the December 3 TP1 qualification resolved an
+automatically sized pool of **1,134,720 tokens** on the six-request shape
+(see [RESULTS.md](RESULTS.md#penny-royal-32-december-3-2026)); the four-request
+default resolves to whatever the machine fits. Context is 524,288 tokens with
+four concurrent requests and 24 Mamba slots. During startup, confirm the token
+map, reduced draft head, graphs, and state pools in the resolved server output.
 
 ## Launch 27B with DFlash2
 
-> The 27B DFlash2 integration is **established and qualified**: it launches and
-> serves as this profile's speculative path, and the October 27 checks on the
-> 3.1.3 candidate covered reasoning, tools, images, long-context retrieval and a
-> fresh-process cache restore on it. What still needs explicit validation on your
-> hardware is memory, not maturity - the draft keeps its own host cache **in
-> addition to** the 96 GB HiCache budget below (the recorded launch: 79.45 GB
-> target KV plus 16.63 GB Mamba state, and a further 24.83 GB of draft
-> sliding-window cache, about 120.91 GB of caches before other process memory).
-> The #115 decode-checkpoint arithmetic stays covered by its CPU regression; an
-> end-to-end restore is not a grid-scatter unit regression, and no isolated GPU
-> check of that path exists on either DFlash2 profile (see the
-> [DFlash2 maturity note](README.md#dflash2-maturity)).
+> **Deprecated in 3.2.** The recipe and saved profile ID remain available. The last qualification covered the October 27 candidate. Allow space for the draft host cache beyond the 96 GB target/Mamba budget. The measured extra allocation was 24.83 GB. [Historical qualification](RELEASE_NOTES_3.1.3.md)
 
 Use the official Qwen reference target, or the measured public alternative in
 [BUILD.md](BUILD.md#reference-and-measured-checkpoints), with the separate
@@ -222,14 +205,14 @@ normal request cleanup. If you set a custom `SERVED_MODEL_NAME` alias, replace
 | Profile | Configured host cache | Additional host use |
 |---|---:|---|
 | Flash-Next | 32 GB HiCache | Approximately 47.68 GiB for RAM-backed PLE |
-| 27B/DFlash2 | 96 GB HiCache | Model loading and runtime overhead |
+| 27B/DFlash2 (legacy) | 96 GB target/Mamba budget | 24.83 GB of additional draft cache in the measured launch |
 
 Process, driver, filesystem, and page-cache memory are additional. NVMe-backed
 PLE removes Flash-Next's fixed table residency and uses SSD I/O plus reclaimable
 filesystem cache. The values above describe the configured profiles rather
 than minimum host specifications.
 
-Allow disk space for the target checkpoint, the 27B draft when selected,
+Allow disk space for the target checkpoint, any separate draft selected by a legacy recipe,
 compiler/JIT caches, and NIXL objects. On first use, the launcher prints its
 profile, paths, and cache roots before deriving the namespace. A checkpoint
 without usable Hugging Face download metadata requires hashing its weight
@@ -260,7 +243,7 @@ off on native Linux. If you use `run-penny` with a saved configuration, set
 `SGLANG_HICACHE_TORCH_PINNED_ALLOC=true` in that file: saved settings take
 precedence over shell exports. In the beta configurator, choose **WSL2
 host-memory workaround** under **Advanced**. For Docker Compose, set the same variable in
-your `.env` file using the [container instructions](docker/pennyroyal/README.md#wsl2).
+your `.env` file using the [host configuration reference](CONFIGURATION.md#host-and-build-controls).
 
 ## Startup checks
 
@@ -284,11 +267,9 @@ For Flash-Next, confirm:
   824,384-token figure is a capped boot's request, not an automatic value;
 - four running requests and 24 Mamba slots by default, or six requests and 36
   slots for the optional C6 profile, with zero intermediate speculative SSM;
-- `FlashInferGDNKernel` decode/prefill and
-  `none-mode WY output-only` verification/recovery;
-- QSA sparse decode through FlashInfer's wrapper resolving to XQA on SM120,
-  `sgl-kernel` top-k, and MTP index sharing;
-- target and native-MTP MoE resolved to FlashInfer CUTLASS;
+- FlashInfer GDN decode/prefill, WY output-only verification, and a separate accepted-state recovery replay;
+- QSA sparse decode through FlashInfer XQA, JIT top-k on the reference geometry, and native-MTP index sharing;
+- FlashInfer SM12x NVFP4 target MoE on TP1 with FR-Spec, or CUTLASS for plain NEXTN and the TP2 fallback. The native NEXTN head uses BF16 CUTLASS experts;
 - recovery graphs for batch sizes 1-4 by default, or 1-6 with C6; and
 - attached KV, Mamba/PLE, and QSA HiCache pools.
 
@@ -326,7 +307,7 @@ disable HiCache or NIXL, and they do not limit the GPU KV pool.
 
 Set `SGLANG_HICACHE_NIXL_MAX_CACHE_GB=200` in your saved config, Compose `.env`,
 or environment before launching to give the active NIXL cache a 200 GiB
-budget. The setup utility asks about this too. Zero or unset disables it.
+budget. The setup utility asks about this too. Zero or unset leaves disk caching uncapped.
 
 This is a periodic cleanup target, not a hard disk quota: writes can briefly
 exceed it, and cleanup aims for 90% of the budget. Existing filesystem-space
@@ -419,14 +400,16 @@ preprocessing with this pool to leave more GPU memory for requests.
 Leave `MAX_TOTAL_TOKENS` unset or blank and both Flash-Next recipes take the
 pool size SGLang profiles from the free memory, within the static memory
 fraction the recipe sets. The 824,384-token figure in the records below is the
-older FR-Spec boot that asked for exactly that cap; an uncapped capacity has
-not been measured here. See
-[RESULTS.md](RESULTS.md#explicit-1000000-token-capacity-option) for timings.
+older FR-Spec boot that asked for exactly that cap; left unset, the December 3
+TP1 qualification resolved a 1,134,720-token automatic pool on the six-request
+shape (see [RESULTS.md](RESULTS.md#penny-royal-32-december-3-2026)). See
+[RESULTS.md](RESULTS.md#explicit-1000000-token-capacity-option) for the explicit
+cap timings.
 
 ## Optional six-request Flash-Next profile
 
 For longer concurrent conversations, Flash-Next can use six running requests
-and a larger shared KV pool while keeping 524,288 tokens per request. The
+while keeping 524,288 tokens per request. The
 FR-Spec defaults remain four requests and 24 Mamba slots with the KV pool
 sized automatically. Set the C6 values before launching either Flash-Next
 recipe:
@@ -435,13 +418,9 @@ recipe:
 export SGLANG_MM_PREPROCESS_DEVICE=cpu
 export MAX_RUNNING_REQUESTS=6
 export MAX_MAMBA_CACHE_SIZE=36
-export MAX_TOTAL_TOKENS=1048576
 ```
 
-With online FP8, RAM PLE, and A4000 media preprocessing, the RTX PRO 6000
-profiled 1,034,176 shared KV tokens from the requested 1,048,576. This is one
-shared pool, not six independent 524K contexts or a 1M per-request context.
-SGLang may clamp the request to the capacity it profiles on another system.
+Leave `MAX_TOTAL_TOKENS` unset for automatic sizing. The December 3 launch resolved 1,134,720 shared KV tokens at C6. An earlier A4000 preprocessing setup resolved 1,034,176 with an explicit 1,048,576-token cap. [Measured configurations](RESULTS.md)
 
 CPU preprocessing is the single-GPU default. A secondary GPU is another way
 to keep media preprocessing off the model GPU; see
@@ -453,10 +432,7 @@ graphs in the startup output.
 
 ## Launch Flash-Next without FR-Spec (alternative)
 
-**Native MTP without FR-Spec**, like the FR-Spec recipe above, stays maintained and
-selectable, just not the default. This recipe keeps the
-same target, context, KV/state pools, native NEXTN, HiCache, and NIXL
-configuration while omitting the reduced-vocabulary map:
+Choose `next-plain` to run native NEXTN with the full proposal vocabulary. This recipe uses the same target and context length. Its target experts use CUTLASS and its static memory fraction is 0.981, compared with 0.97 for FR-Spec.
 
 ```bash
 cd "$REPO_ROOT"
@@ -470,20 +446,14 @@ export TARGET_MODEL=/path/to/RadixArk-Qwen3.8-Flash-Next-NVFP4
 | Other tensors | BF16 excluded/unquantized tensors and recurrent state |
 | Target/native-MTP KV | FP8 E4M3 |
 | Speculation and context | Native NEXTN, width fixed by concurrency (block 8 at C1, block 4 at C2+; the same pinned policy as the FR-Spec recipe); 524,288-token YaRN context |
-| State and host cache | 24 Mamba slots; RecoverSSM `none`; 32 GiB HiCache; NIXL POSIX |
+| State and host cache | 24 Mamba slots; RecoverSSM `none`; 32 GB HiCache; NIXL POSIX |
 | Linear attention | Explicit FlashInfer GDN decode/prefill, FP16-accumulate MMA mode |
 
 The online-FP8 and PLE-placement options also apply to this recipe.
 
 ## Launch Flash-Next with DFlash2
 
-`PENNYROYAL_PROFILE=next-dflash2` is the optional Flash-Next DFlash2 choice;
-select it explicitly (or keep a saved file that names it) to use it. This
-profile is **experimental / alpha** - the label belongs to it alone, not to
-27B's qualified DFlash2 path (see the
-[DFlash2 maturity note](README.md#dflash2-maturity)); native NEXTN MTP remains
-the default profile. It runs the same accepted NVFP4 target and the bundled FR-Spec
-64K token map against the separate
+This deprecated recipe pairs the Flash-Next NVFP4 target and the bundled FR-Spec map with the separate
 `incoai/Qwen3.8-Flash-Next-DFlash2` draft — its own download, next to the
 target:
 
@@ -646,15 +616,7 @@ starting a recipe; unset or empty keeps the default medium. The recipes
 build `--default-chat-template-kwargs` from that single value, the server
 never reads the variable, and an invalid tier stops the launch.
 
-TP2 verification is pending from
-[u/StockSpecialist1707](https://www.reddit.com/user/StockSpecialist1707/).
-Natively, `TP_SIZE=2` makes the Next recipes claim GPUs 0..TP_SIZE-1 when
-`CUDA_VISIBLE_DEVICES` is unset, but it does not grant GPU access: the
-launch aborts with the visible-device count if fewer devices are visible
-than TP (plus a dedicated `SGLANG_MM_PREPROCESS_DEVICE=cuda:N`) requires.
-In Docker/Compose the same `TP_SIZE=2` also needs the existing
-`deploy.resources.reservations.devices` entry edited to name both GPU ids,
-for example `device_ids: ["0", "1"]`; see docker/pennyroyal/README.md.
+Two-GPU startup, graph capture, and serving await community confirmation in 3.2. For native, set `TP_SIZE=2` and expose both inference GPUs. With the container launch script, also pass `--gpu 0,1`. With Compose, reserve both GPU IDs in its device reservation. A dedicated media GPU requires a third visible device. [Container guide](docker/pennyroyal/README.md) · [TP2 tracking](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
 
 <!-- Compatibility anchors for earlier versions of this guide. -->
 <a id="run-qwen38-with-sglang-on-one-rtx-pro-6000-blackwell"></a>

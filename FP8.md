@@ -7,7 +7,7 @@ no kernel questions. The conversion engages only for a recognized Flash-Next
 checkpoint on exact SM120; anything unsupported simply keeps the checkpoint's
 original precision layout.
 
-On the measured RTX PRO 6000 configuration, online FP8 improved
+In the v2.5.0 RTX PRO 6000 measurements, online FP8 improved
 single-request post-first-token throughput by **15.8–28.3%** across short,
 128K and 490K contexts. It also left **7.52 GiB available after CUDA-graph
 capture**, compared with 3.66 GiB in the earlier matching BF16-projection boot.
@@ -35,12 +35,7 @@ mixed-MXFP8 build and cannot claim rowwise-FP8 caches.
 
 The conversion supports recognized Flash-Next modules on exact SM120. Other
 hardware and module shapes keep the original path automatically; explicit
-requests for them fail loudly. The 27B/DFlash2 launcher keeps its existing
-precision path. The Flash-Next DFlash2 launcher (`PENNYROYAL_PROFILE=next-dflash2`)
-drafts from this converted head and launches with the bundled FR-Spec 64K token
-map: both are part of that profile's cache identity, and
-a launch that resolved to the untouched BF16 weights gets its own namespace
-rather than sharing one.
+requests for them fail loudly. The deprecated separate-draft recipes retain their recorded settings. [Legacy profiles](CONFIGURATION.md#legacy-profiles)
 
 ### Donor W8A16 GEMV for the output heads
 
@@ -49,9 +44,8 @@ and FR-Spec draft heads route through the donor's low-row (1–16 tokens) Triton
 W8A16 GEMV (`python/sglang/srt/layers/quantization/w8a16_gemv.py`, direct port
 of aiueo52/sglang-rtxpro6000@5105985116eb00dea8e6138aabeb5363387cb9de). Weights,
 row scales and the FR-Spec token map are used as they are; nothing is
-re-quantized. Prefill, the 24-token verification batch and any layout the kernel
-does not read stay on the original head kernel, so the two are A/B comparable.
-It reserves about 16 MiB of split-K scratch per device when enabled, allocated
+re-quantized. The original low-row kernel covers up to 16 rows. In 3.2, eligible 17–64-row projection and head calls can use the wide TP1 kernels. Other shapes use their standard dispatch. [Backend selection](BACKENDS.md#precision-and-weight-loading)
+The low-row path reserves about 16 MiB of split-K scratch per device when enabled, allocated
 before CUDA-graph capture. `SGLANG_FP8_W8A16_GEMV_MAX_M` (default 16) can only
 narrow the row budget. `SGLANG_FP8_W8A16_GEMV=false` is the private opt-out
 that retreats to the rowwise kernel alone.
@@ -65,7 +59,7 @@ checkpoint loads. Generation uses the converted weights.
 |---|---|
 | Eligible otherwise-unquantized Flash-Next transformer projections | Row-wise (per-output-channel) FP8 weights with dynamic activations — the donor-compatible representation, arithmetic unchanged from the accepted candidate |
 | HyperConnection mix weights | Row-wise FP8 weights with one scale per output row; prefill materializes transient BF16 operands for the existing compiled path |
-| Output head | Row-wise FP8 weights with aligned per-row scales; the FR-Spec draft shares the converted target head safely, and the Flash-Next DFlash2 candidate projection reuses the same kernel on the same resident weights (no BF16 copy, no second format) |
+| Output head | Row-wise FP8 weights with aligned per-row scales; the FR-Spec draft shares the converted target head safely, with a matching subset of rows and scales |
 | NVFP4 experts and expert routing | Preserved from the checkpoint |
 | PLE table and PLE projection | Preserved; RAM or optional NVMe placement is a separate choice |
 | QSA representation | Preserved in its existing format |

@@ -48,6 +48,8 @@ saved configuration with `./run-penny --config /path/to/file.env --show-config`.
 ./configure-penny --container
 ```
 
+The default container image is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0`. To pin the verified digest, set **Expert: which container image to start** (`PENNYROYAL_IMAGE`) before saving. [Container guide](docker/pennyroyal/README.md#start-and-verify)
+
 Saving creates a **new timestamped folder** containing the host `run.sh`,
 startup/configuration files, and the saved settings. Use the printed command
 to launch that folder. It uses ordinary Docker, not a generated Compose setup.
@@ -69,19 +71,7 @@ and manage the files yourself. Restart the server to apply changed settings.
 
 ## What the settings mean
 
-- **Profile:** Flash-Next with native NEXTN MTP and the FR-Spec map
-  (`next`, the default for new setups) or without it (`next-plain`),
-  Flash-Next with the DFlash2 draft and the FR-Spec map
-  (`next-dflash2`, **experimental / alpha**), or 27B with its DFlash2 draft
-  (`27b`, the established and qualified 27B path — see
-  [DFlash2 maturity](README.md#dflash2-maturity)).
-  Every profile keeps its existing recipe, and an explicitly saved
-  choice is never rewritten by the default. The two DFlash2 profiles need both
-  model folders. FR-Spec and
-  fixed concurrency width routing work together on `next-dflash2`; they are not
-  competing profile choices. See
-  [RUN.md](RUN.md#launch-flash-next-with-dflash2) for what the routed profile
-  ships and pins.
+- **Profile.** Choose `next` for Flash-Next with FR-Spec (the default) or `next-plain` for full-vocabulary NEXTN. The wizard also preserves previously saved [legacy profiles](CONFIGURATION.md#legacy-profiles).
 - **GPUs:** choose the inference device(s), TP size and optional image-processing
   device. TP2 needs two RTX PRO 6000 inference GPUs; a sidecar remains separate.
 - **HiCache:** RAM prefix-cache size in decimal GB. Profile defaults are 32 GB
@@ -132,7 +122,7 @@ optimization flags.
 ## Updating the setup files
 
 Use the setup files from the same release as your runtime or image. The old
-v2.5.3 `setup1` tag remains an update for v2.5.3; it is not the 3.1 setup.
+v2.5.3 `setup1` files belong to that release.
 Keep the configuration you currently use, generate a new one with the new
 checkout, and use its printed command when you are ready to switch.
 

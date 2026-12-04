@@ -1,15 +1,82 @@
 # Qwen3.8 SGLang benchmarks on one RTX PRO 6000
 
-This record contains local benchmarks for Qwen3.8 Flash-Next NVFP4 with
-native NEXTN MTP or optional DFlash2, and Qwen3.8-27B FP8 with DFlash2, on
-one NVIDIA RTX PRO 6000 Blackwell 96 GB GPU (SM120). Dated sections retain
-their measured configurations. External results identify their contributors,
-hardware and scope.
+The December 3 measurements below cover the maintained Qwen3.8 Flash-Next NVFP4 model with its native NEXTN head on one NVIDIA RTX PRO 6000 Blackwell 96 GB GPU (SM120). Earlier campaigns retain their original profiles, settings and methods.
 
 **Looking for other users' experience?** [Community results](COMMUNITY-RESULTS.md)
 keeps credited external field reports separate from our measurements, including
 week-long agentic use, Max-Q, both model profiles and multi-GPU deployments.
 The older H3PO raw table remains at its existing link.
+
+## Penny Royal 3.2 (December 3, 2026)
+
+Measured on the accepted 3.2 qualification source `8e3106c31d12` (run
+`run-8e3106c31d1-wide`) on one RTX PRO 6000 Blackwell (TP1), with **Flash-Next
+native NEXTN MTP / FR-Spec**, the wide verify and grouped QSA paths (operator
+PDL/autotune enabled), the `adaptive` width policy at xhigh on the six-request
+shape (6 requests / 36 Mamba slots), 32 decimal GB HiCache, and ordinary
+non-greedy sampling. Means are elapsed-weighted over complete native decode
+intervals, peaks the highest eligible native rate in the same windows, and C4/C6
+are full-batch aggregates, as defined in
+[How we measure current Penny performance](#how-we-measure-current-penny-performance).
+The three synthetic decode workloads started with 136-token prompts. The 37 GB host cache selected for everyday use came after this qualification.
+
+### Decode rates (native NEXTN MTP, TP1)
+
+| Profile / workload | Mean tok/s | Sampled peak tok/s | Complete intervals | Configuration |
+|---|---:|---:|---:|---|
+| Native MTP, single request (C1) | **217.58** | **356.23** | 192 | FR-Spec, wide verify + grouped QSA, `adaptive` at xhigh, 6/36 shape, 32 decimal GB HiCache |
+| Native MTP, full C4 aggregate | **561.76** | **721.03** | 176 | as above |
+| Native MTP, full C6 aggregate | **676.31** | **824.89** | 139 | as above |
+| Pi coding session (agentic), 25 xhigh turns | **264.99** | **566.02** | 438 | as above; 11 tests plus 3 independent regressions passed |
+| Open WebUI presentation, 10 slides with speaker notes | **231.78** | **558.84** | 1,942 | Same single-GPU setup, xhigh, one model request generating at a time. |
+
+The shared GPU KV pool held **1,134,720 tokens**. The Open WebUI rate covers **929.01 seconds** of complete native decode intervals across the model turns that built and checked the presentation. Each interval fell within one request, excluding prefill and time spent running tools. John reviewed and accepted the ten-slide deck and all ten speaker notes. The deck was exported before the executor reached its time limit.
+
+### FlashInfer SM12x on one RTX PRO 6000
+
+On December 2, the Flash-Next Fast Startup build using FlashInfer CUTLASS and the SM12x target build used the same warm 128K workload, adaptive native NEXTN/FR-Spec and xhigh reasoning. These are time-weighted native decode rates from two trials per configuration at 450 W. C6 counts only intervals with six requests generating together.
+
+| Target backend | C1 mean / sampled peak tok/s | C1 intervals | Full C6 mean / sampled peak tok/s | C6 intervals | Shared GPU KV tokens |
+|---|---:|---:|---:|---:|---:|
+| FlashInfer CUTLASS | 205.41 / 341.97 | 66 | 496.44 / 659.44 | 37 | 1,079,872 |
+| FlashInfer SM12x NVFP4 | 203.32 / 411.64 | 69 | 526.31 / 629.00 | 35 | 1,140,672 |
+
+The SM12x build added **60,800 KV tokens (+5.6%)**. Mean decode rose **6.0% at C6** and fell **1.0% at C1**. The SM12x C6 result also serves as the baseline for the wider verification comparison below.
+
+### Warm 128K decode with six requests
+
+On one 450 W RTX PRO 6000, the earlier 3.2 build and the wide-verify build ran the same warm 128K workload with six requests generating together. The screen used native NEXTN/FR-Spec at width four, FP8 KV, and xhigh reasoning. Rates are native aggregate decode across complete full-C6 intervals. The short-prompt release qualification is recorded in the table above.
+
+| 3.2 build | Native mean tok/s | Sampled peak tok/s | Complete C6 intervals |
+|---|---:|---:|---:|
+| Earlier SM12x target build (`87c35c28e67c`) | 526.31 | 629.00 | 35 |
+| Wide verification (`226930aa9ded`) | 722.10 | 867.96 | 35 |
+| Wide verification plus grouped QSA (`aae809debbf1`) | 743.47 | 905.53 | 34 |
+
+The wide-verify build gained **37.2% in mean throughput** over the earlier build. The comparison spans two release revisions, including intervening runtime fixes. Both wide-verify trials generated six 2,048-token responses and averaged 720.00 and 723.71 tok/s. The grouped build added only grouped QSA scoring to the wide-verify parent. Its two trials averaged 724.93 and 761.72 tok/s. [Kernel sources and attribution](PROVENANCE.md#wide-verification-and-grouped-qsa)
+
+### Correctness, cache and behaviour on this candidate
+
+| Check | What happened |
+|---|---|
+| Reasoning | Both schedules completed all nine answers naturally. Sequential scored **98.10/100**. The three-user score was **35/100** (96.15 before the fatal-error cap). In C5 the proposed patch rejected a noninteger transfer amount before claiming the request ID, allowing a retry with that ID and a different amount to execute. |
+| Tools | All 30 selections and JSON arguments matched. The literal full-answer gate passed 26/30. Two replies reformatted ISO dates and two used “not a valid date” where the scorer expected “invalid.” The 58,784-token tool case retrieved the expected value. |
+| Vision | The screenshot check passed with 1,408 visual tokens. The model correctly identified which speaker wrote the upper and lower messages. |
+| Cold prefill and retrieval | At 63,906 tokens, time to first token was **4.79 s** and the answer was `READY`. At 489,921 tokens all three needles were recovered, with **46.73 s** to first token. The repeat also recovered 3/3 at **42.11 s**, with zero cached tokens. |
+| Host cache | After churn, the server reused 63,872 GPU-resident KV tokens and reloaded two host Mamba states at **0.73 s** to first token. After heavier churn it recomputed the prefix and returned `READY` at **5.06 s**. |
+| NIXL FILE restart | A fresh process restored **31,936 of 31,947 KV tokens and two Mamba states**, recovered all three needles, and reached first token in **1.41 s** (prime **2.67 s**). The next turn reused 32,064 GPU-resident tokens. |
+| Simulated agent | Six model turns and five mock tool calls completed. The model revised its artifact after inspection and passed the final check. |
+| Natural decode control | The model completed the 3,072-token window. The recorder captured zero direct token IDs, so the token-level control failed. |
+
+The local build and hosted candidate were checked separately at the public defaults. Each streamed a response and returned two parallel tool calls with the expected JSON and distinct IDs. [Image verification](release-3.2.json)
+
+### FastSafetensors startup comparison (intermediate, December 2)
+
+An intermediate checkpoint-load comparison, distinct from the final 3.2 stack and
+from the 3.1.7 baseline: on source `b2634bb6e0f4`, cold checkpoint and warm
+compiler caches, load time **83.71 s** with FastSafetensors versus **171.17 s**
+without, and first generation **208.28 s** versus **296.40 s**. This is a
+startup-time comparison, not a matched-baseline throughput claim.
 
 ## Penny Royal 3.1.6 candidate (November 6, 2026)
 

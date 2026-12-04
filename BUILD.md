@@ -1,9 +1,6 @@
 # Build SGLang for NVIDIA RTX PRO 6000 Blackwell (SM120)
 
-These instructions build and install Penny Royal for Qwen3.8-27B/DFlash2
-and Qwen3.8 Flash-Next on RTX PRO 6000 Blackwell, TP1 or TP2. Choose [Fresh install](#fresh-install) for a new environment or
-[Update an existing install](#update-an-existing-install) for a working setup.
-Both install the same source for the two profiles.
+Build Penny Royal 3.2 for Qwen3.8 Flash-Next NVFP4 and its native NEXTN head on RTX PRO 6000 Blackwell. The December 3 qualification covered one GPU. Choose a [fresh install](#fresh-install) or [upgrade from 3.1.7](#update-an-existing-install).
 
 For a prebuilt environment, use the
 [Penny Royal container guide](docker/pennyroyal/README.md). Its GitHub
@@ -34,14 +31,11 @@ Run this sequence in Bash. It creates a new checkout and Python environment,
 installs the build tools, then installs SGLang and its dependencies once:
 
 ```bash
-# Substitute the tag of the release you are installing; the tag that carries
-# this packaging is chosen when that release is published, so it is not named
-# here. The release's own notes give it.
-RELEASE_REF='<release-tag>'
-
-git clone --branch "$RELEASE_REF" --single-branch \
-  https://github.com/jpezzulli/sglang-rtxpro6000.git pennyroyal
+RELEASE_REF='pennyroyal-v3.2.0'
+git clone https://github.com/jpezzulli/sglang-rtxpro6000.git pennyroyal
 cd pennyroyal
+git fetch origin tag "$RELEASE_REF"
+git switch --detach "$RELEASE_REF"
 
 uv python install 3.12.13
 uv venv --python 3.12.13 .venv
@@ -62,11 +56,7 @@ uv pip install --prerelease=allow --index-strategy unsafe-best-match \
 .venv/bin/python scripts/pennyroyal/flashinfer/install.py
 ```
 
-Any release at or after the FlashInfer SM120 packaging carries the step below;
-older tags do not, and neither does the released `setup1` configuration update,
-so use the release that includes this source. SGLang is installed as an editable
-package from this checkout. Keep the checkout in place while using this
-environment.
+The editable installation resolves FastSafetensors 0.5.0 on Linux x86_64. Keep the checkout in place while using this environment.
 
 The last command packages the accepted FlashInfer SM120 source into the
 FlashInfer installation of that same environment and compiles the fused-MoE
@@ -84,15 +74,13 @@ before sourcing it to change that; compiler paths can also be overridden.
 
 ## Update an existing install
 
-Use this path for an existing Pennyroyal environment, such as v2.5.0. Stop any
-server using the checkout first. Start with a clean checkout:
-`git status --short` must be empty; save your own changes before switching tags.
-Replace the path below with your checkout. The public remote is assumed to be
-named `origin`.
+Use this path for a working 3.1.7 environment. For an older installation, follow the fresh-install sequence in a separate checkout and environment. In particular, v2.5.0 pins a version of `quack-kernels` that conflicts with 3.2’s CuTe DSL.
+
+Stop the server using this checkout and save any local edits before switching. The commands assume the public remote is named `origin`.
 
 ```bash
 cd /path/to/pennyroyal
-RELEASE_REF='<release-tag>'   # the same release ref as above
+RELEASE_REF='pennyroyal-v3.2.0'
 git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
 source .venv/bin/activate
@@ -101,36 +89,15 @@ source scripts/pennyroyal/build-env.sh
 
 uv pip install --no-build-isolation --no-deps -e python
 
-# This source changes one dependency, and --no-deps will not install it for you:
-# FlashInfer. The accepted source needs the pin, and the pin refuses a mismatched
-# JIT cache family while importing, so align the whole family before the step.
+# Align FlashInfer and its SM120 JIT provider before compiling.
 uv pip install --prerelease=allow --index-strategy unsafe-best-match \
   --extra-index-url https://docs.sglang.ai/whl/cu130/ \
   'flashinfer-python[cu13]==0.7.5.post1'
 uv pip install --no-deps --index-url https://flashinfer.ai/whl/cu130 \
   'flashinfer-jit-cache==0.7.5.post1+cu130' \
   'flashinfer-jit-cache-sm120f==0.7.5.post1+cu130'
-
-# The accepted stack loads FastSafetensors, the accepted loader (host-staged in the
-# qualification; it keeps the host-RAM PLE / n-gram shards on the buffered CPU
-# reader). It is declared for the supported platform in python/pyproject.toml, so
-# the fresh `-e python` install above resolves it; this update path uses --no-deps,
-# so add it once (Linux x86_64 only):
+# Upgrade the weight loader and remove the old optional 3.1.7 cubin.
 uv pip install 'fastsafetensors==0.5.0'
-
-# flashinfer-cubin is no longer part of the accepted stack: the SM12x target runs
-# CuTe kernels and the draft uses the SM120f provider plus the package-local AOT, so
-# nothing here loads the wheel's trtllm-gen payload. It stays OPTIONAL — an
-# environment that installs the pinned 0.7.5.post1 wheel is still pruned and checked
-# by install.py below. A 3.1.7 environment, though, still carries the older
-# flashinfer-cubin==0.7.0.post1, and install.py refuses a cubin at any version other
-# than the pin rather than guessing about it, so remove the stale wheel before the
-# compile. A uv-created venv has no pip module, so probe with uv itself rather than
-# `python -m pip show` (which would silently skip the removal on such an env):
-# `uv pip uninstall` is the direct, idempotent step and returns success when the
-# wheel is already absent. It does not weaken the gate: a cubin still present at the
-# wrong version still fails install.py, and a fresh install has none (this is the
-# upgrade path).
 uv pip uninstall --python .venv/bin/python flashinfer-cubin
 
 # The SM12x runner is a CuTe DSL kernel, so the DSL family moves with it. Let the
@@ -141,33 +108,9 @@ uv pip install 'nvidia-cutlass-dsl[cu13]==4.8.0' 'nvidia-cudnn-frontend>=1.32,<1
 .venv/bin/python scripts/pennyroyal/flashinfer/install.py
 ```
 
-This updates SGLang without re-resolving the existing dependencies: the release
-keeps the PyTorch, `sglang-kernel` and NIXL packages of the v2.5.x dependency
-base, and only the FlashInfer family moves, to the pin this source names
-(`flashinfer-python[cu13]==0.7.5.post1`; the older tags here have 0.6.17). The JIT
-cache family is one optional part of the block. The `flashinfer-cubin` wheel is now
-optional and absent from the accepted stack entirely: the SM12x target runs CuTe
-kernels and the draft uses the SM120f provider and the package-local AOT, so nothing
-loads the wheel's trtllm-gen payload, but an environment that still installs the
-pinned wheel is pruned and checked the same way. Uninstalling either optional part
-works, and FlashInfer then compiles or downloads what it needs on first use; an
-upgrade from a release that carried `flashinfer-cubin` (3.1.7 pinned 0.7.0.post1) is
-why the block above removes the stale wheel before the compile, so the version gate
-does not trip on a leftover the accepted stack no longer wants. FlashInfer's own import-time version check is switched off by this
-runtime (`gdn_flashinfer.py` defaults `FLASHINFER_DISABLE_VERSION_CHECK=1`; left
-enabled, upstream raises at import when `flashinfer-cubin` is at another version
-and warns then ignores a JIT-cache shim or provider whose version differs, and the
-flag turns both of those into silence), so the packaging step is what actually
-resolves the family -- `install.py` refuses a
-`flashinfer-python` that is not the pin, a cache family that does not match, and a
-cubin wheel at another version, and `install.py --check` re-verifies all three
-read-only, including the package-local SM120 module. An environment that skips the
-check can still come up with a stale family partially in place. The
-packaging step is safe to repeat, and rerunning it after any later FlashInfer
-install or upgrade is what keeps the environment packaged rather than stock. If it
-names a FlashInfer that is not the pin, or a family member that does not match,
-the alignment commands above are the remedy. The step itself needs only the
-`flashinfer-python` distribution and this checkout.
+This upgrade retains the 3.1.7 PyTorch, SGLang kernel and NIXL packages. It aligns FlashInfer and its JIT provider, FastSafetensors, CuTe DSL and cuDNN frontend with the 3.2 runtime. The SM12x target uses CuTe kernels. The native NEXTN head uses the SM120f provider and the package-local CUTLASS module. The optional `flashinfer-cubin` wheel is absent from the tested stack.
+
+Run `scripts/pennyroyal/flashinfer/install.py --check` with the environment’s Python after packaging to verify the installed family and local module.
 
 If you use NVMe PLE, also refresh the [isolated reader](#optional-nvme-ple-reader)
 for the new source version. The prepared PLE overlay can be reused.
@@ -219,36 +162,21 @@ The recorded `nixl-cu13==1.4.0` wheel SHA-256 was
 
 ## Reference and measured checkpoints
 
-Weights are distributed separately. Download the reference targets and the
-Flash-Next or 27B draft as needed:
+The native NEXTN head is part of the target checkpoint. Download **one** Flash-Next model and point `TARGET_MODEL` at its directory.
+
+The December 3 qualification used the [OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4).
 
 ```bash
-hf download RadixArk/Qwen3.8-Flash-Next-NVFP4 \
-  --revision 7b719225242aacd3dbd3f9407468c2ee9a9d2594 \
-  --local-dir /path/to/flash-next
-
-hf download incoai/Qwen3.8-Flash-Next-DFlash2 \
-  --local-dir /path/to/flash-next-draft
-
-hf download Qwen/Qwen3.8-27B-FP8 \
-  --local-dir /path/to/qwen38-27b-target
-
-hf download incoai/Qwen3.8-27B-DFlash2 \
-  --revision adde41d8fde3a75dc905a7df0bd5088d2a44b5a1 \
-  --local-dir /path/to/qwen38-27b-draft
+hf download jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4 --revision f24d2b68ff2814f24455ae86717be276619b5664 --local-dir /path/to/flash-next
 ```
 
-The 27B performance and reasoning tests used this public
-alternative target:
+The recipes also support the [RadixArk reference checkpoint](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4).
 
 ```bash
-hf download orcarouter/Qwen3.8-27B-Uncensored-FP8 \
-  --revision 9228df5c6c9c509e1019f83b4e085cf643118bac \
-  --local-dir /path/to/qwen38-27b-alternative-target
+hf download RadixArk/Qwen3.8-Flash-Next-NVFP4 --revision 7b719225242aacd3dbd3f9407468c2ee9a9d2594 --local-dir /path/to/flash-next
 ```
 
-The orcarouter checkpoint is an uncensored/abliterated derivative.
-Review each model card and license.
+Check the model card and license for your chosen weights. The [3.1.7 checkpoint list](https://github.com/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-v3.1.7/BUILD.md#reference-and-measured-checkpoints) retains download details for legacy recipes.
 
 ## Optional NVMe PLE reader
 
@@ -268,23 +196,11 @@ The reader installs under `.ple-nvme` by default and does not alter the main
 environment. It requires Rust/Cargo and `uv`; build tools may download
 dependencies. The prepared overlay requires approximately 48 GiB plus
 filesystem overhead and retains links to the original immutable checkpoint.
-The installer preserves existing reader directories. When upgrading from
-v2.5.0, install the reader from this checkout into a new location and use it
-for launch:
-
-```bash
-export PENNY_PLE_PLUGIN_DIR="$PWD/.ple-nvme-v251"
-PYTHON="$PWD/.venv/bin/python" bash tools/ple_nvme/install.sh
-```
-
-The reader checks Pennyroyal's source signatures, which changed with the QSA
-fix. The prepared overlay and table format are unchanged; reuse the existing
-overlay when its normal integrity checks pass. Container images already
-include the matching reader.
+When replacing a reader, set `PENNY_PLE_PLUGIN_DIR` to an unused directory before running the installer and use that path at launch. The prepared overlay can be reused when its integrity checks pass. The container includes its matching reader.
 
 See [NVME-PLE.md](NVME-PLE.md) for overrides, launch variables, integrity
 checks, upstream license/NOTICE credit and the measured memory/performance
-tradeoff. Online FP8 needs no separate package; it is a runtime opt-in described
+tradeoff. Online FP8 needs no separate package; it is automatic on eligible SM120 launches, as described
 in [FP8.md](FP8.md).
 
 ## Build verification
@@ -333,60 +249,22 @@ are recorded in [CHANGES.md](CHANGES.md).
 | FlashInfer | `0.7.5.post1`, plus the accepted SM120 source below |
 | NIXL | `1.4.0` |
 | `sglang-kernel` | `0.4.6.post1` |
-| FastSafetensors (accepted loader) | `0.5.0` (cp312 manylinux_2_27/_2_28, x86_64) |
+| FastSafetensors / CuTe DSL | `0.5.0` / `4.8.0` |
 | Triton / XGrammar | `3.7.1` / `0.2.1` |
 
 These are the versions used for the release. A fresh native install can
 resolve newer versions of unpinned packages. Use the release container for
 the packaged environment.
 
-The qualified capture (2026-12-03) is the accepted 3.2 source (`8e3106c3`) imported
-ahead of a Python 3.12.13 environment at
-`/opt/sglang/candidates/megamoe-3.2-20261202/venv` with the FastSafetensors overlay
-from `/opt/sglang/candidates/startup-3.2-fastsafetensors-20261202/packages`; 232
-native distributions. The editable metadata there reads
-`0.5.24.dev641+g87c35c28e`, an earlier editable origin, recorded as provenance only
-— the image derives its own checkout version under the published
-`0.5.19+g<image revision>` convention, which is separate from the Penny Royal 3.2.0
-user version and from that stale native string.
+The December 3 baseline captured 232 native distributions on Python 3.12.13 with source `8e3106c31d12` and FastSafetensors 0.5.0. The editable package metadata still named its earlier checkout. The image records its own build revision and reports Penny Royal 3.2.0. [Release record](release-3.2.json)
 
 <a id="operator-tuning"></a>
 
-### Operator tuning and the wide verify levers
+### Operator tuning and wide verification
 
-The maintained launchers select the four wide/grouped verify levers
-(`QWEN_J_WIDE_FP8LIN`, `QWEN_EP_HC_WIDE`, `QWEN_I_WIDE_LMHEAD`,
-`QWEN_A_MQA_DEC_GRP`) at the qualified value of `1` on the supported TP1 launch, and
-leave them unset on any topology 3.2 has not confirmed, where the runtime keeps its
-untouched-shape fallback. Export any of them before launch to opt a single lever out
-(`=0`) or to force it on at another topology; the launcher never overwrites a value
-the operator already set. The same applies to the two further switches below.
+On TP1 the Flash-Next recipes enable `QWEN_J_WIDE_FP8LIN`, `QWEN_EP_HC_WIDE`, `QWEN_I_WIDE_LMHEAD`, and `QWEN_A_MQA_DEC_GRP`. They control dense projections, HyperConnection mix, the output head, and grouped QSA index scoring. The launcher respects explicit overrides and leaves the four switches unset by default on other topologies.
 
-Where to set them matters, because the launch routes differ:
-
-* Native `./run-penny`: a plain `export VAR=...` (or an inline `VAR=... ./run-penny`)
-  in the shell that starts the recipe is handed to the server as-is.
-* Container (`docker/pennyroyal/run.sh` or Compose): a value exported only in your
-  host shell is NOT picked up on its own — those routes forward the settings they
-  know about, not the whole environment. Set these where the container launch reads
-  them: as container environment (a `-e VAR=...` / compose `environment:` entry that
-  the route passes to the running image), or written into the mounted startup file
-  the image execs, the same way it carries `NIXL` or `PENNY_MTP_POLICY`.
-
-Reported throughput and the configuration behind it. The Flash-Next numbers taken
-during this qualification also ran with `SGLANG_TRITON_PDL=1` and
-`SGLANG_ADAPTIVE_TARGET_AUTOTUNE=1`, both default-off in the runtime and deliberately
-not made public launcher defaults. They are equally operator settings and follow the
-same routing rules as the levers above.
-
-Keep that measured setup apart from the public defaults, which are unchanged: the
-tiered width policy, TP1, `medium` default reasoning and the KV pool sized from
-profiled memory. The reported numbers came from a deliberately different configuration
-— the adaptive width policy, `xhigh` reasoning and C6 candidates on a fixed 32 GB
-host-RAM HiCache tier; a later local selection raised that to 37 GB, of which 4 GB was
-extra host Mamba, so it sits outside the earlier 32 GB budget rather than within it. A
-launch on the shipping defaults will not reproduce these numbers, and they are not a
-claim of parity across a different recipe or with these switches off.
+The December 3 run also set `SGLANG_TRITON_PDL=1` and `SGLANG_ADAPTIVE_TARGET_AUTOTUNE=1`. Both default off. For native execution export an override before launching. For a container, set it in the mounted startup file or explicitly pass it in the container environment. [Backend guide](BACKENDS.md) · [Measurement settings](RESULTS.md#penny-royal-32-december-3-2026)
 
 <a id="dependency-baseline"></a>
 
@@ -399,16 +277,9 @@ build tag, classified as a runtime dependency, a build tool, a native-only
 development tool the image excludes, a source build (`nixl`, from the pinned POSIX
 commit below), the editable checkout -- checked against the revision it is built
 from, never against the stale metadata of another checkout -- or the exact version
-of an image-only addition (`types-PyYAML`). The Flash-Next launchers load the
-checkpoint with FastSafetensors, the accepted loader, so it is a runtime pin here
-(host-staged in the qualification; declared for the supported platform in
-`python/pyproject.toml` so a native install gets it without a manual step). The
-optional `flashinfer-cubin` wheel is gone from the accepted set: the SM12x target
-runs CuTe kernels and the NEXTN draft uses the SM120f provider plus the
-package-local AOT, so nothing loads that wheel's trtllm-gen payload; `install.py`
-still prunes and checks it when an environment installs it. Excluding a tool is a
-claim that nothing installed asks for it: `pyelftools` looks like a development tool
-and ships, because the retained Humming wheel requires it unconditionally.
+of an image-only addition (`types-PyYAML`). FastSafetensors is a runtime pin. The optional `flashinfer-cubin` wheel is absent from the baseline. The packaging gate checks its version and prunes it when installed. Excluding a tool is a claim that nothing
+installed asks for it: `pyelftools` looks like a development tool and ships, because
+the retained Humming wheel requires it unconditionally.
 
 `scripts/pennyroyal/dependency_parity.py` turns that list into the frozen install:
 `requirements` prints arbitrary-equality (`===`) pins, grouped by the one index that

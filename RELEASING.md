@@ -11,12 +11,17 @@ qualification or reverse John's decision to reuse the 27B checks for 3.0.
 
 ## Validation
 
-- [ ] 27B: full reasoning, tool, long-context and media suites completed.
-- [ ] 27B: prefill/decode speed and time to first token recorded.
-- [ ] 27B: cache restore checked, including correct answers and actual cache reuse.
-- [ ] Flash-Next: full reasoning, tool, long-context and media suites completed.
-- [ ] Flash-Next: prefill/decode speed and time to first token recorded.
-- [ ] Flash-Next: cache restore checked, including correct answers and actual cache reuse.
+Validate the currently maintained profile(s); as of 3.2 that is Flash-Next
+native NEXTN MTP. Coverage is proportionate to the behaviour a change actually
+affects: a reclassification or label-only change to a deprecated profile (27B,
+both DFlash2 paths) does not trigger a full legacy requalification — carry its
+last dated qualification forward and re-run only if this release changes that
+profile's launch path.
+
+- [ ] Maintained profile (Flash-Next native NEXTN MTP): full reasoning, tool, long-context and media suites completed.
+- [ ] Maintained profile: prefill/decode speed and time to first token recorded.
+- [ ] Maintained profile: cache restore checked, including correct answers and actual cache reuse.
+- [ ] Proportionate coverage for behaviour this release changes; a deprecated profile is re-run only when its launch path changed, otherwise its prior dated result is referenced, not reopened.
 - [ ] New fixes have focused regression checks and completed review.
 - [ ] Results identify the tested source, model and settings. Reused results remain dated; failures are resolved or explicitly discussed.
 
@@ -25,7 +30,7 @@ qualification or reverse John's decision to reuse the 27B checks for 3.0.
 - [ ] Beta configurator updated for every accepted user-facing change, including defaults, supported combinations and generated startup settings. Record the checked revision on the release item.
 - [ ] Every new user setting appears where needed: native instructions, host container startup files, environment examples and configurator.
 - [ ] Configurator saves, reloads and passes settings to the launched process.
-- [ ] Defaults agree across native launchers, container startup files and generated configurations; 3.1 selects the native-MTP Flash-Next profile with FR-Spec by default, keeps the optional DFlash2 profile's fixed width routing (block 6 at one request, block 4 at two or more) with FlashInfer verification of accepted draft tokens, FR-Spec retained, automatic KV pool sizing, and the native-MTP recipes maintained without a new public optimization toggle.
+- [ ] Defaults agree across native launchers, container startup files and generated configurations; 3.2 selects the native-MTP Flash-Next profile with FR-Spec by default, sizes the KV pool automatically, keeps the tiered width policy as the public default on the native-MTP recipes without a new public optimization toggle, and deprecates the 27B and DFlash2 profiles (their fixed-width routing and FlashInfer verification stay in the recipes, but they take no new tuning).
 - [ ] The narrowed GPU build is integrated: RTX PRO 6000 Blackwell inference at TP1/TP2, with Ampere/Ada retained for sidecar image processing. Record actual image identity and size; do not invent a size reduction.
 - [ ] Fresh-install and upgrade instructions fetch the correct files, including setup updates made after a runtime release.
 - [ ] Version references, image defaults and compatibility hashes are updated.
@@ -41,7 +46,7 @@ qualification or reverse John's decision to reuse the 27B checks for 3.0.
 - [ ] README and affected documentation updated for the final included features, settings and measured results. Record the checked revision on the release item.
 - [ ] Human-readable wording; no defensive qualification boilerplate.
 - [ ] Search terms, descriptive headings and canonical links preserved.
-- [ ] Current results shown for both models; older results linked as history.
+- [ ] Current results shown for the maintained profile; deprecated-profile and earlier results linked as dated history.
 - [ ] `llms.txt` and machine-readable release notes updated.
 - [ ] Penny Royal name, approved logo assets and light/dark presentation are consistent.
 - [ ] Native SGLang mean/peak measurements follow `RESULTS.md`; client wall-time rates stay separately labelled.
@@ -62,10 +67,14 @@ qualification or reverse John's decision to reuse the 27B checks for 3.0.
 
 ## Publication
 
-When the container build or packaging changes, build the candidate image and
-boot it for a quick generation/tool check before publishing the release. Reuse
-the completed runtime qualification, and promote the checked image digest
-without rebuilding it.
+For substantial changes to the loader, GPU build stack, dependencies or
+Dockerfile, build the candidate locally from the exact source and recipe first.
+Verify package parity and run generation and tool calls on the maintained
+profile on the target hardware. Then build that source and recipe in GitHub
+Actions and verify the hosted image and digest before publication. For minor
+packaging changes, build and smoke-test the candidate image. Record any agreed
+exception and its scope and date on the release item. Reuse accepted runtime
+qualification and promote the verified digest without rebuilding.
 
 - [ ] README/documentation and configurator gates above are both complete for this candidate; a runtime test pass does not complete these gates.
 - [ ] John approves the final release notes and publication.
@@ -80,7 +89,8 @@ without rebuilding it.
 Do this immediately after validation, before returning the service to normal use.
 
 - [ ] Bring the normal native checkout to the published main branch and install from it. Use stable environment and launcher paths; no live dependency on candidate or investigation directories. Keep private diagnostics explicitly separate from published defaults.
-- [ ] Restore Flash-Next with the agreed settings and local diagnostics left off, the operator's current decision; a private diagnostic overlay stays separate and is not restored.
-- [ ] Confirm API readiness and the diagnostic state the operator selected, off for this release; a launcher flag alone is insufficient.
+- [ ] Publishing a new version does not by itself change the running/selected native service; the operator relaunches to adopt it. Bring the normal native checkout to the published main branch and install from it, using stable environment and launcher paths with no live dependency on candidate or investigation directories.
+- [ ] Publish with stall diagnostics off — the public default — and keep any loaded local diagnostic profile as a separate operator preference (it may be on), not a public default and not baked into the published settings.
+- [ ] When the operator does relaunch, confirm API readiness and the operator's chosen diagnostic state for that launch; a launcher flag alone is insufficient.
 - [ ] Retire completed local release worktrees, candidate environments and temporary build artifacts after checking live references and uncommitted work. Preserve ongoing investigations and deliberate qualification results; name any cleanup still pending.
 - [ ] Report publication/build status and any remaining work.

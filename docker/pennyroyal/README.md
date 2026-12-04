@@ -17,8 +17,8 @@ Your host
   config/
     start-flash-next-frspec.sh   model and SGLang startup settings (default)
     start-flash-next.sh    native-MTP startup settings without FR-Spec
-    start-flash-next-dflash2.sh  optional Flash-Next DFlash2 + draft startup settings (FlashInfer verify)
-    start-27b-dflash2.sh   alternative 27B + draft startup settings
+    start-flash-next-dflash2.sh  legacy Flash-Next + DFlash2 settings
+    start-27b-dflash2.sh   legacy 27B + draft settings
     nixl-posix.toml / nixl-posix-frspec.toml   disk-cache settings
   model files             mounted read-only at /models
   compiler/runtime cache  mounted writable at /cache
@@ -52,11 +52,10 @@ is copied out of the image and no image rebuild is needed.
 
 ## Get the launch files
 
-Download the launch files for the published image. Use the same release for
-`RELEASE_REF` and the image tag. [3.1.7 release record](../../release-3.1.7.json)
+Use the launch files from the same release as the image. These commands download the Penny Royal 3.2.0 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.2.md)
 
 ```bash
-RELEASE_REF='pennyroyal-v3.1.7'
+RELEASE_REF='pennyroyal-v3.2.0'
 BASE="https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
@@ -70,8 +69,8 @@ chmod +x run.sh
 The source files are also available here: [run.sh](launch/run.sh),
 [default native-MTP Flash-Next startup](launch/config/start-flash-next-frspec.sh),
 [non-FR native-MTP startup](launch/config/start-flash-next.sh),
-[optional Flash-Next DFlash2 startup](launch/config/start-flash-next-dflash2.sh),
-[27B startup](launch/config/start-27b-dflash2.sh), and
+[legacy Flash-Next DFlash2 startup](launch/config/start-flash-next-dflash2.sh),
+[legacy 27B startup](launch/config/start-27b-dflash2.sh), and
 [FR-Spec NIXL settings](launch/config/nixl-posix-frspec.toml).
 
 ## Edit your configuration
@@ -90,19 +89,15 @@ PLE placement and image preprocessing are in this startup file.
 
 | Profile | Startup file |
 |---|---|
-| Flash-Next, native NEXTN MTP with FR-Spec (default, qualified) | `config/start-flash-next-frspec.sh` |
-| Flash-Next without FR-Spec | `config/start-flash-next.sh` |
-| Flash-Next with DFlash2 + FR-Spec + FlashInfer verify (optional, **experimental / alpha**) | `config/start-flash-next-dflash2.sh` |
-| 27B FP8 with DFlash2 (established and qualified) | `config/start-27b-dflash2.sh` |
+| Flash-Next, native NEXTN MTP with FR-Spec (default, maintained) | `config/start-flash-next-frspec.sh` |
+| Flash-Next without FR-Spec (maintained) | `config/start-flash-next.sh` |
+| Flash-Next with DFlash2 + FR-Spec + FlashInfer verify (deprecated) | `config/start-flash-next-dflash2.sh` |
+| 27B FP8 with DFlash2 (deprecated) | `config/start-27b-dflash2.sh` |
 
-The native-MTP profiles are the maintained default with their existing
-recipes, and 27B with its DFlash2 draft is the established, qualified 27B path.
-The Flash-Next DFlash2 profile is **experimental / alpha** but supported and
-fully available for experimentation (see
-[DFlash2 maturity](../../README.md#dflash2-maturity)). Either DFlash2 startup
-file also needs the draft checkpoint mounted, and the draft's host cache sits
-**on top of** the HiCache figure in the startup file. An explicitly saved
-profile choice is always preserved.
+The supported model is Flash-Next with its native NEXTN head. `next` is the default. The legacy launch files and saved IDs remain available. Their most recent serving tests predate 3.2. [Legacy profiles](../../CONFIGURATION.md#legacy-profiles)
+
+Either DFlash2 startup file also needs the draft checkpoint mounted, and the
+draft's host cache sits **on top of** the HiCache figure in the startup file.
 
 For TP2, `TP_SIZE` does not grant GPU access: expose both RTX PRO 6000 GPUs
 (`device_ids: ["0", "1"]` in the Compose device reservation, `--gpu 0,1` in
@@ -157,15 +152,14 @@ requested there by name instead of ignoring it.
 
 ## Start and verify
 
-Run from your launch-file folder, using the image tag from the release.
-The default startup is the maintained native-MTP profile, which needs only
-the target checkpoint; add `--startup config/start-flash-next-dflash2.sh`
-for the optional DFlash2 profile, which also needs its draft checkpoint:
+From your launch folder, start the tested image with the default Flash-Next FR-Spec recipe. It needs only the target checkpoint.
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7'
+IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0'
 ./run.sh --image "$IMAGE"
 ```
+
+Compose accepts the same reference in its `PENNYROYAL_IMAGE` setting. To pin the image by digest, use `ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:ed9014de1bed79554b58a1309557b68343340f0079a5f61354b31e7962457281`. [Image verification](../../release-3.2.json)
 
 The script runs `docker run` in the foreground and shows the server logs.
 Docker pulls the image if needed. Wait for API readiness, then check it from
@@ -229,8 +223,7 @@ above are the normal setup path.
 <a id="get-the-compose-files"></a>
 
 Existing Compose deployments can continue to use their own configuration.
-For 3.1, the documented setup is the ordinary `run.sh` and host startup files
-above.
+New installations can use the `run.sh` and host startup files above.
 
 <!-- Compatibility anchors for earlier versions of this guide. -->
 <a id="check-the-image-and-run-commands"></a>
