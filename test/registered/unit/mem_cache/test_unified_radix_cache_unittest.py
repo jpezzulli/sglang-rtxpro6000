@@ -5177,8 +5177,8 @@ class UnifiedRadixCacheSuite:
         )
         self._apply_match_to_req(req, match)
 
-        # Simulate a request without its own mamba slot so load-back allocates one
-        # (that allocation is what a called-off load-back must free + not publish).
+        # Simulate a request without its own mamba slot so load-back allocates one;
+        # a called-off load-back frees it and keeps the anchor's state staged to copy from.
         req.mamba_pool_idx = None
         avail_before = req_to_token_pool.mamba_allocator.available_size()
         new_indices, new_node = cache.init_load_back(
@@ -5197,13 +5197,25 @@ class UnifiedRadixCacheSuite:
         )
         self.assertIsNone(leaf.component_data[ComponentType.FULL].value)
         self.assertIsNone(leaf.component_data[ComponentType.MAMBA].value)
-        # A failed load-back must roll back the pre-allocated mamba slot.
-        self.assertIsNone(req.mamba_pool_idx)
-        self.assertEqual(
-            req_to_token_pool.mamba_allocator.available_size(), avail_before
+        self._assert_refusal_extends_from_anchor(
+            req, cache, cache.resolve_node_handle(new_node), avail_before
         )
 
-    def test_scheduler_hicache_load_back_rolls_back_mamba_on_load_failure(self):
+    def _assert_refusal_extends_from_anchor(self, req, cache, anchor, avail_before):
+        # A refused load-back at a device anchor that carries a mamba state frees the
+        # slot prepare allocated (alloc_for_extend re-allocates the copy target on the next
+        # admission) but keeps the anchor's state staged as the deferred copy source, so the
+        # reused KV prefix is never paired with a cleared or wrong-prefix state.
+        anchor_state = anchor.component_data[ComponentType.MAMBA].value
+        self.assertIsNotNone(anchor_state)
+        self.assertIsNone(req.mamba_pool_idx)
+        self.assertTrue(torch.equal(req.mamba_cow_src_index, anchor_state))
+        self.assertFalse(req.mamba_needs_clear)
+        self.assertEqual(
+            cache.req_to_token_pool.mamba_allocator.available_size(), avail_before
+        )
+
+    def test_scheduler_hicache_load_back_load_failure_copies_anchor_state(self):
         if not self.cfg.has_mamba or self.cfg.has_swa or self.cfg.page_size != 1:
             self.skipTest("requires page_size=1 Full+Mamba")
         cache, allocator, req_to_token_pool = self._build_hicache_fixture()
@@ -5225,9 +5237,10 @@ class UnifiedRadixCacheSuite:
         # Simulate a request without its own mamba slot so load-back allocates one.
         req.mamba_pool_idx = None
         avail_before = req_to_token_pool.mamba_allocator.available_size()
-        # H->D load fails after the mamba slot is pre-allocated -> must free it.
+        # H->D load fails after the mamba slot is pre-allocated -> the request frees that
+        # slot and keeps its device anchor's state staged to copy from on the next pass.
         with mock.patch.object(cache.cache_controller, "load", return_value=None):
-            new_indices, _ = cache.init_load_back(
+            new_indices, new_node = cache.init_load_back(
                 InitLoadBackParams(
                     best_match_node=req.best_match_node,
                     host_hit_length=req.host_hit_length,
@@ -5237,12 +5250,11 @@ class UnifiedRadixCacheSuite:
             )
 
         self.assertEqual(len(new_indices), 0)
-        self.assertIsNone(req.mamba_pool_idx)
-        self.assertEqual(
-            req_to_token_pool.mamba_allocator.available_size(), avail_before
+        self._assert_refusal_extends_from_anchor(
+            req, cache, cache.resolve_node_handle(new_node), avail_before
         )
 
-    def test_scheduler_hicache_load_back_rolls_back_mamba_on_capacity_failure(self):
+    def test_scheduler_hicache_load_back_capacity_failure_copies_anchor_state(self):
         if not self.cfg.has_mamba or self.cfg.has_swa or self.cfg.page_size != 1:
             self.skipTest("requires page_size=1 Full+Mamba")
         cache, allocator, req_to_token_pool = self._build_hicache_fixture()
@@ -5265,16 +5277,17 @@ class UnifiedRadixCacheSuite:
         req.mamba_pool_idx = None
         avail_before = req_to_token_pool.mamba_allocator.available_size()
         # No device room and eviction frees nothing -> load-back bails after the
-        # mamba pre-alloc, which must still be freed.
+        # mamba pre-alloc; the request frees that slot and keeps its device anchor's
+        # state staged to copy from on the next pass.
         with (
             mock.patch.object(
                 cache.token_to_kv_pool_allocator, "available_size", return_value=0
             ),
             mock.patch.object(
-                cache, "evict", return_value=mock.Mock(num_tokens_evicted=0)
+                cache, "evict_for_alloc", return_value=mock.Mock(num_tokens_evicted=0)
             ),
         ):
-            new_indices, _ = cache.init_load_back(
+            new_indices, new_node = cache.init_load_back(
                 InitLoadBackParams(
                     best_match_node=req.best_match_node,
                     host_hit_length=req.host_hit_length,
@@ -5284,9 +5297,8 @@ class UnifiedRadixCacheSuite:
             )
 
         self.assertEqual(len(new_indices), 0)
-        self.assertIsNone(req.mamba_pool_idx)
-        self.assertEqual(
-            req_to_token_pool.mamba_allocator.available_size(), avail_before
+        self._assert_refusal_extends_from_anchor(
+            req, cache, cache.resolve_node_handle(new_node), avail_before
         )
 
     def test_load_back_abort_frees_unpublished_mamba_slot(self):
@@ -5307,6 +5319,8 @@ class UnifiedRadixCacheSuite:
         req = self._make_req(req_to_token_pool)
         req_to_token_pool.mamba_allocator.free(req.mamba_pool_idx.unsqueeze(0))
         req.mamba_pool_idx = None
+        # Anchored at the root: no device state to extend from.
+        req.last_node = cache.root_node_handle()
         mamba_avail = req_to_token_pool.mamba_allocator.available_size()
 
         # Impossible quota -> load_back aborts after building the transfers.
@@ -5315,6 +5329,7 @@ class UnifiedRadixCacheSuite:
         self.assertFalse(loaded)
         # the aborted call must return its slot and not leave req pointing at it
         self.assertIsNone(req.mamba_pool_idx)
+        self.assertIsNone(req.mamba_cow_src_index)
         self.assertEqual(
             req_to_token_pool.mamba_allocator.available_size(), mamba_avail
         )
@@ -5336,6 +5351,7 @@ class UnifiedRadixCacheSuite:
         req = self._make_req(req_to_token_pool)
         req_to_token_pool.mamba_allocator.free(req.mamba_pool_idx.unsqueeze(0))
         req.mamba_pool_idx = None
+        req.last_node = cache.root_node_handle()
         mamba_avail = req_to_token_pool.mamba_allocator.available_size()
 
         # cache_controller.load() failing (device alloc / transfer resolution)
@@ -5345,6 +5361,7 @@ class UnifiedRadixCacheSuite:
 
         self.assertFalse(loaded)
         self.assertIsNone(req.mamba_pool_idx)
+        self.assertIsNone(req.mamba_cow_src_index)
         self.assertEqual(
             req_to_token_pool.mamba_allocator.available_size(), mamba_avail
         )
@@ -5367,12 +5384,54 @@ class UnifiedRadixCacheSuite:
         req = self._make_req(req_to_token_pool)
         preexisting_slot = req.mamba_pool_idx
         self.assertIsNotNone(preexisting_slot)
+        # A root anchor with a source staged by an earlier pass: the refusal must reset
+        # both, so the held slot restarts from the empty state the root prefix needs.
+        req.last_node = cache.root_node_handle()
+        req.mamba_needs_clear = False
+        req.mamba_cow_src_index = chain[-2].component_data[ComponentType.MAMBA].value
+        self.assertIsNotNone(req.mamba_cow_src_index)
         mamba_avail = req_to_token_pool.mamba_allocator.available_size()
 
         loaded = cache.load_back(leaf.id, mem_quota=-(10**9), req=req)
 
         self.assertFalse(loaded)
         self.assertIs(req.mamba_pool_idx, preexisting_slot)
+        self.assertIsNone(req.mamba_cow_src_index)
+        self.assertTrue(req.mamba_needs_clear)
+        self.assertEqual(
+            req_to_token_pool.mamba_allocator.available_size(), mamba_avail
+        )
+        self._release_ongoing_load_back_locks(cache)
+
+    def test_load_back_refusal_held_slot_copies_anchor_state(self):
+        """#180: a refused restore of a deeper host-only Mamba checkpoint must not leave
+        the request holding KV for one prefix while its state describes another."""
+        if not self.cfg.has_mamba or self.cfg.has_swa or self.cfg.page_size != 1:
+            self.skipTest("requires page_size=1 Full+Mamba")
+        cache, allocator, req_to_token_pool = self._build_hicache_fixture()
+        chain = self._build_chain_pages(cache, allocator, req_to_token_pool, 3)
+        if len(chain) < 3:
+            self.skipTest("chain too short")
+        leaf, anchor = chain[-1], chain[-2]
+
+        self._backup_node(cache, leaf)
+        cache.evict(EvictParams(num_tokens=len(leaf.key)))
+        anchor_state = anchor.component_data[ComponentType.MAMBA].value
+        self.assertIsNotNone(anchor_state)
+
+        # The request keeps the slot it holds and copies the anchor's state into it.
+        req = self._make_req(req_to_token_pool)
+        req.last_node = anchor.id
+        req.mamba_needs_clear = True
+        preexisting_slot = req.mamba_pool_idx
+        mamba_avail = req_to_token_pool.mamba_allocator.available_size()
+
+        loaded = cache.load_back(leaf.id, mem_quota=-(10**9), req=req)
+
+        self.assertFalse(loaded)
+        self.assertIs(req.mamba_pool_idx, preexisting_slot)
+        self.assertTrue(torch.equal(req.mamba_cow_src_index, anchor_state))
+        self.assertFalse(req.mamba_needs_clear)
         self.assertEqual(
             req_to_token_pool.mamba_allocator.available_size(), mamba_avail
         )
