@@ -2935,6 +2935,14 @@ def _speculative_moe_runner_default(view: Any) -> dict:
     target-model backend. Invoked at the head of the speculative-decoding
     hook, after the MoE kernel chain has resolved."""
     if view.speculative_moe_runner_backend is None:
+        if view.moe_runner_backend == "flashinfer_sm12x_nvfp4":
+            # The NVFP4-only backend has no weights for the unquantized BF16 draft
+            # of a Flash-Next target, and that draft's experts run through the
+            # CUTLASS bf16 fused func today, so the draft keeps exactly that kernel
+            # instead of inheriting a backend it cannot use. An explicit
+            # --speculative-moe-runner-backend still wins, as it does for every
+            # other target backend.
+            return {"speculative_moe_runner_backend": "flashinfer_cutlass"}
         return {"speculative_moe_runner_backend": view.moe_runner_backend}
     return {}
 

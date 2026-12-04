@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import regex as re
 import torch
@@ -2225,6 +2225,111 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         return get_moe_runner_backend().is_flashinfer_cutedsl()
 
+    @property
+    def enable_flashinfer_sm12x_nvfp4_moe(self) -> bool:
+        """Whether *this* layer was built on the SM12x NVFP4 runner.
+
+        Read from the backend ``create_moe_runner`` resolved for this layer, not
+        from the ambient selection. Adaptive NEXTN registers extra target graph
+        states inside the draft MoE backend context (eagle_worker_v2's
+        init_cuda_graphs -> adaptive_controller.init_states), and those states
+        capture *target* forwards: there the ambient backend is the draft's BF16
+        choice while this layer's weights, scales and runner are the target's.
+        Routing on the ambient value would hand the CUTLASS branch weights it was
+        never repacked into and a w13_blockscale_swizzled this path leaves unset.
+        """
+        backend = getattr(self, "_moe_runner_backend", None)
+        if backend is None:
+            from sglang.srt.layers.moe import get_moe_runner_backend
+
+            backend = get_moe_runner_backend()
+        return backend.is_flashinfer_sm12x_nvfp4()
+
+    def rejects_filtered_weight_update(
+        self, layer: torch.nn.Module, op: str
+    ) -> Optional[str]:
+        """Why a filtered in-place update cannot be replayed onto this layer.
+
+        ``update_weights_from_disk(weight_name_filter=...)`` filters the incoming
+        iterator but still runs ``process_weights_after_loading`` for every layer,
+        so the hook sees whatever the *previous* load left behind.  The CUTLASS
+        path re-derives its swizzled scales from the raw loaded scales, so an
+        untouched expert tensor re-derives to the same thing; this backend has no
+        raw copy to re-derive from -- the registered parameters themselves hold
+        the packed [Gate, Up] order and the swizzled block scales, because a
+        second resident expert set is exactly what this path avoids.  A filter
+        that omits an expert tensor would therefore re-swap and re-swizzle packed
+        bytes, and one that covers only some experts would write raw checkpoint
+        coordinates into packed storage.  A complete (unfiltered) reload of a raw
+        checkpoint stays supported and keeps the same pointers.
+        """
+        if getattr(layer, "_sm12x_nvfp4_quant_info", None) is None:
+            return None
+        return (
+            f"{op} with a weight_name_filter is not supported for a MoE layer on "
+            "moe_runner_backend=flashinfer_sm12x_nvfp4: its registered expert "
+            "parameters hold the packed layout this kernel reads in place, so a "
+            "filtered iterator cannot be replayed against them. Call it without a "
+            "filter, or select --moe-runner-backend flashinfer_cutlass, whose "
+            "postprocess re-derives from the raw loaded scales."
+        )
+
+    # Names inside a FusedMoE module that are not expert weights: the router and
+    # its correction bias, which a hot expert-location update legitimately rewrites
+    # and which this backend stores exactly as the loader wrote them.
+    _UNPACKED_EXPERT_MODULE_NAMES = (
+        "gate.weight",
+        "gate.e_score_correction_bias",
+        "e_score_correction_bias",
+        "correction_bias",
+    )
+
+    def rejects_direct_weight_update(
+        self, layer: torch.nn.Module, op: str, names: Sequence[str]
+    ) -> Optional[str]:
+        """Why a raw tensor/distributed update cannot touch these packed experts.
+
+        ``names`` are the writes this call would make, already attributed to this
+        layer as the model's own loader would name them (decoder alias resolved).
+        The FusedMoE weight mapping routes every one of them into a packed expert
+        parameter: ``experts.{i}.gate_proj.*`` / ``up_proj.*`` / ``down_proj.*``,
+        the fused ``experts.gate_up_proj`` / ``experts.down_proj`` form, and the
+        quantized checkpoints' ``.weight_scale`` / ``.weight_scale_2`` /
+        ``.input_scale`` siblings, all of which ``_load_w13`` and the scale loaders
+        place by the incumbent half order (``load_up_proj_weight_first`` puts the
+        gate in the *second* half) and write unswizzled. An update path that
+        performs no postprocess afterwards therefore lands a mixed layout on
+        storage that is already [Gate, Up], and this layer has no raw copy to
+        recover from -- its registered parameters *are* the kernel's view. Rather
+        than re-implement the loader's mapping here, anything inside the experts
+        module that is not plainly the router is refused, which also covers an
+        opaque expert name this runtime cannot predict. Same rule as
+        :meth:`rejects_filtered_weight_update`, applied where the writes are named
+        instead of filtered.
+        """
+        if getattr(layer, "_sm12x_nvfp4_quant_info", None) is None:
+            return None
+        offenders = sorted(
+            name
+            for name in names
+            if not any(
+                name.endswith(unpacked)
+                for unpacked in self._UNPACKED_EXPERT_MODULE_NAMES
+            )
+        )
+        if not offenders:
+            return None
+        shown = offenders[:4]
+        return (
+            f"{op} cannot write {len(offenders)} expert parameter(s) of a MoE layer "
+            f"on moe_runner_backend=flashinfer_sm12x_nvfp4 (for example {shown}): it "
+            "carries checkpoint-shaped values and no postprocess follows, and this "
+            "layer's packed [Gate, Up] weights, swizzled block scales and derived "
+            "global scales are its only copy. Use update_weights_from_disk without a "
+            "filter, which reloads the raw checkpoint and postprocesses it, or "
+            "select --moe-runner-backend flashinfer_cutlass."
+        )
+
     # ----- CuteDSL v1 vs v2 path helpers -----
     #
     # "v1": cutedsl + deepep low-latency.
@@ -2331,7 +2436,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # TRTLLM replaces blockscale_swizzled with an alias to weight_scale
         # during process_weights_after_loading, so skip the expensive
         # swizzle+allocate here to avoid GPU memory fragmentation
-        if self.enable_flashinfer_trtllm_moe:
+        # The SM12x NVFP4 runner swizzles the scales itself, from the linear
+        # layout, so it must not pay for a swizzle that is then thrown away.
+        if self.enable_flashinfer_trtllm_moe or self.enable_flashinfer_sm12x_nvfp4_moe:
             layer.w13_blockscale_swizzled = None
         else:
             layer.w13_blockscale_swizzled = Parameter(
@@ -2351,7 +2458,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         layer.register_parameter("w2_weight_scale", w2_weight_scale)
 
-        if self.enable_flashinfer_trtllm_moe:
+        if self.enable_flashinfer_trtllm_moe or self.enable_flashinfer_sm12x_nvfp4_moe:
             layer.w2_blockscale_swizzled = None
         else:
             layer.w2_blockscale_swizzled = Parameter(
@@ -2427,7 +2534,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         if getattr(layer, "inference_moe_w13_interleaved", False) and not getattr(
             layer, "_w13_deinterleaved", False
         ):
-            up_first = self.enable_flashinfer_trtllm_moe
+            # Both of these want the resident W13 halves in [Up, Gate] order:
+            # the TRT-LLM kernel reads them that way directly, and the SM12x
+            # donor's own prepare_weights swaps [Up, Gate] -> [Gate, Up].
+            up_first = (
+                self.enable_flashinfer_trtllm_moe
+                or self.enable_flashinfer_sm12x_nvfp4_moe
+            )
             layer.w13_weight.data = deinterleave_w13(
                 layer.w13_weight.data, up_first=up_first
             )
@@ -2471,7 +2584,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             return
 
         # Calculate input scales based on strategy
-        if self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_trtllm_moe:
+        if (
+            self.enable_flashinfer_cutlass_moe
+            or self.enable_flashinfer_trtllm_moe
+            or self.enable_flashinfer_sm12x_nvfp4_moe
+        ):
+            # One scalar for all experts: the SM12x kernel takes exactly one
+            # activation global scale per GEMM, like the CUTLASS path.
             w13_input_scale = layer.w13_input_scale.max().to(torch.float32)
             w2_input_scale = layer.w2_input_scale.max().to(torch.float32)
         elif self.enable_flashinfer_cutedsl_moe:
@@ -2608,6 +2727,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             assert (
                 weight_scale.dtype == torch.float8_e4m3fn
             ), f"{name} Weight Blockscale must be represented as FP8-E4M3"
+
+        if self.enable_flashinfer_sm12x_nvfp4_moe:
+            self._prepare_sm12x_nvfp4_experts(layer)
+            return
 
         # Weight processing based on strategy
         if (
@@ -2749,12 +2872,86 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 if layer._cutedsl_wrapper is not None:
                     refresh_cutedsl_standard_scales_for_weight_update(layer)
 
+    def _prepare_sm12x_nvfp4_experts(self, layer: torch.nn.Module) -> None:
+        """Repack the loaded checkpoint tensors into the SM12x kernel's layout.
+
+        The kernel reads the view that ``SM12xNvfp4Config.prepare_weights``
+        builds (see this module's own docstring), and that helper publishes its
+        own allocations, so :meth:`Sm12xNvfp4Experts.prepare` writes the result
+        back into the layer's registered parameters and points the view at that
+        storage.  The registered tensors therefore keep their shapes and their
+        addresses -- which a captured graph and a weight reload both depend on --
+        while the layer holds no second copy of its experts.
+        """
+        from sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4 import (
+            FlashInferSm12xNvfp4MoeQuantInfo,
+            Sm12xNvfp4Experts,
+        )
+
+        config = layer.moe_runner_config
+        w13, w2 = layer.w13_weight, layer.w2_weight
+        hidden_size, intermediate_size = w13.shape[2] * 2, w2.shape[2] * 2
+        # The view carries one GEMM1 weight global scale, so a checkpoint that
+        # really does split the gate and up halves cannot be represented here at
+        # all: the two halves would need different dequant multipliers and the
+        # kernel has one slot. The Marlin path and the draft GEMV approximate
+        # that with the gate column; this backend refuses instead, because the
+        # approximation would silently change expert outputs.
+        scale_2 = layer.w13_weight_scale_2
+        if config.is_gated and scale_2.dim() == 2 and scale_2.shape[1] >= 2:
+            if not torch.equal(scale_2[:, 0], scale_2[:, 1]):
+                raise ValueError(
+                    "moe_runner_backend=flashinfer_sm12x_nvfp4 cannot represent "
+                    "this checkpoint: w1_weight_scale_2 and w3_weight_scale_2 "
+                    "differ, and the kernel takes one GEMM1 global scale per "
+                    "expert. Nothing approximates it here; "
+                    "--moe-runner-backend flashinfer_cutlass is the incumbent "
+                    "path for such checkpoints."
+                )
+            w13_weight_global_scale = scale_2[:, 0]
+        else:
+            w13_weight_global_scale = scale_2.reshape(scale_2.shape[0])
+
+        quant_info = getattr(layer, "_sm12x_nvfp4_quant_info", None)
+        if quant_info is None:
+            experts = Sm12xNvfp4Experts.build(
+                num_local_experts=layer.num_local_experts,
+                top_k=layer.top_k or config.top_k,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                runner_config=config,
+                device=w13.device,
+            )
+            quant_info = FlashInferSm12xNvfp4MoeQuantInfo(experts=experts)
+            layer._sm12x_nvfp4_quant_info = quant_info
+        # A reload re-enters here: reuse the runner, the pack and the view dict
+        # so the workspaces -- and the addresses any captured graph baked in --
+        # stay stable, exactly as the in-place reload the other FP4 backends do.
+        quant_info.experts.prepare(
+            w13_weight=w13,
+            w13_weight_scale=layer.w13_weight_scale,
+            w2_weight=w2,
+            w2_weight_scale=layer.w2_weight_scale,
+            w13_weight_global_scale=w13_weight_global_scale,
+            w2_weight_global_scale=layer.w2_weight_scale_2,
+            w13_input_scale_quant=layer.w13_input_scale_quant,
+            w2_input_scale_quant=layer.w2_input_scale_quant,
+            num_local_experts=layer.num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            runner_config=config,
+        )
+
     @property
     def load_up_proj_weight_first(self) -> bool:
-        # Load W13 as [Up, Gate] for FlashInfer CUTLASS and CuteDSL v2 kernels.
+        # Load W13 as [Up, Gate] for FlashInfer CUTLASS and CuteDSL v2 kernels,
+        # and for the SM12x NVFP4 path, which needs the *runner's* rows in
+        # [Gate, Up] and gets them by handing prepare_weights [Up, Gate].
         # The CuteDSL v1 (deepep) path uses [Gate, Up] -- do NOT flip.
         return self.moe_runner_config.is_gated and (
-            self.enable_flashinfer_cutlass_moe or self._is_cutedsl_v2_standard
+            self.enable_flashinfer_cutlass_moe
+            or self._is_cutedsl_v2_standard
+            or self.enable_flashinfer_sm12x_nvfp4_moe
         )
 
     def create_moe_runner(
@@ -2780,6 +2977,35 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         if moe_runner_backend.is_flashinfer_cutlass():
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
+
+        if moe_runner_backend.is_flashinfer_sm12x_nvfp4():
+            import sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4  # noqa: F401
+            from sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4 import (
+                sm12x_nvfp4_rejection_reason,
+            )
+            from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+            from sglang.srt.runtime_context import get_server_args
+
+            server_args = get_server_args()
+            reason = sm12x_nvfp4_rejection_reason(
+                compute_dtype=server_args.dtype,
+                concurrent_streams=server_args.enable_pdmux,
+                generic_module_offload=server_args.cpu_offload_gb > 0
+                or server_args.offload_group_size > 0,
+                moe_tp_size=layer.moe_tp_size,
+                moe_ep_size=layer.moe_ep_size,
+                a2a_backend=get_moe_a2a_backend().value,
+                is_gated=moe_runner_config.is_gated,
+                activation=moe_runner_config.activation,
+                hidden_size=layer.hidden_size,
+                intermediate_size=layer.intermediate_size_per_partition,
+                gemm1_alpha=moe_runner_config.gemm1_alpha,
+            )
+            if reason is not None:
+                raise ValueError(
+                    f"moe_runner_backend=flashinfer_sm12x_nvfp4 cannot run this "
+                    f"layer: {reason}. Use --moe-runner-backend flashinfer_cutlass."
+                )
 
         if moe_runner_backend.is_cutlass():
             raise NotImplementedError(
@@ -2924,6 +3150,17 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 wrapper=layer._cutedsl_wrapper,
                 use_per_token_activation=self.quant_config.use_per_token_activation,
             )
+            return self.runner.run(dispatch_output, quant_info)
+
+        if self.enable_flashinfer_sm12x_nvfp4_moe:
+            from sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4 import (
+                FlashInferSm12xNvfp4MoeQuantInfo,
+            )
+
+            quant_info = getattr(layer, "_sm12x_nvfp4_quant_info", None)
+            assert isinstance(
+                quant_info, FlashInferSm12xNvfp4MoeQuantInfo
+            ), "flashinfer_sm12x_nvfp4 weights were never prepared"
             return self.runner.run(dispatch_output, quant_info)
 
         if self.enable_flashinfer_cutlass_moe:

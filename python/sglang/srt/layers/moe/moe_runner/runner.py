@@ -86,6 +86,10 @@ class MoeRunner:
             self.runner_core = None  # FlashInfer CuteDSL only supports fused path
         elif runner_backend.is_flashinfer_cutlass():
             self.runner_core = None  # FlashInfer CUTLASS only supports fused path
+        elif runner_backend.is_flashinfer_sm12x_nvfp4():
+            # The SM12x NVFP4 CuTe-DSL kernel quantizes its own activations and
+            # finalizes the routed rows, so there is no pre/post permute to do.
+            self.runner_core = None
         elif runner_backend.is_flashinfer_mxfp4():
             self.runner_core = None  # FlashInfer MXFP4 only supports fused path
             # Import flashinfer_cutlass here (not at module top, to avoid a circular

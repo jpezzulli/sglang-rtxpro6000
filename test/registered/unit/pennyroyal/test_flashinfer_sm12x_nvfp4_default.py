@@ -1,0 +1,1018 @@
+"""CPU-only checks for the SM120 NVFP4 MoE backend integration.
+
+Penny Royal 3.2 is Flash-Next only and the private QFN recipe selects this backend
+by name, so there is no automatic-selection matrix to test. What is held here, and
+nowhere else in the suite:
+
+* the *launch*: the recipe names the SM12x kernel, an explicit
+  ``--moe-runner-backend flashinfer_cutlass`` still reaches the patched CUTLASS
+  control on the same version, the generic ``auto`` resolution is byte-for-byte the
+  behaviour the base had, and the NEXTN draft stays on the incumbent kernel;
+* the *kernel contract*: the dtype, topology and alignment rules the backend
+  publishes, which are what an unsupported combination fails on;
+* the *weight contract*: that the [Up, Gate] -> [Gate, Up] swap and the swizzled
+  scale layout are what the pinned FlashInfer helper actually does, that publishing
+  keeps the resident parameter as the only copy of the experts, and that raw expert
+  writes are refused before they mutate that storage;
+* the *scratch lifetime*: the two donor workspace caches, the bucket ceiling and the
+  capture-pinned entries;
+* the *dependency and source carry*: one FlashInfer identity across pin, baseline
+  and mailboxes, with the mailboxes patching exactly the files claimed.
+
+Nothing here runs a kernel, captures a CUDA graph or builds a wheel: the geometry
+gate is host arithmetic against the donor's published rules, and the view contract
+is checked by calling the donor's CPU-safe preparation helper. GPU numerics, graph
+replay and throughput are qualified on the target device and are not claimed by this
+file.
+"""
+
+import importlib
+import inspect
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+
+REPO = Path(__file__).resolve().parents[4]
+MANIFEST = REPO / "scripts" / "pennyroyal" / "flashinfer" / "accepted-sources.json"
+BASELINE = REPO / "docker" / "pennyroyal" / "native-baseline.json"
+PYPROJECT = REPO / "python" / "pyproject.toml"
+
+RUNTIME_IMPORT_ERROR = None
+try:
+    from sglang.srt.arg_groups import overrides
+    from sglang.srt.layers.moe.moe_runner import flashinfer_sm12x_nvfp4 as sm12x
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptNvFp4FusedMoEMethod,
+    )
+except Exception as error:  # pragma: no cover - an incomplete dev environment
+    overrides = sm12x = MoeRunnerBackend = ModelOptNvFp4FusedMoEMethod = None
+    RUNTIME_IMPORT_ERROR = error
+
+needs_runtime = pytest.mark.skipif(
+    overrides is None, reason=f"sglang.srt is not importable: {RUNTIME_IMPORT_ERROR}"
+)
+
+
+def view(**fields):
+    """The mid-resolution arguments the MoE backend chain reads."""
+    base = {
+        "quantization": "modelopt_fp4",
+        "moe_runner_backend": "auto",
+        "tp_size": 1,
+        "ep_size": 1,
+        "moe_a2a_backend": "none",
+        "dtype": "auto",
+        "enable_pdmux": False,
+        "cpu_offload_gb": 0,
+        "offload_group_size": -1,
+    }
+    base.update(fields)
+    return SimpleNamespace(**base)
+
+
+def resolved(monkeypatch, sm120, **fields):
+    """What the generic auto chain resolves to, with the platform forced."""
+    monkeypatch.setattr(overrides, "is_sm120_supported", lambda: sm120)
+    result = overrides._moe_runner_backend_quant_constraints(view(**fields))
+    return result.get("moe_runner_backend", fields.get("moe_runner_backend", "auto"))
+
+
+def geometry(**fields):
+    """A predicate call: TP1/EP1 standard dispatch unless overridden."""
+    base = dict(
+        compute_dtype="auto",
+        concurrent_streams=False,
+        generic_module_offload=False,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        a2a_backend="none",
+        is_gated=True,
+        activation="silu",
+        hidden_size=2560,
+        intermediate_size=640,
+        gemm1_alpha=None,
+    )
+    base.update(fields)
+    return base
+
+
+def test_the_runtime_modules_are_importable():
+    """A selection test that skipped is a broken build, not a pass."""
+    assert overrides is not None, RUNTIME_IMPORT_ERROR
+    assert sm12x is not None and MoeRunnerBackend is not None
+    assert sm12x.BACKEND_KEY == "sm12x_nvfp4"
+
+
+def test_the_qfn_recipe_selects_the_backend_without_widening_the_interface():
+    """3.2 is Flash-Next only, so the recipe names the kernel and stays closed.
+
+    Static by design: the launch line is the mechanism, and the recipe must not
+    grow an argument interface of its own.  Extra invocation arguments would be
+    applied after this script had already derived its NIXL FILE namespace, chunk
+    size and device list from the original values, so the same-version CUTLASS
+    control runs the same recipe through the existing SGLANG_EXE wrapper instead.
+    """
+    recipes = REPO / "configs" / "pennyroyal"
+    qfn = (recipes / "serve-flash-next-frspec.sh").read_text()
+    assert "--moe-runner-backend flashinfer_sm12x_nvfp4" in qfn, qfn
+    assert 'launch_args+=("$@")' not in qfn, "$@ was added to the launcher interface"
+    assert (
+        'exec "$SGLANG_EXE" "${launch_args[@]}"' in qfn
+    ), "the wrapper mechanism the control relies on must stay as it was"
+    assert (
+        "--moe-runner-backend" not in (recipes / "serve-flash-next.sh").read_text()
+    ), "the accepted Fast Startup launcher is untouched by this change"
+
+
+@needs_runtime
+def test_generic_auto_resolution_is_left_alone(monkeypatch):
+    """Where auto still resolves on SM120 is the base's answer, not this patch's."""
+    assert resolved(monkeypatch, True) == "flashinfer_cutlass"
+    assert resolved(monkeypatch, False) == "auto"
+    assert (
+        resolved(monkeypatch, True, quantization="mxfp4") == "auto"
+    ), "the rule is keyed to the ModelOpt NVFP4 representation"
+    assert (
+        resolved(monkeypatch, True, moe_runner_backend="flashinfer_sm12x_nvfp4")
+        == "flashinfer_sm12x_nvfp4"
+    ), "the recipe's explicit value survives resolution untouched"
+
+
+@needs_runtime
+def test_the_new_backend_is_a_first_choice_selection_by_name():
+    assert MoeRunnerBackend.FLASHINFER_SM12X_NVFP4.value == "flashinfer_sm12x_nvfp4"
+    assert MoeRunnerBackend("flashinfer_sm12x_nvfp4").is_flashinfer_sm12x_nvfp4()
+    for name in ("flashinfer_cutlass", "flashinfer_trtllm", "triton"):
+        assert not MoeRunnerBackend(name).is_flashinfer_sm12x_nvfp4()
+
+
+@needs_runtime
+@pytest.mark.parametrize(
+    "fields, needle",
+    [
+        ({"compute_dtype": "float16"}, "BF16"),
+        ({"compute_dtype": "float32"}, "BF16"),
+        ({"concurrent_streams": True}, "pdmux"),
+        ({"generic_module_offload": True}, "--cpu-offload-gb"),
+        ({"moe_tp_size": 2}, "moe_tp_size"),
+        ({"moe_ep_size": 4}, "moe_ep_size"),
+        ({"a2a_backend": "deepep"}, "moe_a2a_backend"),
+        ({"activation": "gelu"}, "activation"),
+        ({"is_gated": False}, "activation"),
+        (
+            {"is_gated": False, "activation": "relu2", "intermediate_size": 224},
+            "multiple of 64",
+        ),
+        (
+            {"is_gated": False, "activation": "relu2", "intermediate_size": 64},
+            "at least 128",
+        ),
+        ({"gemm1_alpha": 1.702}, "gemm1_alpha"),
+        ({"hidden_size": 2500}, "multiple of 128"),
+        ({"intermediate_size": 672}, "multiple of 64"),
+        ({"intermediate_size": 704}, "128-aligned"),
+    ],
+)
+def test_the_kernel_contract_refuses_what_it_cannot_run(fields, needle):
+    reason = sm12x.sm12x_nvfp4_rejection_reason(**geometry(**fields))
+    assert reason is not None and needle in reason, (fields, reason)
+
+
+@needs_runtime
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({}, id="maintained-geometry"),
+        pytest.param({"hidden_size": 3072, "intermediate_size": 896}, id="wider"),
+        pytest.param({"hidden_size": 2048, "intermediate_size": 1536}, id="deeper"),
+        pytest.param(
+            {"is_gated": False, "activation": "relu2", "intermediate_size": 256},
+            id="relu2",
+        ),
+        pytest.param({"compute_dtype": "bfloat16"}, id="explicit-bf16"),
+        pytest.param({"gemm1_alpha": None, "compute_dtype": None}, id="unset-dtype"),
+    ],
+)
+def test_the_contract_admits_the_qfn_geometry_and_its_variants(fields):
+    """No benchmark geometry is baked in: the gate is the published rules."""
+    assert sm12x.sm12x_nvfp4_rejection_reason(**geometry(**fields)) is None
+
+
+@needs_runtime
+def test_draft_worker_backend_stays_on_the_kernel_it_uses_today():
+    """An NVFP4-only target default must not drag a BF16 draft with it."""
+
+    def default(target, spec=None):
+        return overrides._speculative_moe_runner_default(
+            SimpleNamespace(
+                moe_runner_backend=target, speculative_moe_runner_backend=spec
+            )
+        )
+
+    assert default("flashinfer_sm12x_nvfp4") == {
+        "speculative_moe_runner_backend": "flashinfer_cutlass"
+    }
+    assert default("flashinfer_sm12x_nvfp4", "triton") == {}
+    assert default("flashinfer_trtllm") == {
+        "speculative_moe_runner_backend": "flashinfer_trtllm"
+    }
+    assert default("triton") == {"speculative_moe_runner_backend": "triton"}
+
+
+@needs_runtime
+def test_modelopt_apply_follows_the_layer_not_the_ambient_backend():
+    """Adaptive NEXTN captures target graphs under the draft MoE context.
+
+    The crossing is the real one: eagle_worker_v2 builds each adaptive width's
+    *target* graph runner inside ``speculative_moe_backend_context()``, so the
+    ambient backend there is the draft's while the weights, scales and runner on
+    the layer belong to the target.
+    """
+    from sglang.srt.layers.moe import utils as moe_utils
+
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    method._moe_runner_backend = MoeRunnerBackend.FLASHINFER_SM12X_NVFP4
+    # Ambient = the draft's CUTLASS selection, as during init_states: the layer
+    # still reports its own resolved backend, so apply() cannot fall into the
+    # CUTLASS branch with target weights in SM12x layout.
+    ambient = moe_utils.MoeRunnerBackend.FLASHINFER_CUTLASS
+    method._moe_runner_backend = MoeRunnerBackend.FLASHINFER_SM12X_NVFP4
+    assert method.enable_flashinfer_sm12x_nvfp4_moe is True
+    method._moe_runner_backend = ambient
+    assert method.enable_flashinfer_sm12x_nvfp4_moe is False
+
+
+@needs_runtime
+def test_a_filtered_disk_update_is_refused_before_anything_moves(monkeypatch):
+    """The packed layout has no raw copy to re-derive a filtered update from.
+
+    ``update_weights_from_disk`` filters the iterator and then postprocesses
+    every layer, so the hook would re-swap bytes that were already swapped, or
+    write raw coordinates for the experts the filter kept into packed storage for
+    the ones it did not. The guard answers before a write or a ``model_path``
+    mutation, and only for a layer actually built on this backend.
+    """
+    import torch
+
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        WeightUpdater,
+    )
+
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    packed_layer = torch.nn.Module()
+    packed_layer.quant_method = method
+    packed_layer._sm12x_nvfp4_quant_info = object()
+    raw_layer = torch.nn.Module()
+    raw_layer.quant_method = method
+    model = torch.nn.Module()
+    model.add_module("packed", packed_layer)
+    model.add_module("raw", raw_layer)
+    updater = SimpleNamespace(get_model=lambda: model)
+    reject = WeightUpdater._filtered_update_rejection
+
+    reason = reject(updater, lambda name: "lm_head" in name, "update_weights_from_disk")
+    assert reason and "weight_name_filter" in reason, reason
+    assert "flashinfer_sm12x_nvfp4" in reason
+    # The incumbent path is named as the incumbent, not credited with per-half
+    # gate/up scales, which its own call site does not pass.
+    assert "incumbent" not in reason and "re-derives" in reason
+
+    # Without a filter, every expert parameter is rewritten raw and the same
+    # pointers are reused: that transition is provably complete.
+    assert reject(updater, None, "update_weights_from_disk") is None
+    # A layer that was never prepared on this backend (for instance one that
+    # stayed on CUTLASS) keeps the update path it has always had.
+    del packed_layer._sm12x_nvfp4_quant_info
+    assert reject(updater, lambda name: True, "update_weights_from_disk") is None
+    assert method.rejects_filtered_weight_update(raw_layer, "op") is None
+
+
+@needs_runtime
+def test_raw_expert_writes_are_refused_before_the_first_writer(monkeypatch):
+    """The tensor and distributed update paths write checkpoint-shaped values.
+
+    They call ``model.load_weights`` with the names the caller supplied and never
+    postprocess, and ``FusedMoE._load_w13`` honours ``load_up_proj_weight_first``:
+    the gate half goes to the *second* half of ``w13_weight``, which is the
+    incumbent [Up, Gate] convention. This layer's resident bytes are already
+    [Gate, Up] and swizzled, so those writes land a mixed layout on the storage the
+    graphs point at, and the derived global and inverse activation scales go stale
+    with nothing to re-derive them from. The names below are the ones the installed
+    Flash-Next checkpoint index actually carries, in both the shipped and the
+    normalized spelling, because the model resolves the decoder alias itself inside
+    ``load_weights`` -- a guard that only understood parameter names would accept
+    exactly the write it exists to refuse.
+    """
+    import types
+
+    import torch
+
+    from sglang.srt.model_executor.model_runner_components import weight_updater as wu
+
+    monkeypatch.setattr(wu, "_unsupported_derived_weight_cache_error", lambda: None)
+
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    # model.layers.{0,1}.mlp.experts, the shape the real tree registers the FusedMoE
+    # at once the decoder alias is resolved.
+    model = torch.nn.Module()
+    top = torch.nn.Module()
+    layers = torch.nn.ModuleList()
+    for index in (0, 1):
+        mlp = torch.nn.Module()
+        experts = torch.nn.Module()
+        experts.quant_method = method
+        mlp.add_module("experts", experts)
+        layer = torch.nn.Module()
+        layer.add_module("mlp", mlp)
+        layers.append(layer)
+    top.add_module("layers", layers)
+    model.add_module("model", top)
+    packed = model.model.layers[0].mlp.experts
+    packed._sm12x_nvfp4_quant_info = object()
+
+    writes = []
+    model.load_weights = lambda weights: writes.append(list(weights))
+
+    updater = SimpleNamespace(
+        get_model=lambda: model,
+        get_model_runner=lambda: None,
+        device="cpu",
+        tp_rank=0,
+        custom_weight_loaders={},
+        _model_update_group={},
+        _assert_weight_cache_inactive=lambda op: None,
+    )
+    updater._expert_mutation_rejection = types.MethodType(
+        wu.WeightUpdater._expert_mutation_rejection, updater
+    )
+    update_from_tensor = types.MethodType(
+        wu.WeightUpdater.update_weights_from_tensor, updater
+    )
+    update_from_distributed = types.MethodType(
+        wu.WeightUpdater.update_weights_from_distributed, updater
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "broadcast",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("collective before refusal")
+        ),
+    )
+
+    layer_0 = "model.language_model.layers.0.mlp.experts"
+    per_expert = (
+        f"{layer_0}.0.gate_proj.weight",
+        f"{layer_0}.0.up_proj.weight",
+        f"{layer_0}.0.down_proj.weight",
+        f"{layer_0}.0.gate_proj.weight_scale",
+        f"{layer_0}.0.gate_proj.weight_scale_2",
+        f"{layer_0}.0.down_proj.input_scale",
+        # the same writes in the spelling load_weights normalizes them to
+        "model.layers.0.mlp.experts.0.gate_proj.weight",
+        "model.layers.0.mlp.experts.11.up_proj.weight_scale",
+        # the fused experts layout the loader also supports
+        "model.layers.0.mlp.experts.gate_up_proj",
+        "model.language_model.layers.0.mlp.experts.down_proj.weight",
+        # the parameter names themselves, which the disk path also writes
+        "model.layers.0.mlp.experts.w13_weight",
+        "model.layers.0.mlp.experts.w2_weight_scale_2",
+    )
+    for name in per_expert:
+        ok, message = update_from_tensor([(name, torch.zeros(2))])
+        assert not ok, (name, message)
+        assert "flashinfer_sm12x_nvfp4" in message, name
+    assert writes == [], "a writer ran before the refusal"
+
+    # Same answer through the distributed forms, which must not reach a collective,
+    # and through the flattened-bucket form, whose names ride in the metadata.
+    ok, message = update_from_distributed(
+        [per_expert[0]], [torch.uint8], [(2, 2)], "group"
+    )
+    assert not ok and "update_weights_from_distributed" in message, message
+    ok, message = update_from_tensor(
+        {
+            "flattened_tensor": None,
+            "metadata": [SimpleNamespace(name=name) for name in per_expert[:2]],
+        },
+        load_format="flattened_bucket",
+    )
+    assert not ok and "flattened bucket" in message, message
+
+    # Unrelated writes keep working: the router of the prepared layer, an expert
+    # tensor of a layer that never got this backend, and anything outside it.
+    assert update_from_tensor([("model.layers.0.mlp.gate.weight", torch.zeros(2))])[0]
+    assert update_from_tensor(
+        [
+            (
+                "model.language_model.layers.0.mlp.experts.gate.e_score_correction_bias",
+                torch.zeros(2),
+            )
+        ]
+    )[0]
+    assert update_from_tensor(
+        [
+            (
+                "model.language_model.layers.1.mlp.experts.0.gate_proj.weight",
+                torch.zeros(2),
+            )
+        ]
+    )[0]
+    assert update_from_tensor([("lm_head.weight", torch.zeros(2))])[0]
+    assert len(writes) == 4, writes
+    writes.clear()
+
+    # A complete raw reload through the disk path stays the supported route.
+    assert (
+        wu.WeightUpdater._filtered_update_rejection(
+            updater, None, "update_weights_from_disk"
+        )
+        is None
+    )
+    reason = updater._expert_mutation_rejection([per_expert[0]], "some_op")
+    assert reason is not None and reason.startswith("some_op cannot write")
+
+
+@needs_runtime
+def test_an_admitted_prefill_capture_size_is_inside_the_ceiling(monkeypatch):
+    """A breakable prefill bucket may be wider than the chunked-prefill bound.
+
+    ``cutedsl_moe_max_num_tokens`` folds the prefill capture size only for the
+    tensor-compact piecewise backend, and the scheduler is free to admit e.g. a
+    4608-token breakable bucket on a 4096-token chunk. Capture cannot allocate, so
+    if the ceiling were 4096 the warm forward would arrive as a 4096 slice plus a
+    512 slice, the second slice's bound would evict the first slice's bucket, and
+    the capture of that same 4608-row shape would then find its workspace missing.
+    The ceiling therefore covers the resolved capture list as well, which makes the
+    captured shape one forward and one warm bucket.
+    """
+    import torch
+
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    def bag(prefill_backend, prefill_bs, prefill_max_bs=None):
+        return SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(
+                        backend=prefill_backend, bs=prefill_bs, max_bs=prefill_max_bs
+                    ),
+                    decode=SimpleNamespace(max_bs=48),
+                )
+            )
+        )
+
+    monkeypatch.setattr(
+        sm12x,
+        "get_server_args",
+        lambda: SimpleNamespace(max_prefill_buffer_tokens=lambda: 4096),
+    )
+    monkeypatch.setattr(sm12x, "cutedsl_moe_max_num_tokens", lambda: 4096)
+
+    monkeypatch.setattr(
+        sm12x, "get_exec", lambda: bag(Backend.BREAKABLE, [1024, 2048, 4096, 4608])
+    )
+    assert sm12x.prefill_capture_max_num_tokens() == 4608
+
+    def ceiling_of_build() -> int:
+        captured = {}
+
+        class Recorder:
+            def __init__(self, config, device):
+                captured["config"] = config
+
+            def check_support(self):
+                raise RuntimeError("SM12x NVFP4 requires SM120 or SM121.")
+
+        monkeypatch.setattr(sm12x, "is_flashinfer_available", lambda: True)
+        api = sm12x._flashinfer_moe()
+        api["SM12xNvfp4Runner"] = Recorder
+        monkeypatch.setattr(sm12x, "_flashinfer_moe", lambda: api)
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+        with pytest.raises(RuntimeError, match="SM120 or SM121"):
+            sm12x.Sm12xNvfp4Experts.build(
+                num_local_experts=512,
+                top_k=10,
+                hidden_size=2560,
+                intermediate_size=640,
+                runner_config=MoeRunnerConfig(activation="silu", is_gated=True),
+                device=torch.device("cpu"),
+            )
+        return captured["config"].execution.tune_max_num_tokens
+
+    assert ceiling_of_build() == 4608, "the admitted bucket must fit in one forward"
+    assert sm12x.token_slices(4608, 4608) == [(0, 4608)]
+
+    # No prefill capture, or a disabled one, adds nothing to the ceiling.
+    monkeypatch.setattr(sm12x, "get_exec", lambda: bag(Backend.DISABLED, [4608]))
+    assert sm12x.prefill_capture_max_num_tokens() == 0
+    monkeypatch.setattr(sm12x, "get_exec", lambda: bag(Backend.FULL, None, 4608))
+    assert sm12x.prefill_capture_max_num_tokens() == 4608
+    monkeypatch.setattr(
+        sm12x,
+        "get_exec",
+        lambda: SimpleNamespace(graph=SimpleNamespace(cuda_graph_config=None)),
+    )
+    assert sm12x.prefill_capture_max_num_tokens() == 0
+
+    # And the failure the widening prevents, shown against the too-narrow ceiling:
+    # the 512-row tail slice evicts the 4096-row bucket the 4608-row capture needs.
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: False, raising=False
+    )
+    narrow = sm12x.Sm12xNvfp4Experts(
+        runner=SimpleNamespace(_workspaces={4096: [object()]}, _native_workspaces={}),
+        max_num_tokens=4096,
+    )
+    narrow._bound_scratch(512)
+    assert 4096 not in narrow.runner._workspaces
+
+
+@needs_runtime
+def test_the_scratch_bound_uses_the_donors_real_keys_in_both_caches(monkeypatch):
+    """The runner caches scratch twice, and the bound has to cover both.
+
+    ``_workspaces`` serves the monolithic kernel and is keyed by token bucket;
+    ``_native_workspaces`` serves the modular route/FC1/FC2 chain and is keyed by
+    ``(token bucket, hidden_size)``. On 188 SMs the donor's own heuristic sends the
+    mid and large prefill buckets down the modular path, whose scratch carries the
+    intermediate NVFP4 activations and their block scales, so bounding only the
+    monolithic dict leaves the real long-context cost growing per layer.
+    """
+    import torch
+    from flashinfer.fused_moe.utils import map_to_hybrid_bucket
+
+    class FakeRunner:
+        """Only the two donor caches and their key contract."""
+
+        def __init__(self):
+            self._workspaces: dict = {}
+            self._native_workspaces: dict = {}
+
+    hidden = 2560
+    runner = FakeRunner()
+    experts = sm12x.Sm12xNvfp4Experts(runner=runner, max_num_tokens=4096)
+    capturing = {"on": False}
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        lambda: capturing["on"],
+        raising=False,
+    )
+
+    def run(rows: int, native: bool, allocate: bool = True) -> None:
+        """One forward: the bound, then the donor allocating its branch's key."""
+        capturing_state = capturing["on"]
+        experts._bound_scratch(rows)
+        if capturing_state:
+            experts._captured_buckets.add(map_to_hybrid_bucket(rows, 4096))
+        capacity = map_to_hybrid_bucket(rows, 4096)
+        if allocate:
+            if native:
+                runner._native_workspaces[(capacity, hidden)] = [object()]
+            else:
+                runner._workspaces[capacity] = [object()]
+
+    # A captured decode width pins its bucket; the branch it took does not matter.
+    capturing["on"] = True
+    run(32, native=False, allocate=True)
+    capturing["on"] = False
+    assert set(runner._workspaces) == {32} and runner._native_workspaces == {}
+
+    # Ordinary adaptive verify widths (a few rows per request) reuse the pinned
+    # small bucket and allocate nothing else.
+    for rows in (4, 8, 12, 16, 20, 24, 32):
+        run(rows, native=False, allocate=(map_to_hybrid_bucket(rows, 4096) == 32))
+    assert set(runner._workspaces) == {32}, runner._workspaces
+
+    # The modular chain on a long prefill, then a mixed sweep across the buckets
+    # the donor sends modular: exactly one eager native entry survives at a time.
+    for rows in (1792, 2048, 2560, 3072, 3584, 4096):
+        run(rows, native=True)
+        assert set(runner._native_workspaces) == {(rows, hidden)}, (
+            rows,
+            runner._native_workspaces,
+        )
+    assert set(runner._workspaces) == {
+        32
+    }, "the pinned monolithic bucket must not be evicted by native traffic"
+
+    # Monolithic fallback (the donor picks it for small rows, or off the modular
+    # alignment): eager monolithic transitions likewise keep one entry, and the
+    # captured one.
+    for rows in (64, 128, 256):
+        run(rows, native=False)
+        assert set(runner._workspaces) == {32, map_to_hybrid_bucket(rows, 4096)}
+    assert not runner._native_workspaces, (
+        "the last eager native bucket is scratch too: once the layer runs "
+        "monolithically at another bucket it is no longer referenced by anything"
+    )
+
+    # A native bucket a capture recorded is never dropped, even while the
+    # monolithic chain is the one running.
+    capturing["on"] = True
+    run(2048, native=True)
+    capturing["on"] = False
+    for rows in (64, 4096):
+        run(rows, native=False)
+    assert (2048, hidden) in runner._native_workspaces, runner._native_workspaces
+    assert set(runner._workspaces) == {32, 4096}, runner._workspaces
+
+    source = inspect.getsource(
+        importlib.import_module("flashinfer.fused_moe.runners").SM12xNvfp4Runner
+    )
+    assert "_native_workspaces[key]" in source and "key = tuple(x.shape)" in source, (
+        "the bound keys the donor's own native cache by (bucket, hidden); if that "
+        "changes shape, this test and _bound_scratch both have to move"
+    )
+
+
+@needs_runtime
+def test_forward_slices_to_the_ceiling():
+    assert sm12x.token_slices(1, 4096) == [(0, 1)]
+    assert sm12x.token_slices(4096, 4096) == [(0, 4096)]
+    assert sm12x.token_slices(0, 4096) == [(0, 0)]
+    assert sm12x.token_slices(10_000, 4096) == [(0, 4096), (4096, 8192), (8192, 10_000)]
+    for rows in (1, 4096, 4097, 65536):
+        pieces = sm12x.token_slices(rows, 4096)
+        assert sum(b - a for a, b in pieces) == rows, pieces
+        assert all(0 < b - a <= 4096 for a, b in pieces), pieces
+
+
+def _flashinfer():
+    fused_moe = pytest.importorskip("flashinfer.fused_moe")
+    if not hasattr(fused_moe, "SM12xNvfp4Config"):
+        pytest.skip("the installed FlashInfer predates the SM12x NVFP4 backend")
+    return fused_moe
+
+
+def _cpu_experts(hidden_size, intermediate_size, experts, top_k):
+    """A real Sm12xNvfp4Experts publish path on a CPU-only box.
+
+    ``is_flashinfer_available`` also demands a CUDA device, which is right at
+    runtime and irrelevant to what these assertions cover, so it is switched on
+    for the duration of the publish.
+    """
+    import torch  # noqa: F401  (kept for the caller's tensors)
+
+    sm12x.is_flashinfer_available = lambda: True  # noqa: SLF001 (CPU-only box)
+    """A real Sm12xNvfp4Experts with the runner step stubbed out.
+
+    ``SM12xNvfp4Runner`` refuses a non-SM120 device at check_support, which is
+    correct and not what these assertions are about: the publish path below uses
+    only the donor's preparation helper and torch.
+    """
+    runner_config = SimpleNamespace(
+        is_gated=True,
+        activation="silu",
+        swiglu_limit=None,
+        gemm1_clamp_limit=None,
+        gemm1_alpha=None,
+        top_k=top_k,
+    )
+    experts = sm12x.Sm12xNvfp4Experts(runner=object(), max_num_tokens=4096)
+    return experts, runner_config
+
+
+def _checkpoint_layer(experts, hidden_size, intermediate_size):
+    """The parameters the loader produces, in checkpoint order (up half first)."""
+    import torch
+
+    rows = 2 * intermediate_size
+    w13 = (
+        torch.arange(experts * rows * (hidden_size // 2), dtype=torch.int64).reshape(
+            experts, rows, hidden_size // 2
+        )
+        % 251
+    )
+    return SimpleNamespace(
+        w13_weight=w13.to(torch.uint8).clone(),
+        w13_weight_scale=torch.ones(
+            experts, rows, hidden_size // 16, dtype=torch.float32
+        ).to(torch.float8_e4m3fn),
+        w2_weight=torch.full(
+            (experts, hidden_size, intermediate_size // 2), 0x33, dtype=torch.uint8
+        ),
+        w2_weight_scale=torch.ones(
+            experts, hidden_size, intermediate_size // 16, dtype=torch.float32
+        ).to(torch.float8_e4m3fn),
+        w13_weight_scale_2=torch.full((experts, 2), 2.0, dtype=torch.float32),
+        w2_weight_scale_2=torch.full((experts,), 3.0, dtype=torch.float32),
+        w13_input_scale_quant=torch.tensor(0.5, dtype=torch.float32),
+        w2_input_scale_quant=torch.tensor(0.25, dtype=torch.float32),
+    )
+
+
+@needs_runtime
+def test_prepublish_keeps_one_resident_copy_of_the_experts(monkeypatch):
+    """The published view must alias the layer's own parameter storage.
+
+    ``prepare_weights`` returns fresh contiguous tensors, so binding those (or
+    copying them into a same-shaped parameter while the view still holds the
+    donor allocation) doubles every layer's experts: hundreds of MiB per layer,
+    tens of GiB per target. Asserting ``data_ptr`` equality at the real prep/bind
+    boundary is the only check that catches that, since shape and layout alone
+    stay correct either way.
+    """
+    import torch
+
+    _flashinfer()
+    hidden, intermediate, n_experts, top_k = 256, 128, 2, 6
+    experts, runner_config = _cpu_experts(hidden, intermediate, n_experts, top_k)
+    monkeypatch.setattr(
+        sm12x.Sm12xNvfp4Experts, "build", classmethod(lambda cls, **kw: experts)
+    )
+    layer = _checkpoint_layer(n_experts, hidden, intermediate)
+    layer.moe_runner_config = runner_config
+    layer.num_local_experts = n_experts
+    layer.top_k = top_k
+    names = (
+        "w13_weight",
+        "w13_weight_scale",
+        "w2_weight",
+        "w2_weight_scale",
+    )
+    before = {name: getattr(layer, name).data_ptr() for name in names}
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+
+    method._prepare_sm12x_nvfp4_experts(layer)
+    quant_info = layer._sm12x_nvfp4_quant_info
+    view = quant_info.experts.view
+    for key, name in (
+        ("w1", "w13_weight"),
+        ("w2", "w2_weight"),
+        ("w1_scale", "w13_weight_scale"),
+        ("w2_scale", "w2_weight_scale"),
+    ):
+        param = getattr(layer, name)
+        assert view[key].data_ptr() == before[name] == param.data_ptr(), key
+        assert torch.equal(
+            view[key].view(torch.uint8).reshape(-1),
+            param.view(torch.uint8).reshape(-1),
+        ), key
+    # The registered tensors keep the shape and rank the loader addressed them by
+    # (rank-3 linear scales); only the view is reinterpreted, and the halves come
+    # out in the order the kernel reads them.
+    assert layer.w13_weight_scale.dim() == 3, "the loader must still see rank-3 scales"
+    assert view["w1_scale"].numel() == layer.w13_weight_scale.numel()
+    assert view["w1_input_global_scale"].item() == 0.5
+    assert view["w2_input_global_scale"].item() == 0.25
+    assert view["w1_global_scale"].shape == (n_experts,)
+
+    # A reload rewrites in place: one pack, one view dict, one runner, one set of
+    # addresses, so a captured graph and a hot reload keep pointing at the same
+    # bytes instead of repointing at a fresh allocation.
+    pack, view_id = quant_info.experts.pack, id(view)
+    layer.w13_weight.fill_(0x55)
+    method._prepare_sm12x_nvfp4_experts(layer)
+    again = layer._sm12x_nvfp4_quant_info
+    assert again is quant_info
+    assert again.experts.pack is pack and id(again.experts.view) == view_id
+    for key, name in (
+        ("w1", "w13_weight"),
+        ("w2", "w2_weight"),
+        ("w1_scale", "w13_weight_scale"),
+        ("w2_scale", "w2_weight_scale"),
+    ):
+        assert again.experts.view[key].data_ptr() == before[name], key
+
+
+@needs_runtime
+def test_a_split_gate_and_up_weight_scale_is_refused_not_approximated(monkeypatch):
+    """One GEMM1 global scale cannot carry two different ones."""
+    import torch
+
+    _flashinfer()
+    hidden, intermediate, n_experts, top_k = 256, 128, 2, 6
+    experts, runner_config = _cpu_experts(hidden, intermediate, n_experts, top_k)
+    monkeypatch.setattr(
+        sm12x.Sm12xNvfp4Experts,
+        "build",
+        classmethod(lambda cls, **kwargs: experts),
+    )
+    layer = _checkpoint_layer(n_experts, hidden, intermediate)
+    layer.moe_runner_config = runner_config
+    layer.num_local_experts = n_experts
+    layer.top_k = top_k
+    layer.w13_weight_scale_2 = torch.stack(
+        (layer.w13_weight_scale_2[:, 0], layer.w13_weight_scale_2[:, 0] + 0.5), dim=1
+    )
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    with pytest.raises(ValueError, match="w1_weight_scale_2 and w3_weight_scale_2"):
+        method._prepare_sm12x_nvfp4_experts(layer)
+
+
+@needs_runtime
+def test_the_fp4_allgather_route_is_decided_by_the_layer_not_the_ambient():
+    """Dispatch and combine must agree, on the backend this layer was built on.
+
+    The FP4 all-gather feeds the CUTLASS kernel's pre-quantized dispatch; under
+    adaptive NEXTN a target forward can run with the draft's backend ambient, and
+    the two halves of one route must not disagree about the wire format.
+    """
+    source = (
+        REPO / "python/sglang/srt/layers/moe/token_dispatcher/standard.py"
+    ).read_text()
+    flat = " ".join(source.split())
+    guard = (
+        "self.enable_flashinfer_cutlass_moe and "
+        "should_use_flashinfer_cutlass_moe_fp4_allgather()"
+    )
+    assert flat.count(guard) == 2, "dispatch and combine must share one condition"
+
+
+@needs_runtime
+def test_the_config_handed_to_the_donor_is_the_real_api(monkeypatch):
+    """Every keyword this integration passes exists on the pinned donor.
+
+    The kernel cannot run on a CPU box, so ``check_support`` is made to refuse
+    for the reason it gives on any non-SM12x device: getting that far means the
+    config, sub-configs and constructor arguments were all accepted, and the
+    assertions then read back the contract the layer depends on.
+    """
+    import torch
+    from flashinfer.fused_moe import QuantFormat, SM12xNvfp4Config
+
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+    captured = {}
+
+    class Recorder:
+        def __init__(self, config, device):
+            captured["config"] = config
+            captured["device"] = device
+
+        def check_support(self):
+            raise RuntimeError("SM12x NVFP4 requires SM120 or SM121.")
+
+        def build(self):  # pragma: no cover - refused before this
+            raise AssertionError("build must follow check_support")
+
+    api = sm12x._flashinfer_moe()
+    api["SM12xNvfp4Runner"] = Recorder
+    monkeypatch.setattr(sm12x, "_flashinfer_moe", lambda: api)
+    monkeypatch.setattr(sm12x, "is_flashinfer_available", lambda: True)
+    monkeypatch.setattr(sm12x, "cutedsl_moe_max_num_tokens", lambda: 2048)
+    monkeypatch.setattr(
+        sm12x,
+        "get_server_args",
+        lambda: SimpleNamespace(max_prefill_buffer_tokens=lambda: 16384),
+    )
+    # No prefill capture in this probe: the ceiling then comes from the launch's
+    # own prefill bound alone (see the capture test for the wider case).
+    monkeypatch.setattr(
+        sm12x,
+        "get_exec",
+        lambda: SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(backend="disabled", bs=None, max_bs=None)
+                )
+            )
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="SM120 or SM121"):
+        sm12x.Sm12xNvfp4Experts.build(
+            num_local_experts=512,
+            top_k=10,
+            hidden_size=2560,
+            intermediate_size=640,
+            runner_config=MoeRunnerConfig(activation="silu", is_gated=True),
+            device=torch.device("cuda"),
+        )
+
+    config = captured["config"]
+    assert config.routing.num_experts == 512 and config.routing.top_k == 10
+    assert config.experts.intermediate_size == 640
+    assert config.experts.local_num_experts == 512
+    assert config.experts.local_expert_offset == 0
+    assert config.experts.num_fused_shared_experts == 0
+    assert config.quant.pair == (QuantFormat.NVFP4, QuantFormat.NVFP4)
+    assert config.quant.output is QuantFormat.BF16
+    assert [type(c) for c in config.backend.candidates] == [SM12xNvfp4Config]
+    assert config.finalize.do_finalize is True
+    # The workspace ladder is bounded by the launch's own prefill bound, not by
+    # the context length: an unchunked first prefill is sliced to this instead of
+    # making the layer hold a workspace per power of two.
+    assert config.execution.tune_max_num_tokens == 16384
+
+
+@needs_runtime
+def test_no_forward_under_the_ceiling_reaches_an_untouched_bucket():
+    """Workspace lifetime, on the terms the donor actually offers.
+
+    The runner owns one workspace per token bucket, allocates it lazily and
+    refuses to do so inside CUDA graph capture, so what has to hold is that every
+    bucket a sliced forward can map to sits at or under the ceiling, and that the
+    capture-time forwards (decode widths and prefill buckets, all sized by the
+    same ``max_prefill_buffer_tokens`` bound that became the ceiling) are exactly
+    the ones the pre-capture forwards already warmed.
+    """
+    import flashinfer.fused_moe.runners as fi_runners
+    from flashinfer.fused_moe.utils import map_to_hybrid_bucket
+
+    for ceiling in (2048, 4096, 16384):
+        for rows in (1, 3, 17, 200, 1000, 4000, ceiling, ceiling + 1):
+            for a, b in sm12x.token_slices(rows, ceiling):
+                assert 0 < b - a <= ceiling, (rows, ceiling, a, b)
+                assert map_to_hybrid_bucket(b - a, ceiling) <= ceiling
+    guard = inspect.getsource(fi_runners.SM12xNvfp4Bf16Runner._workspace)
+    assert "is_current_stream_capturing" in guard, (
+        "the capture guard is why the ceiling is the launch's prefill bound and "
+        "not the context length"
+    )
+
+
+def test_activation_scales_are_the_inverse_the_runner_documents():
+    """The view carries ``1 / input_scale``, so the CUTLASS alphas must not."""
+    import flashinfer.fused_moe.runners as runners
+
+    source = inspect.getsource(runners.SM12xNvfp4Runner)
+    for key in ("w1_input_global_scale", "w2_input_global_scale"):
+        assert key in source, key
+    documented = _flashinfer().SM12xNvfp4Config.__doc__ + source
+    assert (
+        "1 / input_scale" in documented
+    ), "the runner takes the quantization multiplier, not the dequant scale"
+
+
+def test_pinned_dependency_and_source_carry_stay_one_identity():
+    manifest = json.loads(MANIFEST.read_text())
+    baseline = json.loads(BASELINE.read_text())["packages"]
+    version = manifest["flashinfer_python"]
+    pyproject = PYPROJECT.read_text()
+
+    assert version == "0.7.5.post1", "the SM12x NVFP4 runner is not in the 0.7.0 family"
+    assert re.fullmatch(r"\A[0-9a-f]{64}\Z", manifest["flashinfer_wheel_sha256"])
+    assert re.fullmatch(r"\A[0-9a-f]{40}\Z", manifest["flashinfer_base_commit"])
+    assert (
+        manifest["flashinfer_wheel"] == f"flashinfer_python-{version}-py3-none-any.whl"
+    )
+    assert manifest["flashinfer_jit_cache"] == f"{version}+cu130"
+    assert f"flashinfer_python[cu13]=={version}" in pyproject
+    assert baseline["flashinfer-python"]["version"] == version
+    for name in ("flashinfer-jit-cache", "flashinfer-jit-cache-sm120f"):
+        assert baseline[name]["version"] == f"{version}+cu130", name
+    assert baseline["flashinfer-cubin"]["version"] == version
+    assert (
+        Path(baseline["flashinfer-cubin"]["origin"]).name
+        == f"flashinfer_cubin-{version}-py3-none-any.whl"
+    )
+    # The runner needs the CuTe DSL family the wheel itself asks for, and the
+    # quack pin it shares the environment with still admits it.
+    dsl = baseline["nvidia-cutlass-dsl"]["version"]
+    assert tuple(int(p) for p in dsl.split("+")[0].split(".")) >= (4, 8, 0), dsl
+    assert f"nvidia-cutlass-dsl[cu13]=={dsl}" in pyproject
+    assert "quack" not in baseline or tuple(
+        int(p) for p in baseline["quack-kernels"]["version"].split(".")
+    ) >= (0, 6, 5), "quack's CuTe DSL floor must admit the pin"
+    # The AOT module the packaging step builds is still the CUTLASS control.
+    assert manifest["aot_module"] == "fused_moe_120"
+    assert manifest["cuda_arch_list"] == "12.0f"
+
+
+def test_mailboxes_patch_exactly_the_files_the_manifest_pins():
+    manifest = json.loads(MANIFEST.read_text())
+    for entry in manifest["patches"]:
+        mailbox = (MANIFEST.parent / entry["patch"]).read_text()
+        named = set(re.findall(r"(?m)^diff --git a/(\S+) b/\S+$", mailbox))
+        pinned = {spec["path"] for spec in entry["files"]}
+        assert named == pinned, (entry["patch"], named ^ pinned)
+        for spec in entry["files"]:
+            for digest in ("stock_sha256", "accepted_sha256"):
+                assert re.fullmatch(r"[0-9a-f]{64}", spec[digest]), (
+                    spec["path"],
+                    digest,
+                )
+            assert spec["stock_sha256"] != spec["accepted_sha256"], spec["path"]
+        assert entry["author"] and entry["attribution"], entry["patch"]
+        assert entry.get("rebase"), f"{entry['patch']} does not say what moved"
+    authors = {e["author"] for e in manifest["patches"]}
+    assert authors == {
+        "Penny <Pennyroyal@agentmail.to>",
+        "aa24aa <2496788660@qq.com>",
+    }, "carried source must keep its donor attribution"
+
+
+def test_token_bucket_ceiling_covers_the_captured_decode_widths():
+    """CUDA-graph capture needs every bucket warmed; the ceiling is one number."""
+    pytest.importorskip("flashinfer.fused_moe")
+    from flashinfer.fused_moe.utils import map_to_hybrid_bucket
+
+    ceiling = 8192
+    seen = set()
+    for tokens in (1, 2, 4, 8, 12, 16, 20, 24, 32, 64, 256, 2048, 4096, 8192):
+        bucket = map_to_hybrid_bucket(tokens, ceiling)
+        assert tokens <= bucket <= ceiling, (tokens, bucket)
+        assert map_to_hybrid_bucket(bucket, ceiling) == bucket, "bucket must be stable"
+        seen.add(bucket)
+    assert len(seen) < 40, len(seen)

@@ -138,6 +138,78 @@ class WeightUpdater:
                 f"Restart with --weight-cache-mode off to use this operation."
             )
 
+    def _filtered_update_rejection(
+        self: WeightUpdater,
+        weight_name_filter: Optional[Callable[[str], bool]],
+        op: str,
+    ) -> Optional[str]:
+        """Ask the layers that repack in place whether a filter can be replayed.
+
+        The filter drops entries from the incoming iterator, but
+        ``load_weights_and_postprocess`` still runs every layer's postprocess, so
+        a layer whose registered parameters already hold the packed layout gets
+        handed packed bytes where it expects raw ones. The answer must be reached
+        before anything is written or ``model_config.model_path`` moves, because a
+        rejected update has to leave the engine exactly as it was.
+        """
+        if weight_name_filter is None:
+            return None
+        for _, module in self.get_model().named_modules():
+            reject = getattr(
+                getattr(module, "quant_method", None),
+                "rejects_filtered_weight_update",
+                None,
+            )
+            if reject is not None:
+                reason = reject(module, op)
+                if reason:
+                    return reason
+        return None
+
+    def _expert_mutation_rejection(
+        self: WeightUpdater, names: List[str], op: str
+    ) -> Optional[str]:
+        """Ask the layers with packed expert parameters whether these writes fit.
+
+        ``update_weights_from_tensor`` and the distributed forms hand the names
+        straight to ``model.load_weights`` with no postprocess afterwards, so they
+        write *checkpoint-shaped* values. The FusedMoE loader honours
+        ``load_up_proj_weight_first`` and puts the gate half in the second half of
+        ``w13_weight``, which is right for the layout the incumbent backends leave
+        resident and wrong for this one, and the block scales arrive unswizzled.
+        A layer that reads its own registered parameters in place therefore has to
+        refuse the write, before a byte moves or a collective is issued, rather
+        than serve a mixed layout. Names that do not belong to an expert weight of
+        such a layer (a router bias, a dense projection) keep working.
+        """
+        if not names:
+            return None
+        model = self.get_model()
+        # The same alias the model's own load_weights applies before it maps an
+        # expert projection onto a packed parameter: a checkpoint index for a
+        # vision-language layout names the decoder `model.language_model.layers`
+        # while the modules are registered under `model.layers`. Normalizing here
+        # is what lets the loader's own naming decide the guard.
+        normalized = {name: _normalized_weight_name(name) for name in names}
+        for prefix, module in model.named_modules():
+            reject = getattr(
+                getattr(module, "quant_method", None),
+                "rejects_direct_weight_update",
+                None,
+            )
+            if reject is None or not prefix:
+                continue
+            own = [
+                name
+                for name, clean in normalized.items()
+                if clean.startswith(f"{prefix}.") or f".{prefix}." in clean
+            ]
+            if own:
+                reason = reject(module, op, [normalized[name] for name in own])
+                if reason:
+                    return reason
+        return None
+
     def update_weights_from_disk(
         self: WeightUpdater,
         model_path: str,
@@ -148,6 +220,11 @@ class WeightUpdater:
         """Update engine weights in-place from the disk."""
         self._assert_weight_cache_inactive("update_weights_from_disk")
         error = _unsupported_derived_weight_cache_error()
+        if error is not None:
+            return False, error
+        error = self._filtered_update_rejection(
+            weight_name_filter, "update_weights_from_disk"
+        )
         if error is not None:
             return False, error
 
@@ -240,6 +317,11 @@ class WeightUpdater:
         error = _unsupported_derived_weight_cache_error()
         if error is not None:
             return False, error
+        error = self._expert_mutation_rejection(
+            list(names), "update_weights_from_distributed"
+        )
+        if error is not None:
+            return False, error
 
         assert group_name in self._model_update_group, (
             f"Group {group_name} not in {list(self._model_update_group.keys())}. "
@@ -297,6 +379,12 @@ class WeightUpdater:
                         torch.empty(shape, dtype=target_dtype, device=self.device),
                     )
                 )
+            error = self._expert_mutation_rejection(
+                [name for name, _, _ in zip(names, dtypes, shapes)],
+                "update_weights_from_distributed (flattened bucket)",
+            )
+            if error is not None:
+                return False, error
             bucket = FlattenedTensorBucket(named_tensors=named_tensors)
             flattened_tensor = bucket.get_flattened_tensor()
             torch.distributed.broadcast(
@@ -328,10 +416,22 @@ class WeightUpdater:
         monkey_patch_torch_reductions()
         self._assert_weight_cache_inactive("update_weights_from_tensor")
         if load_format == "flattened_bucket":
+            error = self._expert_mutation_rejection(
+                [meta.name for meta in named_tensors["metadata"]],
+                "update_weights_from_tensor (flattened bucket)",
+            )
+            if error is not None:
+                return False, error
             # Handle flattened bucket format
             return self._update_weights_from_flattened_bucket(
                 flattened_tensor_bucket_dict=named_tensors
             )
+
+        error = self._expert_mutation_rejection(
+            [name for name, _ in named_tensors], "update_weights_from_tensor"
+        )
+        if error is not None:
+            return False, error
 
         # We need to get device after patch otherwise the device would be wrong
         device_module = torch.get_device_module(self.device)
@@ -405,6 +505,21 @@ class WeightUpdater:
         except Exception as e:
             logger.error(f"IPC weight update failed: {e}")
             return False, str(e)
+
+
+def _normalized_weight_name(name: str) -> str:
+    """A weight name as the model's own loader would have rewritten it by now.
+
+    Only the aliases the models apply before expert mapping: the decoder-prefix
+    rewrite (`model.language_model.` -> `model.`) and the dropped `self_attn`
+    segment. Anything else is the caller's name, so this stays a small mirror of
+    the loader rather than a second implementation of it.
+    """
+    if "language_model" in name:
+        name = name.replace("model.language_model.", "model.")
+    if ".self_attn." in name:
+        name = name.replace(".self_attn", "")
+    return name
 
 
 def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tensor]]):

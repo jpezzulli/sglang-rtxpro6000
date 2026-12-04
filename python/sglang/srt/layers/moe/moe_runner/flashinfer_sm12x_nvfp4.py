@@ -1,0 +1,608 @@
+"""FlashInfer SM12x CuTe-DSL NVFP4 fused experts for ModelOpt NVFP4 checkpoints.
+
+This is the SM100/SM121-era replacement for the CUTLASS NVFP4 MoE call on
+SM120/SM121 (GeForce Blackwell), and the Flash-Next recipe selects it by name:
+``configs/pennyroyal/serve-flash-next-frspec.sh`` passes
+``--moe-runner-backend flashinfer_sm12x_nvfp4``, while
+``--moe-runner-backend flashinfer_cutlass`` stays available for the matched
+same-version control.  Generic ``auto`` resolution is unchanged.  FlashInfer ships it as the
+``sm12x_nvfp4`` backend of its unified MoE API
+(:class:`flashinfer.fused_moe.SM12xNvfp4Config` plus
+``fused_moe.runners.SM12xNvfp4Runner``); the trtllm-gen NVFP4 MoE kernels that
+every other Blackwell path uses are SM100-only and cannot run here.
+
+Four things make this a different integration from ``flashinfer_cutlass``, and
+they are the reason it lives in its own file rather than in a branch of that one:
+
+* the weight view is built by the donor's own ``prepare_weights`` from
+  *checkpoint-order, unswizzled* tensors, and that helper swaps the gate and up
+  halves itself.  The runner therefore consumes contiguous ``[Gate, Up]`` rows,
+  where the CUTLASS kernel is fed ``[Up, Gate]`` (see
+  ``load_up_proj_weight_first``).
+* the runner takes raw BF16 activations and quantizes them to NVFP4 inside the
+  op against the *inverse* activation global scales of the weight view, so this
+  path needs neither the pre-quantized FP4 dispatch nor the folded
+  ``g1_alphas``/``g2_alphas`` products the flat CUTLASS API expects.
+* the donor returns its *own* contiguous tensors, so publishing them onto the
+  layer naively would keep a second copy of every expert weight (see
+  :meth:`Sm12xNvfp4Experts.prepare`).
+* the runner compiles per shape and keeps mutable scratch per hybrid token bucket
+  *per layer* -- one cache for the monolithic kernel and one for the modular chain
+  -- for the lifetime of the layer, so the forward bounds the bucket ladder to the
+  launch's own capture and prefill maximum and retires buckets no graph references
+  (see :meth:`Sm12xNvfp4Experts._bound_scratch`).
+
+The layer is driven through the runner API directly instead of through
+``MoELayer``: ``SM12xNvfp4Runner`` has exactly one tactic, so ``MoELayer``'s
+cross-backend measurement would only add a timed first call, and its candidate
+pool would have nothing to compare.  What this file reproduces from
+``MoELayer`` is the sequence around that call -- ``check_support()``, ``build()``,
+``pack_inputs()``, ``forward(tactic=-1)``.
+
+CUDA-graph lifetime: kernel compilation and workspace allocation both refuse to
+happen inside stream capture, and the decode graph runner drives the layer for
+every captured batch size before capturing it, which is what warms them.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Optional
+
+import torch
+
+from sglang.srt.distributed import get_tp_group
+from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    use_symmetric_memory,
+)
+from sglang.srt.layers.dp_attention import is_allocation_symmetric
+from sglang.srt.layers.moe.moe_runner.base import (
+    MoeQuantInfo,
+    MoeRunnerConfig,
+    register_fused_func,
+)
+from sglang.srt.runtime_context import (
+    cutedsl_moe_max_num_tokens,
+    get_exec,
+    get_server_args,
+)
+from sglang.srt.utils import is_flashinfer_available
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.moe.token_dispatcher.standard import (
+        StandardCombineInput,
+        StandardDispatchOutput,
+    )
+
+# FlashInfer's own key for this backend; also the weight-view key.
+BACKEND_KEY = "sm12x_nvfp4"
+
+# The activations this runner can quantize: the kernel implements SwiGLU with
+# its default scalars (an optional finite limit selects the modular operators)
+# and ReLU2.
+_GATED_ACTIVATIONS = ("silu",)
+_UNGATED_ACTIVATIONS = ("relu2",)
+
+
+def _flashinfer_moe():
+    if not is_flashinfer_available():
+        raise RuntimeError(
+            "flashinfer_sm12x_nvfp4 MoE requires flashinfer with the SM12x "
+            "CuTe-DSL NVFP4 backend (flashinfer-python 0.7.5.post1 or newer) "
+            "and the CuTe DSL package (nvidia-cutlass-dsl>=4.8.0)."
+        )
+    from flashinfer.fused_moe import MoEActivationPack, MoEConfig, MoEWeightPack
+    from flashinfer.fused_moe.api import (
+        BackendOptions,
+        ExecutionConfig,
+        ExpertConfig,
+        MoEFinalizeConfig,
+        QuantConfig,
+        QuantFormat,
+        ReLU2,
+        RoutingConfig,
+        SM12xNvfp4Config,
+        SwiGLU,
+    )
+    from flashinfer.fused_moe.core import RoutingInputMode
+    from flashinfer.fused_moe.runners import SM12xNvfp4Runner
+
+    return {
+        "MoEActivationPack": MoEActivationPack,
+        "MoEConfig": MoEConfig,
+        "MoEWeightPack": MoEWeightPack,
+        "BackendOptions": BackendOptions,
+        "ExpertConfig": ExpertConfig,
+        "ExecutionConfig": ExecutionConfig,
+        "MoEFinalizeConfig": MoEFinalizeConfig,
+        "QuantConfig": QuantConfig,
+        "QuantFormat": QuantFormat,
+        "ReLU2": ReLU2,
+        "RoutingConfig": RoutingConfig,
+        "SM12xNvfp4Config": SM12xNvfp4Config,
+        "SwiGLU": SwiGLU,
+        "RoutingInputMode": RoutingInputMode,
+        "SM12xNvfp4Runner": SM12xNvfp4Runner,
+    }
+
+
+def sm12x_nvfp4_rejection_reason(
+    *,
+    compute_dtype: Optional[str],
+    concurrent_streams: bool,
+    generic_module_offload: bool,
+    moe_tp_size: int,
+    moe_ep_size: int,
+    a2a_backend: str,
+    is_gated: bool,
+    activation: str,
+    hidden_size: int,
+    intermediate_size: int,
+    gemm1_alpha: Optional[float],
+) -> Optional[str]:
+    """Why this layer cannot run on the SM12x NVFP4 kernel, or None.
+
+    Penny Royal 3.2 is Qwen Flash-Next only, and the QFN recipe selects this
+    backend by name, so there is no automatic-selection matrix here and nothing
+    about model identity is inspected: what remains is the kernel's own dtype,
+    topology and geometry contract, checked at the point the backend is asked for
+    (``--moe-runner-backend flashinfer_cutlass`` remains the explicit alternative).
+    """
+    if compute_dtype not in (None, "auto", "bfloat16"):
+        return (
+            f"dtype={compute_dtype}: the kernel quantizes BF16 activations, so a "
+            "checkpoint running FP16 or FP32 dense activations cannot use it"
+        )
+    if concurrent_streams:
+        return (
+            "--enable-pdmux: decode and split prefill can run concurrently on "
+            "separate streams, and the kernel's per-bucket workspace forbids two "
+            "launches that may run at the same time from sharing it"
+        )
+    if generic_module_offload:
+        return (
+            "--cpu-offload-gb / --offload-group-size: the generic layer offloader "
+            "puts the expert parameters back on the CPU after post-load, while this "
+            "backend's view is bound to those parameters' device storage, so the "
+            "packed experts the graphs and launches read would stay pinned on the "
+            "device. PLE embedding offload (--ple-offload-embedding and the "
+            "buffered CPU n-gram reader) is a different path and is unaffected."
+        )
+    if moe_tp_size != 1:
+        return (
+            f"moe_tp_size={moe_tp_size}: the kernel has no notion of an "
+            "expert-parallel or TP-sharded expert tensor"
+        )
+    if moe_ep_size != 1:
+        return (
+            f"moe_ep_size={moe_ep_size}: expert parallelism is not implemented "
+            "by the sm12x_nvfp4 backend"
+        )
+    if a2a_backend != "none":
+        return (
+            f"moe_a2a_backend={a2a_backend!r}: this backend runs the standard "
+            "pre-routed dispatcher only"
+        )
+    allowed = _GATED_ACTIVATIONS if is_gated else _UNGATED_ACTIVATIONS
+    if activation not in allowed:
+        return f"activation={activation!r} (is_gated={is_gated})"
+    if gemm1_alpha is not None:
+        return f"gemm1_alpha={gemm1_alpha}: only default SwiGLU scalars are supported"
+    if hidden_size % 128:
+        return f"hidden_size={hidden_size} is not a multiple of 128"
+    if intermediate_size % 64:
+        return f"intermediate_size={intermediate_size} is not a multiple of 64"
+    if is_gated and intermediate_size % 128:
+        return (
+            f"intermediate_size={intermediate_size}: the modular gated operators "
+            "need a 128-aligned intermediate size"
+        )
+    if not is_gated and intermediate_size < 128:
+        return (
+            f"intermediate_size={intermediate_size}: the ReLU2 operators require at "
+            "least 128"
+        )
+    return None
+
+
+def _pad(n: int, m: int) -> int:
+    return -(-n // m) * m
+
+
+def prefill_capture_max_num_tokens() -> int:
+    """Largest prefill graph this launch is configured to capture, in tokens.
+
+    ``cutedsl_moe_max_num_tokens`` folds the prefill capture size only for the
+    tensor-compact piecewise backend. A breakable or full prefill graph is
+    admitted from its own resolved bucket list, which may name a num_tokens above
+    the chunked-prefill bound (chunk 4096 with an admitted bucket of 4608 is the
+    example), and capture cannot allocate: a forward that wide would be sliced by
+    a smaller ceiling, the slice scratch would be evicted by the next slice, and
+    the capture itself would then find its workspace missing. The ceiling has to
+    cover it, so the captured shape is one forward and one warm bucket. Reading
+    the published bag rather than ``server_args`` follows a post-publish override
+    the same way the shared CuteDSL derivation does; the list is already the
+    context- and request-capacity-bounded one ``cuda_graph_setup`` resolved, and
+    an empty or absent list means no prefill capture.
+    """
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    graph = getattr(get_exec().graph, "cuda_graph_config", None)
+    if graph is None:
+        return 0
+    prefill = graph.prefill
+    if prefill.backend not in (Backend.FULL, Backend.BREAKABLE, Backend.TC_PIECEWISE):
+        return 0
+    sizes = list(prefill.bs or []) + [prefill.max_bs or 0]
+    return max(sizes)
+
+
+def token_slices(rows: int, ceiling: int) -> list[tuple[int, int]]:
+    """Row ranges of one MoE forward, none wider than the layer's ceiling.
+
+    A forward at or under the ceiling stays one range, so the common case pays no
+    slicing, no concatenation and no second activation buffer.
+    """
+    if rows <= 0:
+        return [(0, 0)]
+    if rows <= ceiling:
+        return [(0, rows)]
+    return [(start, min(start + ceiling, rows)) for start in range(0, rows, ceiling)]
+
+
+@dataclass
+class Sm12xNvfp4Experts:
+    """One FusedMoE layer's prepared SM12x NVFP4 experts.
+
+    ``view`` is the cuTile NVFP4 weight view the kernel reads.  Its weight and
+    scale entries are the layer's *own* registered parameter storage (only
+    reinterpreted into the donor's swizzled shape), so the layer holds one
+    expert weight copy and one scale copy and a weight reload rewrites them in
+    place.  ``runner`` owns this layer's workspaces, which the kernel docstring
+    forbids two layers, or two concurrent launches, from sharing.
+
+    The runner keeps scratch per token bucket for the life of the layer -- one set
+    for the monolithic kernel and one for the modular chain, in two dicts keyed by
+    bucket -- and a bucket's scratch is linear in its row count (about 5 KiB per
+    token of batch at the maintained geometry for the monolithic set, and far more
+    for the modular one, whose intermediate NVFP4 activations and their block
+    scales dominate: ~36 MiB per layer for one 1792-row bucket on this geometry).
+    Every MoE layer holds its own.  Slicing bounds the *largest* bucket, not how
+    many get retained, and a serving process reaches a new prefill width for
+    hours: the donor's own bucket ladder below 4096 has 20 rungs.
+    ``_bound_scratch`` therefore retains at most one non-captured bucket per layer
+    in each map.
+    """
+
+    runner: Any
+    view: Optional[dict] = field(default=None, repr=False)
+    pack: Any = field(default=None, repr=False)
+    activation_pack: Any = field(default=None, repr=False)
+    max_num_tokens: int = 0
+    _scales: tuple = field(default=(), repr=False)
+    # Buckets a CUDA graph recorded: their scratch is referenced by replayed
+    # launches and must outlive this process' eager traffic.
+    _captured_buckets: set = field(default_factory=set, repr=False)
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        num_local_experts: int,
+        top_k: int,
+        hidden_size: int,
+        intermediate_size: int,
+        runner_config: MoeRunnerConfig,
+        device: torch.device,
+    ) -> Sm12xNvfp4Experts:
+        api = _flashinfer_moe()
+        # The bucket ladder this layer can ever reach.  The kernel keeps one
+        # workspace per bucket reached for the layer's life, so the ceiling is
+        # the launch's own per-rank prefill bound (and, with chunking off, the
+        # scheduler will still accept a first prefill of any length: that is
+        # sliced below rather than widening the ladder to the context length).
+        ceiling = max(
+            cutedsl_moe_max_num_tokens(),
+            get_server_args().max_prefill_buffer_tokens() or 0,
+            prefill_capture_max_num_tokens(),
+        )
+        config = api["MoEConfig"](
+            routing=api["RoutingConfig"](
+                num_experts=num_local_experts,
+                top_k=top_k,
+            ),
+            quant=api["QuantConfig"](
+                weight=api["QuantFormat"].NVFP4, activation=api["QuantFormat"].NVFP4
+            ),
+            experts=api["ExpertConfig"](
+                intermediate_size=intermediate_size,
+                local_expert_offset=0,
+                local_num_experts=num_local_experts,
+            ),
+            activation=_activation_config(api, runner_config),
+            backend=api["BackendOptions"](candidates=(api["SM12xNvfp4Config"](),)),
+            execution=api["ExecutionConfig"](tune_max_num_tokens=ceiling),
+            # The sm12x kernel always reduces the routed rows into the output;
+            # use_fused_finalize is a CUTLASS/trtllm knob and this backend
+            # ignores it, so the SGLANG_FLASHINFER_MOE_FUSED_FINALIZE switch
+            # deliberately does not reach here.
+            finalize=api["MoEFinalizeConfig"](do_finalize=True),
+        )
+        runner = api["SM12xNvfp4Runner"](config, device)
+        runner.check_support()
+        runner.build()
+        return cls(runner=runner, max_num_tokens=ceiling)
+
+    def prepare(
+        self,
+        *,
+        w13_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_weight_global_scale: torch.Tensor,
+        w2_weight_global_scale: torch.Tensor,
+        w13_input_scale_quant: torch.Tensor,
+        w2_input_scale_quant: torch.Tensor,
+        num_local_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+        runner_config: MoeRunnerConfig,
+    ) -> None:
+        """Publish the donor's view onto the layer's own resident storage.
+
+        ``SM12xNvfp4Config.prepare_weights`` is the only supported route to the
+        layout this kernel reads: it takes the packed weights and *linear* E4M3
+        block scales as they were loaded, swaps the gate/up halves, and returns
+        the 128x4-swizzled scales the scaled MMA wants.  It returns its own
+        ``contiguous()`` allocations, so simply handing those to the runner (or
+        copying them into a same-shaped parameter and keeping the view) would
+        leave the layer holding a second set of expert weights next to the
+        parameters the loader still owns -- hundreds of MiB per layer.  Instead
+        the result is written back into the registered parameters and the view
+        entries alias that storage, which also keeps the pointers a captured
+        graph recorded valid and lets a weight reload reuse this object.
+
+        The registered scale parameters keep their checkpoint rank-3 shape (the
+        loader and ``update_weights_from_disk`` address them that way); only the
+        view reinterprets the same bytes as the donor's swizzled rank-5 layout.
+        That is exact when the scale tiles need no padding, which is what the
+        check below enforces for this geometry; a geometry that pads rebonds the
+        parameter to the donor tensor instead, since the registered shape changes
+        anyway (as it already does for the CUTLASS path's padded intermediate).
+        """
+        api = _flashinfer_moe()
+        donor = api["SM12xNvfp4Config"].prepare_weights(
+            w13_weight.view(torch.uint8),
+            w13_weight_scale,
+            w13_weight_global_scale.to(torch.float32),
+            w2_weight.view(torch.uint8),
+            w2_weight_scale,
+            w2_weight_global_scale.to(torch.float32),
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation=_activation_config(api, runner_config),
+            source_format="modelopt",
+            device=w13_weight.device,
+        )
+        swizzled = {}
+        for name, param, key, rows, columns in (
+            (
+                "w13_weight_scale",
+                w13_weight_scale,
+                "w1_scale",
+                2 * intermediate_size,
+                hidden_size,
+            ),
+            (
+                "w2_weight_scale",
+                w2_weight_scale,
+                "w2_scale",
+                hidden_size,
+                intermediate_size,
+            ),
+        ):
+            tensor = donor[key]
+            if tensor.numel() != param.numel():
+                raise ValueError(
+                    f"flashinfer_sm12x_nvfp4 cannot repack {name} in place: the "
+                    f"prepared scales need {tensor.numel()} elements, where one "
+                    f"128x4 grid per expert over ({rows}, {columns // 16}) needs "
+                    f"{_pad(rows, 128) * _pad(columns // 16, 4)} and the loaded "
+                    f"parameter holds {param.numel()}"
+                )
+            # Same bytes, the donor's own shape (its swizzled grid, or the linear
+            # one off-device); the runner re-views them for the MMA itself.
+            param.data.view(tensor.shape).copy_(tensor)
+            swizzled[key] = param.data.view(tensor.shape)
+        w13_weight.data.copy_(donor["w1"])
+        w2_weight.data.copy_(donor["w2"])
+
+        if self._scales:
+            resident_g1, resident_g2, resident_a1, resident_a2 = self._scales
+        else:
+            resident_g1 = torch.empty(
+                num_local_experts, dtype=torch.float32, device=w13_weight.device
+            )
+            resident_g2 = torch.empty_like(resident_g1)
+            # One FP32 element each: the runner reads the quantization multiplier
+            # (1 / input_scale), which is what SGLang already keeps as
+            # *_input_scale_quant, and it requires exactly a one-element tensor.
+            resident_a1 = torch.empty(1, dtype=torch.float32, device=w13_weight.device)
+            resident_a2 = torch.empty_like(resident_a1)
+            self._scales = (resident_g1, resident_g2, resident_a1, resident_a2)
+        resident_g1.copy_(w13_weight_global_scale.to(torch.float32).reshape(-1))
+        resident_g2.copy_(w2_weight_global_scale.to(torch.float32).reshape(-1))
+        resident_a1.copy_(w13_input_scale_quant.to(torch.float32).reshape(1))
+        resident_a2.copy_(w2_input_scale_quant.to(torch.float32).reshape(1))
+
+        view = {
+            "w1": w13_weight.data,
+            "w2": w2_weight.data,
+            **swizzled,
+            "w1_global_scale": resident_g1,
+            "w2_global_scale": resident_g2,
+            "w1_input_global_scale": resident_a1,
+            "w2_input_global_scale": resident_a2,
+        }
+        if self.pack is None:
+            self.pack = api["MoEWeightPack"]()
+            self.view = view
+            self.activation_pack = api["MoEActivationPack"]
+        else:
+            # Reload: keep one pack object and one view dict, so the runner, its
+            # captured workspaces and the pointers any graph recorded all stay.
+            self.view.clear()
+            self.view.update(view)
+        self.pack.prepare_for(BACKEND_KEY, self.view)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        rows = hidden_states.shape[0]
+        # A forward wider than the ceiling (an unchunked first prefill can be any
+        # length) is sliced rather than widening the ladder: every bucket above
+        # the ceiling would otherwise retain a workspace for the layer's life.
+        pieces = [
+            self._forward_rows(hidden_states[a:b], topk_ids[a:b], topk_weights[a:b])
+            for a, b in token_slices(rows, self.max_num_tokens)
+        ]
+        return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+
+    def _bound_scratch(self, rows: int) -> None:
+        """Keep one eager scratch bucket per layer, plus every captured one.
+
+        The runner has two scratch caches because it has two operator chains:
+        ``_workspaces`` for the monolithic launch, keyed by the token bucket, and
+        ``_native_workspaces`` for the modular route/FC1/FC2 chain, keyed by
+        ``(token bucket, hidden_size)``. Which one a forward uses is the donor's
+        shape heuristic (on 188 SMs it takes the modular chain for most of the
+        buckets a long prefill reaches, and its Q1 data plus block scales are the
+        bulk of the layer's scratch), so the bound is applied to both maps by
+        bucket, which is the granularity both keys carry.
+
+        Dropping an entry cannot change what any launch computes: every byte of
+        that scratch is rewritten from the inputs on each call, and allocation is
+        legal outside capture, so a width change costs one new request that
+        torch's caching allocator serves from the freed block. The bucket this
+        forward maps to is kept, and so is every bucket a capture recorded --
+        those addresses are inside a graph. Pinning the bucket in both maps is
+        deliberately coarse: the heuristic is deterministic per bucket, so the
+        map that branch does not use stays empty at that key anyway.
+
+        ponytail: per-layer scratch is the donor's rule (its persistent kernels
+        keep private completion counters per layer), so the upgrade is a
+        capacity-independent scratch pool handed in by the caller, not sharing
+        mutable scratch across layers or streams here.
+        """
+        from flashinfer.fused_moe.utils import map_to_hybrid_bucket
+
+        # noqa: SLF001 (donor-owned caches; both are plain dicts keyed by bucket)
+        monolithic = self.runner._workspaces
+        native = self.runner._native_workspaces
+        capacity = map_to_hybrid_bucket(rows, self.max_num_tokens)
+        if torch.cuda.is_current_stream_capturing():
+            # This capture is about to reference the bucket it warms, in
+            # whichever branch it takes, including one already warm.
+            self._captured_buckets.add(capacity)
+            return
+        for held in tuple(monolithic):
+            if held != capacity and held not in self._captured_buckets:
+                del monolithic[held]
+        for held in tuple(native):
+            bucket = held[0] if isinstance(held, tuple) else held
+            if bucket != capacity and bucket not in self._captured_buckets:
+                del native[held]
+
+    def _forward_rows(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        api = _flashinfer_moe()
+        self._bound_scratch(hidden_states.shape[0])
+        act = self.activation_pack(
+            hidden_states_q=hidden_states,
+            hidden_states_scale=None,
+            topk_ids=topk_ids.contiguous(),
+            topk_weights=topk_weights.contiguous(),
+            routing_input_mode=api["RoutingInputMode"].PackedPrecomputed,
+        )
+        # pack_inputs allocates the layer's output buffer, so the symmetric
+        # memory scope has to be open before it runs, not only around the launch.
+        with use_symmetric_memory(
+            get_tp_group(), disabled=not is_allocation_symmetric()
+        ):
+            inputs = self.runner.pack_inputs(act, self.pack)
+            return self.runner.forward(inputs, tactic=-1)
+
+
+def _activation_config(api: dict, runner_config: MoeRunnerConfig):
+    if runner_config.is_gated:
+        if runner_config.activation not in _GATED_ACTIVATIONS:
+            raise ValueError(
+                f"flashinfer_sm12x_nvfp4 supports only {_GATED_ACTIVATIONS} for a "
+                f"gated MoE, got {runner_config.activation!r}"
+            )
+        limit = runner_config.gemm1_clamp_limit or runner_config.swiglu_limit
+        if limit is None:
+            return api["SwiGLU"]()
+        return api["SwiGLU"](limit=float(limit))
+    if runner_config.activation not in _UNGATED_ACTIVATIONS:
+        raise ValueError(
+            f"flashinfer_sm12x_nvfp4 supports only {_UNGATED_ACTIVATIONS} for an "
+            f"ungated MoE, got {runner_config.activation!r}"
+        )
+    return api["ReLU2"]()
+
+
+@dataclass
+class FlashInferSm12xNvfp4MoeQuantInfo(MoeQuantInfo):
+    """Payload for the SM12x NVFP4 fused experts of one layer."""
+
+    experts: Sm12xNvfp4Experts
+
+
+@register_fused_func("none", "flashinfer_sm12x_nvfp4")
+def fused_experts_none_to_flashinfer_sm12x_nvfp4(
+    dispatch_output: StandardDispatchOutput,
+    quant_info: MoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+) -> StandardCombineInput:
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+    from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+    assert isinstance(
+        quant_info, FlashInferSm12xNvfp4MoeQuantInfo
+    ), f"Unexpected quant_info type for flashinfer_sm12x_nvfp4: {type(quant_info)}"
+    assert (
+        not runner_config.apply_router_weight_on_input
+    ), "apply_router_weight_on_input is not supported for FlashInfer SM12x NVFP4 MoE"
+    topk_output = dispatch_output.topk_output
+    assert TopKOutputChecker.format_is_standard(topk_output), (
+        "flashinfer_sm12x_nvfp4 routes on explicit topk ids, so it needs a "
+        f"standard TopKOutput, got {topk_output.format}"
+    )
+    hidden_states = dispatch_output.hidden_states
+    assert hidden_states.dtype is torch.bfloat16, (
+        "flashinfer_sm12x_nvfp4 quantizes its own activations and takes BF16 "
+        f"hidden states, got {hidden_states.dtype}"
+    )
+    assert (
+        hidden_states.is_contiguous()
+    ), "flashinfer_sm12x_nvfp4 needs contiguous hidden states"
+    assert dispatch_output.hidden_states_scale is None, (
+        "flashinfer_sm12x_nvfp4 quantizes BF16 activations itself; a pre-quantized "
+        "dispatch (SGLANG_MOE_NVFP4_DISPATCH) is not supported here"
+    )
+    output = quant_info.experts.forward(
+        hidden_states,
+        topk_output.topk_ids.to(torch.int32),
+        topk_output.topk_weights.to(torch.float32),
+    )
+    return StandardCombineInput(hidden_states=output)
