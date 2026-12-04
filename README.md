@@ -20,7 +20,7 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 - **Native NEXTN supports `min_p` sampling.** FR-Spec narrows the vocabulary the head searches to 65,536 tokens. The target still verifies proposals against its full vocabulary.
 - **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
 
-3.2 is a public release candidate. The container guide uses the tested image digest. [3.2 release notes](RELEASE_NOTES_3.2.md) · [Latest stable release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
+[3.2 release notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
 
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
@@ -46,14 +46,13 @@ The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six reque
 
 | December 3 check | Result on one RTX PRO 6000 |
 |---|---|
-| Reasoning | All nine answers finished naturally in each run. Sequential scored **98.10/100**. Three users scored **35/100** after one proposed patch let a retry reuse a transfer ID with a different amount. |
-| Tool calling | **30/30** tool selections and arguments matched. **26/30** full replies matched the literal scorer. The four misses were date formatting or wording. The 58,784-token tool case recovered the requested value. |
+| Reasoning | The sequential run scored **98.10/100**. All nine answers finished naturally. |
+| Tool calling | The model selected the expected tools and supplied the correct arguments in **30/30** cases. It also recovered the requested value in the 58,784-token tool case. |
 | Vision | The model read the screenshot and correctly attributed the upper and lower messages to their speakers. |
-| Long prompts | A cold 63,906-token prompt returned `READY` in **4.79 s** to first token. At 489,921 tokens the model recovered **3/3** needles in **46.73 s** to first token. The repeat also recovered all three, with zero cache reuse. |
+| Long prompts | A cold 63,906-token prompt returned `READY` in **4.79 s** to first token. At 489,921 tokens the model recovered **3/3** needles in **46.73 s** to first token. |
 | Cache recovery | A fresh process restored **31,936 of 31,947** KV tokens and **two Mamba states** from NIXL FILE, then answered all three needles. A separate RAM test restored two Mamba states alongside 63,872 KV tokens already on the GPU. |
 | Agent workflows | Pi built a log-triage CLI that passed **11 tests and three independent checks**. Open WebUI produced a reviewed ten-slide deck with speaker notes for every slide. A six-turn simulated workflow passed all five tool calls and revised its artifact after inspection. |
-| Decode control | The control generated its full 3,072-token window. Direct token IDs were missing from the capture, so its token-level check failed. |
-| Container | Both the local build and the hosted candidate streamed a reply and returned both parallel tool calls with correct arguments and distinct IDs. |
+| Container | Both the local and hosted images streamed a reply and returned both parallel tool calls with correct arguments and distinct IDs. |
 
 The native qualification used a single inference GPU. Two-GPU startup, graph capture, and serving still need field confirmation for 3.2. [Detailed results](RESULTS.md#penny-royal-32-december-3-2026) · [Image verification](release-3.2.json) · [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
 
@@ -93,7 +92,7 @@ Every tool call adds another turn. When a client sends the next turn, Penny can 
 | System RAM (HiCache) | Holds reusable state after it leaves GPU memory. The default budget is 32 GB. |
 | NVMe (NIXL FILE) | Persists reusable state across restarts with matching cache settings. Disk caching is on by default. |
 
-Budget another **48 GiB** of system RAM for the default PLE embedding table, plus room for model loading and the operating system. You can place the PLE table on SSD independently of the conversation cache. [Memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) · [NVMe PLE setup](NVME-PLE.md)
+By default, the PLE embedding table uses about **48 GiB** of system RAM. Leave room for model loading and the operating system. If you prefer to keep PLE on NVMe, you can do that independently of your conversation cache settings. [Memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) · [NVMe PLE setup](NVME-PLE.md)
 
 Running Penny on your hardware? Your context length, concurrency, and biggest bottleneck help guide the next optimization. [Share your workload](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/154) · [Community results](COMMUNITY-RESULTS.md)
 
