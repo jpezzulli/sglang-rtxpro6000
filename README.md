@@ -36,8 +36,9 @@ On December 3, one 96 GB RTX PRO 6000 sustained **217.58 tokens/s for one reques
 | Four requests generating together | 561.76 | 721.03 | 176 |
 | Six requests generating together | 676.31 | 824.89 | 139 |
 | Pi coding session | 264.99 | 566.02 | 438 |
+| Open WebUI presentation | 231.78 | 558.84 | 1,942 |
 
-The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six request slots, 32 GB HiCache, and normal sampling. The multi-request rates are totals while all requests were generating. The coding rate covers model generation across turns and excludes tool execution. [Run settings and measurement method](RESULTS.md#penny-royal-32-december-3-2026)
+The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six request slots, 32 GB HiCache, and normal sampling. The multi-request rates are totals while all requests were generating. The coding and presentation rates cover model generation across turns, including reasoning. Time spent running tools is excluded. [Run settings and measurement method](RESULTS.md#penny-royal-32-december-3-2026)
 
 <a id="validation-suite"></a>
 <a id="scope-and-limitations"></a>

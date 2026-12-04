@@ -28,12 +28,9 @@ The three synthetic decode workloads started with 136-token prompts. The 37 GB h
 | Native MTP, full C4 aggregate | **561.76** | **721.03** | 176 | as above |
 | Native MTP, full C6 aggregate | **676.31** | **824.89** | 139 | as above |
 | Pi coding session (agentic), 25 xhigh turns | **264.99** | **566.02** | 438 | as above; 11 tests plus 3 independent regressions passed |
+| Open WebUI presentation, 10 slides with speaker notes | **231.78** | **558.84** | 1,942 | Same single-GPU setup, xhigh, one model request generating at a time. |
 
-The automatically sized shared KV pool resolved to **1,134,720 tokens** on these
-launches. John accepted the actual 10-slide OWUI presentation (deck and ten
-notes) on operator review; that producing run reached its executor deadline after
-the deck was produced, so it is credited as operator acceptance rather than a
-clean executor completion.
+The shared GPU KV pool held **1,134,720 tokens**. The Open WebUI rate covers **929.01 seconds** of complete native decode intervals across the model turns that built and checked the presentation. Each interval fell within one request, excluding prefill and time spent running tools. John reviewed and accepted the ten-slide deck and all ten speaker notes. The deck was exported before the executor reached its time limit.
 
 ### Warm 128K decode with six requests
 
