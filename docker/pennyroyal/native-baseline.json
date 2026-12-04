@@ -1,13 +1,14 @@
 {
  "schema": 1,
  "qualified": {
-  "environment": "/opt/sglang/src/.venv",
-  "inspected": "2026-10-29",
+  "environment": "/opt/sglang/candidates/megamoe-3.2-20261202/venv",
+  "inspected": "2026-12-03",
   "python": "3.12.13",
   "platform": "linux-x86_64",
-  "sglang_source": "ab3f41671c80dcf95febd210890b56c039bce2e0",
+  "sglang_source": "8e3106c31d127c2422882853988fdfbb046cce8f",
   "distributions": 232,
-  "note": "the qualified native release environment, one entry per installed distribution; a release build installs exactly this and the image check compares what it installed against it"
+  "note": "the qualified native release environment of the accepted 3.2 source (public 3.1.7 lineage, no upstream rebase claimed): interpreter 3.12.13 with the FastSafetensors overlay on the path above and the accepted source first on PYTHONPATH; one entry per installed distribution; a release build installs exactly this and the image check compares what it installed against it",
+  "overlay": "/opt/sglang/candidates/startup-3.2-fastsafetensors-20261202/packages"
  },
  "packages": {
   "aiohappyeyeballs": {"version": "2.7.1"},
@@ -48,9 +49,9 @@
   "einops": {"version": "0.8.2"},
   "executing": {"version": "2.2.1"},
   "fastapi": {"version": "0.141.1"},
+  "fastsafetensors": {"version": "0.5.0", "sha256": "cf8085203d83abbf2ea37edfb4b007cf1de521ab1cd29b46935f611d68c80d7d", "origin": "https://files.pythonhosted.org/packages/3a/e4/b3b9feac988f3b401789ab6e4f810487e2a844a5fc8dd3021e7a21f930ff/fastsafetensors-0.5.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", "note": "the accepted loader (--load-format fastsafetensors): official cp312 manylinux_2_27/_2_28 linux x86_64 wheel, all 35 checked installed payload files matched it byte-for-byte; declared for the supported platform in python/pyproject.toml so an editable install on Linux x86_64 gets it with no manual step"},
   "filelock": {"version": "3.32.3"},
   "flash-attn-4": {"version": "4.0.0b19"},
-  "flashinfer-cubin": {"version": "0.7.5.post1", "index": "https://flashinfer.ai/whl", "origin": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.5.post1/flashinfer_cubin-0.7.5.post1-py3-none-any.whl", "note": "runtime input, not a dev tool; the packaging step prunes the trtllm-gen payload no RTX target can load"},
   "flashinfer-jit-cache": {"version": "0.7.5.post1+cu130", "index": "https://flashinfer.ai/whl/cu130", "note": "shim wheel; installed with --no-deps so the omitted providers below stay omitted"},
   "flashinfer-jit-cache-sm120f": {"version": "0.7.5.post1+cu130", "index": "https://flashinfer.ai/whl/cu130", "note": "the only provider this GPU family loads; the other five providers of the shim metadata stay omitted (see check_dependencies.py)"},
   "flashinfer-python": {"version": "0.7.5.post1"},
@@ -196,7 +197,7 @@
   "setuptools-scm": {"version": "10.2.1", "class": "build"},
   "sgl-deep-ep": {"version": "0.1.2", "note": "plain PyPI wheel; the SGLang cu130 index publishes the same version as 0.1.2+cu130/0.1.5.post3+cu130, which the qualified baseline does not carry"},
   "sgl-deep-gemm": {"version": "0.1.5.post3", "note": "plain PyPI wheel; the SGLang cu130 index publishes the same version as 0.1.2+cu130/0.1.5.post3+cu130, which the qualified baseline does not carry"},
-  "sglang": {"version": "0.5.19.dev980+gfe35e1d81", "class": "source-editable", "version_base": "0.5.19", "note": "native metadata is stale for the actual source ab3f41671c80dcf95febd210890b56c039bce2e0; the image installs this editable from its own checkout and is checked against the commit-derived version, never against this string"},
+  "sglang": {"version": "0.5.24.dev641+g87c35c28e", "class": "source-editable", "version_base": "0.5.19", "note": "provenance only, never a runtime source: stale editable metadata installed at an earlier origin (g87c35c28e); the imported source is the release head and the image derives its own checkout version as 0.5.19+g<image revision> (version_base), which is the published image version-base convention and is separate from the Penny Royal 3.2.0 user version and from this stale native string"},
   "sglang-kernel": {"version": "0.4.6.post1", "origin": "https://files.pythonhosted.org/packages/d9/d9/fd8d0b81f6e14bb1f5afcdbe99e7cd8a3862b7b70450660217ad70df59ee/sglang_kernel-0.4.6.post1-cp310-abi3-manylinux2014_x86_64.whl", "sha256": "5fee1007113c988bf6d448eca4706f7959631d449a429eb790a70bf89ab0ef04", "note": "exact PyPI wheel; the qualified version carries no local build tag, and the SGLang cu130 index's 0.4.6.post1+cu130 sibling is a different build"},
   "shellingham": {"version": "1.5.4"},
   "six": {"version": "1.17.0"},
