@@ -194,7 +194,7 @@ export SGLANG_MAMBA_CONV_DTYPE="$MAMBA_CONV_DTYPE"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
 export TOKENIZERS_PARALLELISM=false
 # The startup summary would otherwise report every DFLASH launch as the 27B one.
-export PENNYROYAL_PROFILE_LABEL="Flash-Next NVFP4 + DFlash2 (DFLASH, FR-Spec, routed widths)"
+export PENNYROYAL_PROFILE_LABEL="Flash-Next NVFP4 + DFlash2 (DFLASH, FR-Spec, routed widths) (deprecated)"
 
 # TP selects a topology, it never grants GPUs: refuse to launch when the
 # requested ranks (plus a dedicated cuda:N preprocessor) exceed what is
@@ -239,7 +239,7 @@ case "$ONLINE_FP8_PRECISION" in
   *) if [[ "${SGLANG_SM120_ONLINE_MXFP8:-}" == true ]]; then ONLINE_FP8_PRECISION=rowwise_fp8; else ONLINE_FP8_PRECISION=false; fi ;;
 esac
 echo "Media preprocessing: $SGLANG_MM_PREPROCESS_DEVICE ($IMAGE_PROCESSOR_BACKEND); model GPU: cuda:0"
-printf 'Pennyroyal profile: Flash-Next NVFP4 + DFlash2 / FR-Spec (routed block 6 at C1, block 4 at C2+)\n  runtime: %s\n  target: %s\n  draft: %s\n  token map: %s\n  width policy: %s\n  cache root: %s\n  NIXL root: %s\n' \
+printf 'Pennyroyal profile: Flash-Next NVFP4 + DFlash2 / FR-Spec (routed block 6 at C1, block 4 at C2+) (deprecated)\n  runtime: %s\n  target: %s\n  draft: %s\n  token map: %s\n  width policy: %s\n  cache root: %s\n  NIXL root: %s\n' \
   "$SGLANG_EXE" "$TARGET_MODEL" "$DRAFT_MODEL" "$TOKEN_MAP" "$ADAPTIVE_CONFIG" "$CACHE_BASE" "${NIXL_STORAGE_BASE:-off}"
 if [[ "$NIXL" != on ]]; then
   echo "NIXL disk tier: off; GPU radix cache and host-RAM HiCache only"

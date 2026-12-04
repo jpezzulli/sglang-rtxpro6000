@@ -233,15 +233,18 @@ class ProfileRoutingTests(config_suite.FixtureMixin, unittest.TestCase):
             plan.summary[1],
         )
 
-    def test_native_mtp_is_the_default_and_labels_stay_maintained(self):
+    def test_native_mtp_is_the_default_and_deprecated_labels_name_the_rest(self):
         # A fresh setup starts on the maintained native-MTP FR-Spec profile in
-        # both modes, and no current profile label calls anything deprecated.
+        # both modes. As of 3.2 only the two native-MTP Flash-Next profiles are
+        # maintained; the 27B and Flash-Next DFlash2 profiles are labelled
+        # deprecated where people select or launch them, while their legacy IDs
+        # and saved selections keep working.
         self.assertEqual(pc.default_profile("native"), "next")
         self.assertEqual(pc.default_profile("container"), "next")
         for maintained in ("next", "next-plain"):
             self.assertNotIn("deprecated", pc.PROFILE_LABEL[maintained])
-        self.assertNotIn("deprecated", pc.PROFILE_LABEL["next-dflash2"])
-        self.assertNotIn("deprecated", pc.PROFILE_LABEL["27b"])
+        for deprecated in ("next-dflash2", "27b"):
+            self.assertIn("deprecated", pc.PROFILE_LABEL[deprecated])
         # The explicit DFlash2 choice survives, saved file or ambient: an
         # operator who picked next-dflash2 keeps it across the default change.
         saved = pc.config_from_text(
