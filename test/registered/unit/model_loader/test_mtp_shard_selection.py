@@ -119,7 +119,9 @@ def _partial_index_checkpoint(folder):
 # The hints the model itself declares, matched against the keys it reads.
 PLE_HINTS = PLE_HOST_RAM_KEY_HINTS
 PLE_PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
-PLE_TABLE_KEY = "model.language_model.layers.3.ple.ple_embedding.ngram_embedding.shard_7.weight"
+PLE_TABLE_KEY = (
+    "model.language_model.layers.3.ple.ple_embedding.ngram_embedding.shard_7.weight"
+)
 PLE_SHARD0_KEY = PLE_PREFIX + "shard_0.weight"
 PLE_SCALE_KEY = PLE_PREFIX + "weight_scale"
 PREPARED_SCALE_KEY = (
@@ -260,16 +262,16 @@ class TestFilterSafetensorsFilesByKeyHints(CustomTestCase):
     def test_multiple_hints_and_order_preserved(self):
         files = _mixed_checkpoint(self.folder)
         # Hint matching two shards: order follows the input list, not the OS.
-        selected = filter_safetensors_files_by_key_hints(
-            files, ("mtp", "layers.1")
-        )
+        selected = filter_safetensors_files_by_key_hints(files, ("mtp", "layers.1"))
         self.assertEqual(selected, [files[1], files[2]])
 
     def test_no_matching_keys_keeps_all_files(self):
         # Checkpoint whose shards hold no hint key at all: the draft would load
         # nothing today, so keep the exact existing full scan.
         files = _write_shard(
-            self.folder, "model-only.safetensors", {"layers.0.q_proj.weight": torch.ones(1)}
+            self.folder,
+            "model-only.safetensors",
+            {"layers.0.q_proj.weight": torch.ones(1)},
         )
         selected = filter_safetensors_files_by_key_hints([files], ("mtp",))
         self.assertEqual(selected, [files])
@@ -277,8 +279,12 @@ class TestFilterSafetensorsFilesByKeyHints(CustomTestCase):
     def test_missing_index_still_selects_by_header(self):
         # No index on disk at all: stock eligibility is unchanged (all files),
         # and header selection does not need an index.
-        s1 = _write_shard(self.folder, "model-1.safetensors", {"mtp.fc.weight": torch.ones(1)})
-        s2 = _write_shard(self.folder, "model-2.safetensors", {"layers.0.q.weight": torch.ones(1)})
+        s1 = _write_shard(
+            self.folder, "model-1.safetensors", {"mtp.fc.weight": torch.ones(1)}
+        )
+        s2 = _write_shard(
+            self.folder, "model-2.safetensors", {"layers.0.q.weight": torch.ones(1)}
+        )
 
         selected = filter_safetensors_files_by_key_hints([s1, s2], ("mtp",))
         self.assertEqual(selected, [s1])
@@ -291,9 +297,7 @@ class TestFilterSafetensorsFilesByKeyHints(CustomTestCase):
         with open(corrupt, "w") as f:
             f.write("not a safetensors file")
 
-        selected = filter_safetensors_files_by_key_hints(
-            files + [corrupt], ("mtp",)
-        )
+        selected = filter_safetensors_files_by_key_hints(files + [corrupt], ("mtp",))
         self.assertEqual(selected, [files[1], corrupt])
 
     def test_separate_mtp_file_outside_index_is_kept(self):
@@ -304,9 +308,7 @@ class TestFilterSafetensorsFilesByKeyHints(CustomTestCase):
             self.folder, "mtp.safetensors", {"mtp.fc.weight": torch.ones(1)}
         )
 
-        selected = filter_safetensors_files_by_key_hints(
-            files + [extra], ("mtp",)
-        )
+        selected = filter_safetensors_files_by_key_hints(files + [extra], ("mtp",))
         self.assertEqual(selected, [files[1], extra])
 
 
@@ -386,9 +388,11 @@ class TestLoaderWiring(CustomTestCase):
         ), mock.patch.object(
             loader_module, "get_server_args", lambda: None
         ):
-            return dict(loader_module.DefaultModelLoader(
-                self._load_config(load_format, extra_config)
-            )._get_weights_iterator(source))
+            return dict(
+                loader_module.DefaultModelLoader(
+                    self._load_config(load_format, extra_config)
+                )._get_weights_iterator(source)
+            )
 
     def test_source_init_new_reads_model_attr(self):
         model_config = SimpleNamespace(model_path=self.folder, revision=None)
