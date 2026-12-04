@@ -560,7 +560,11 @@ class TestBufferModeBeliefSlicing(unittest.TestCase):
         return cache
 
     def _settle(self, written_pages):
-        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+        # Import for the module load itself (buffer_mode registration); the
+        # name is unused here because self._pipeline() builds the object.
+        from sglang.srt.mem_cache.buffer_mode.pipeline import (  # noqa: F401
+            BufferModePipeline,
+        )
 
         hashes = [f"h{i}" for i in range(_PAGES)]
         cache = self._cache_stub()
