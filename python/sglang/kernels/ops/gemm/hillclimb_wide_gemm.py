@@ -48,8 +48,20 @@ def i_enabled() -> bool:
 # ----------------------------------------------------------------------------------------------
 @triton.jit
 def _w8a16_mtile_kernel(
-    x_ptr, w_ptr, s_ptr, y_ptr, M, N, K, stride_xm, stride_wn, stride_ym,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, EVEN_K: tl.constexpr,
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    y_ptr,
+    M,
+    N,
+    K,
+    stride_xm,
+    stride_wn,
+    stride_ym,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    EVEN_K: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -70,12 +82,17 @@ def _w8a16_mtile_kernel(
         else:
             k_mask = kk < K
             w = tl.load(w_rows + kk[None, :], mask=k_mask[None, :], other=0.0)
-            x = tl.load(x_rows + kk[None, :], mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+            x = tl.load(
+                x_rows + kk[None, :], mask=m_mask[:, None] & k_mask[None, :], other=0.0
+            )
         acc += tl.dot(x, tl.trans(w.to(tl.bfloat16)), out_dtype=tl.float32)
     scale = tl.load(s_ptr + offs_n, mask=n_mask, other=0.0)
     out = (acc * scale[None, :]).to(tl.bfloat16)
-    tl.store(y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :], out,
-             mask=m_mask[:, None] & n_mask[None, :])
+    tl.store(
+        y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :],
+        out,
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
 
 
 def _launch_tile(x, w, s, y, cfg):
@@ -84,8 +101,22 @@ def _launch_tile(x, w, s, y, cfg):
     N = w.shape[0]
     grid = (triton.cdiv(M, bm), triton.cdiv(N, bn))
     _w8a16_mtile_kernel[grid](
-        x, w, s, y, M, N, K, x.stride(0), w.stride(0), y.stride(0),
-        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=K % bk == 0, num_warps=warps, num_stages=stages,
+        x,
+        w,
+        s,
+        y,
+        M,
+        N,
+        K,
+        x.stride(0),
+        w.stride(0),
+        y.stride(0),
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        EVEN_K=K % bk == 0,
+        num_warps=warps,
+        num_stages=stages,
     )
 
 
@@ -102,9 +133,13 @@ def _scratch(device, slot):
     ws = _WS.get(key)
     if ws is None:
         if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("w8a16_wide split-K scratch must be prealloc'd before CUDA graph capture")
-        ws = (torch.empty(_WS_FLOATS, dtype=torch.float32, device=device),
-              torch.zeros(_WS_COUNTERS, dtype=torch.int32, device=device))
+            raise RuntimeError(
+                "w8a16_wide split-K scratch must be prealloc'd before CUDA graph capture"
+            )
+        ws = (
+            torch.empty(_WS_FLOATS, dtype=torch.float32, device=device),
+            torch.zeros(_WS_COUNTERS, dtype=torch.int32, device=device),
+        )
         _WS[key] = ws
     return ws
 
@@ -119,7 +154,9 @@ def prealloc(device) -> None:
 def _splitk_fits(N, cfg):
     _, bn, bk, splits, warps, stages, m_pad = cfg
     nb = triton.cdiv(N, bn)
-    return splits == 1 or (nb <= _WS_COUNTERS and nb * splits * m_pad * bn <= _WS_FLOATS)
+    return splits == 1 or (
+        nb <= _WS_COUNTERS and nb * splits * m_pad * bn <= _WS_FLOATS
+    )
 
 
 def _launch_splitk(x, w, s, y, cfg):
@@ -132,12 +169,43 @@ def _launch_splitk(x, w, s, y, cfg):
     assert M <= m_pad and _splitk_fits(N, cfg)
     ws, cnt = _scratch(x.device, g._SLOT)
     g._w8a16_gemv_kernel[(triton.cdiv(N, bn), splits)](
-        x, w, s, y, y, ws, cnt, x, x, M, N, K,
-        x.stride(0), x.stride(1), w.stride(0), w.stride(1), y.stride(0), y.stride(1), y.stride(0),
-        x.stride(0), 0.0,
-        SPLIT_N=0, PER_CHANNEL=True, BLOCK_N=bn, BLOCK_K=bk, M_PAD=m_pad, SPLITS=splits,
-        EVEN_K=K % bk == 0, W_KN=False, USE_DOT=True, USE_PDL=PDL, SEG_NB0=0, NORM_G=0,
-        NORM_SIGMOID=False, launch_pdl=PDL, num_warps=warps, num_stages=stages,
+        x,
+        w,
+        s,
+        y,
+        y,
+        ws,
+        cnt,
+        x,
+        x,
+        M,
+        N,
+        K,
+        x.stride(0),
+        x.stride(1),
+        w.stride(0),
+        w.stride(1),
+        y.stride(0),
+        y.stride(1),
+        y.stride(0),
+        x.stride(0),
+        0.0,
+        SPLIT_N=0,
+        PER_CHANNEL=True,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        M_PAD=m_pad,
+        SPLITS=splits,
+        EVEN_K=K % bk == 0,
+        W_KN=False,
+        USE_DOT=True,
+        USE_PDL=PDL,
+        SEG_NB0=0,
+        NORM_G=0,
+        NORM_SIGMOID=False,
+        launch_pdl=PDL,
+        num_warps=warps,
+        num_stages=stages,
     )
 
 
@@ -162,16 +230,65 @@ TUNED = {
     # lever J (jlin/sweep-<shape>-<32|64>.json, 2026-11-24; 48-row calls use the 64 entry). Same-config
     # run-to-run spread on the 2560x6144 shape was up to ~25%, so these are "clearly better than ~40 us", not
     # fine-tuned optima. A ("off",) entry keeps the current CUTLASS W8A8 path for that shape/bucket.
-    (2560, 6144, 32): ("tile", 16, 32, 256, 4, 3),            # GDN out_proj / attn o_proj   14.3 us
-    (2560, 6144, 64): ("splitk", 32, 256, 2, 4, 3, 64),       # 14.7-20.1 us (tile 19.5-19.9)
-    (16384, 2560, 32): ("tile", 16, 64, 128, 4, 3),           # GDN in_proj_qkvz             29.4 us
-    (16384, 2560, 64): ("splitk", 128, 128, 1, 8, 3, 64),     # 31.9 us (tile 38.8)
-    (13312, 2560, 32): ("tile", 16, 64, 128, 4, 3),           # attention qkv                24.6 us
-    (13312, 2560, 64): ("tile", 64, 128, 128, 8, 3),          # 33.9 us (splitk 33.3)
-    (1280, 2560, 32): ("tile", 16, 32, 256, 4, 3),            # shared-expert gate_up         6.1 us
-    (1280, 2560, 64): ("tile", 16, 32, 256, 4, 3),            #                               6.3 us
-    (2560, 640, 32): ("tile", 16, 32, 256, 4, 3),             # shared-expert down            3.4 us
-    (2560, 640, 64): ("tile", 16, 32, 128, 4, 3),             #                               3.8 us
+    (2560, 6144, 32): (
+        "tile",
+        16,
+        32,
+        256,
+        4,
+        3,
+    ),  # GDN out_proj / attn o_proj   14.3 us
+    (2560, 6144, 64): ("splitk", 32, 256, 2, 4, 3, 64),  # 14.7-20.1 us (tile 19.5-19.9)
+    (16384, 2560, 32): (
+        "tile",
+        16,
+        64,
+        128,
+        4,
+        3,
+    ),  # GDN in_proj_qkvz             29.4 us
+    (16384, 2560, 64): ("splitk", 128, 128, 1, 8, 3, 64),  # 31.9 us (tile 38.8)
+    (13312, 2560, 32): (
+        "tile",
+        16,
+        64,
+        128,
+        4,
+        3,
+    ),  # attention qkv                24.6 us
+    (13312, 2560, 64): ("tile", 64, 128, 128, 8, 3),  # 33.9 us (splitk 33.3)
+    (1280, 2560, 32): (
+        "tile",
+        16,
+        32,
+        256,
+        4,
+        3,
+    ),  # shared-expert gate_up         6.1 us
+    (1280, 2560, 64): (
+        "tile",
+        16,
+        32,
+        256,
+        4,
+        3,
+    ),  #                               6.3 us
+    (2560, 640, 32): (
+        "tile",
+        16,
+        32,
+        256,
+        4,
+        3,
+    ),  # shared-expert down            3.4 us
+    (2560, 640, 64): (
+        "tile",
+        16,
+        32,
+        128,
+        4,
+        3,
+    ),  #                               3.8 us
 }
 
 
@@ -187,9 +304,17 @@ def plan(M: int, N: int, K: int):
 
 def supported(x, w, scale) -> bool:
     return (
-        x.dim() == 2 and MIN_M <= x.shape[0] <= MAX_M and x.dtype is torch.bfloat16 and x.stride(1) == 1
-        and w.dim() == 2 and w.dtype is torch.float8_e4m3fn and w.stride(1) == 1 and w.shape[1] == x.shape[1]
-        and scale.dtype is torch.float32 and scale.numel() == w.shape[0] and scale.is_contiguous()
+        x.dim() == 2
+        and MIN_M <= x.shape[0] <= MAX_M
+        and x.dtype is torch.bfloat16
+        and x.stride(1) == 1
+        and w.dim() == 2
+        and w.dtype is torch.float8_e4m3fn
+        and w.stride(1) == 1
+        and w.shape[1] == x.shape[1]
+        and scale.dtype is torch.float32
+        and scale.numel() == w.shape[0]
+        and scale.is_contiguous()
         and x.device == w.device
         and plan(x.shape[0], w.shape[0], w.shape[1])[0] != "off"
     )
@@ -203,7 +328,11 @@ def w8a16_gemv_wide(x, w, scale, cfg=None, out=None, tag="?"):
     M, K = x.shape
     N = w.shape[0]
     s = scale.reshape(-1)
-    y = out if out is not None else torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+    y = (
+        out
+        if out is not None
+        else torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+    )
     if cfg is None:
         cfg = plan(M, N, K)
         key = (tag, N, K, M)
@@ -211,7 +340,9 @@ def w8a16_gemv_wide(x, w, scale, cfg=None, out=None, tag="?"):
             _SEEN.add(key)
             import logging
 
-            logging.getLogger(__name__).info("hillclimb %s wide W8A16: N=%d K=%d M=%d cfg=%s", tag, N, K, M, cfg)
+            logging.getLogger(__name__).info(
+                "hillclimb %s wide W8A16: N=%d K=%d M=%d cfg=%s", tag, N, K, M, cfg
+            )
     if cfg[0] == "tile":
         _launch_tile(x, w, s, y, cfg)
     else:
