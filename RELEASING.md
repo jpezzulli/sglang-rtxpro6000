@@ -67,10 +67,20 @@ profile's launch path.
 
 ## Publication
 
-When the container build or packaging changes, build the candidate image and
-boot it for a quick generation/tool check before publishing the release. Reuse
-the completed runtime qualification, and promote the checked image digest
-without rebuilding it.
+Build order depends on what the release changes. For substantial changes to
+the loader, GPU build stack, dependencies or container recipe (the settled
+October gate for major packaging changes), first build the candidate **locally**
+from the exact source and Dockerfile, verify package parity, and run a
+single-profile generation/tool smoke on the target hardware; only then use that
+proven recipe and source for the **hosted** build, and verify the actual hosted
+image and its digest before publication. Minor packaging changes keep the
+proportionate path above — build the candidate image and boot it for a quick
+generation/tool check before publishing — and either route accepts an explicitly
+agreed exception with its scope and date recorded on the release item. For the
+current candidate, the local and hosted builds of `f51946489275` have **both
+started and neither is a pass yet**; nothing publishes until the hosted image
+and digest are checked. Reuse the completed runtime qualification, and promote
+the checked image digest without rebuilding it.
 
 - [ ] README/documentation and configurator gates above are both complete for this candidate; a runtime test pass does not complete these gates.
 - [ ] John approves the final release notes and publication.
