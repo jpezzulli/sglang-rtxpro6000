@@ -67,10 +67,14 @@ profile's launch path.
 
 ## Publication
 
-When the container build or packaging changes, build the candidate image and
-boot it for a quick generation/tool check before publishing the release. Reuse
-the completed runtime qualification, and promote the checked image digest
-without rebuilding it.
+For substantial changes to the loader, GPU build stack, dependencies or
+Dockerfile, build the candidate locally from the exact source and recipe first.
+Verify package parity and run generation and tool calls on the maintained
+profile on the target hardware. Then build that source and recipe in GitHub
+Actions and verify the hosted image and digest before publication. For minor
+packaging changes, build and smoke-test the candidate image. Record any agreed
+exception and its scope and date on the release item. Reuse accepted runtime
+qualification and promote the verified digest without rebuilding.
 
 - [ ] README/documentation and configurator gates above are both complete for this candidate; a runtime test pass does not complete these gates.
 - [ ] John approves the final release notes and publication.

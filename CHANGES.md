@@ -2,8 +2,10 @@
 
 ## 3.2 — Flash-Next native NEXTN is the only maintained profile
 
-**Public release candidate — not yet published.** No image digest or build ID
-exists; the planned convention is `3.2.0` / `pennyroyal-v3.2.0` /
+**Public release candidate — publication pending.** A candidate image build is in
+progress ([Actions run 47239652586](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/47239652586),
+build source `f51946489275`); the immutable release tag and verified image digest
+are recorded on publication. Convention `3.2.0` / `pennyroyal-v3.2.0` /
 `v3.2.0`. The latest published release remains 3.1.7 below.
 
 - As of 3.2 the maintained profile is Qwen3.8 Flash-Next with native NEXTN MTP
@@ -11,10 +13,12 @@ exists; the planned convention is `3.2.0` / `pennyroyal-v3.2.0` /
   default). **27B and every DFlash2 profile are deprecated** — recipes and saved
   selections keep launching, no new tuning — and are labelled deprecated in the
   configurator, the launch banners and the container `--help`.
-- Everyday-path work: faster checkpoint startup (intentional FastSafetensors
-  load), `min_p` on native NEXTN, real cache-tier reporting (the device / host /
-  FILE tokens each request reuses), and HiCache/NIXL recovery and admission
-  fixes. The target runs FlashInfer SM12x NVFP4 with a CUTLASS NEXTN draft.
+- Everyday-path work: faster checkpoint startup on the two native NEXTN paths
+  (intentional FastSafetensors load), `min_p` on native NEXTN, per-request cache
+  reporting (which tiers each
+  request reused), and HiCache/NIXL recovery and admission
+  fixes. The FlashInfer SM12x NVFP4 target applies to the TP1 FR-Spec path
+  (plain NEXTN and a TP2 fallback use CUTLASS).
 - Compatibility: the direct tensor-update HTTP endpoint
   (`/update_weights_from_tensor`) was removed; `from_disk`, `from_distributed`
   and `from_ipc` are unchanged.

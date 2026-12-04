@@ -9,7 +9,8 @@
 
 Run long conversations, coding agents, and tool-heavy workflows on your own
 hardware. Penny Royal is an SGLang-derived runtime tuned for **NVIDIA RTX PRO
-6000 Blackwell (SM120), with one card (TP1) or two (TP2)**.
+6000 Blackwell (SM120)** — qualified on one card (TP1); two-card (TP2) support
+awaits community confirmation.
 
 **Persistent conversation caching is at the heart of Penny.** HiCache and NIXL
 keep reusable state in system RAM and on NVMe, beyond what fits on the GPU,
@@ -23,8 +24,9 @@ so long-running sessions can pick up from cached history.
 
 **Penny Royal 3.2 (public release candidate).** The one maintained model is
 **Qwen3.8 Flash-Next NVFP4 with native NEXTN MTP** — FR-Spec by default,
-automatic KV sizing, the FlashInfer SM12x NVFP4 target with a CUTLASS NEXTN
-draft, and `min_p` now available. On one RTX PRO 6000 it sustains **676 tok/s
+automatic KV sizing, a FlashInfer SM12x NVFP4 target on the TP1 FR-Spec path
+(plain NEXTN and a TP2 fallback use CUTLASS), and
+`min_p` now available. On one RTX PRO 6000 it sustains **676 tok/s
 across six concurrent requests** ([full results](RESULTS.md#penny-royal-32-december-3-2026)).
 **27B and every DFlash2 profile are deprecated:** still selectable and saved
 selections preserved, but no new tuning and serving not re-qualified on this
@@ -40,7 +42,7 @@ Flash-Next expandable segments off, image
 
 <a id="dflash2-maturity"></a>
 
-> **DFlash2 (deprecated as of 3.2):** 27B and Flash-Next DFlash2 remain launchable with saved selections, but neither takes new tuning. Both needed extra host RAM for the draft cache — **24.83 GB extra** in our 27B run. The maintained path is Flash-Next native NEXTN MTP. [RAM guidance](CONFIGURATION.md#capacity-and-memory).
+> **DFlash2 (deprecated as of 3.2):** 27B and Flash-Next DFlash2 saved profile IDs stay selectable, but neither takes new tuning. Both needed extra host RAM for the draft cache — **24.83 GB extra** in our 27B run. The maintained path is Flash-Next native NEXTN MTP. [RAM guidance](CONFIGURATION.md#capacity-and-memory).
 
 <a id="hicache-and-nixl"></a>
 

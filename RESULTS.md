@@ -54,9 +54,9 @@ clean executor completion.
   logged **zero** cached-token reuse.
 - **Fresh-process NIXL FILE restore:** on a separate native FILE restart, the
   first turn reused **31,936 of 31,947** KV tokens plus **2** Mamba states, and
-  the following turn reused **32,064** tokens. A heavier-churn host case loaded
-  **2** Mamba states / **63,872** device-resident KV and recomputed rather than
-  mis-restoring.
+  the following turn reused **32,064** tokens. In a separate host-cache test,
+  the server reloaded **2** Mamba states for **63,872** KV tokens already
+  resident on the GPU. Under heavier churn, it recomputed the prefix.
 
 ### FastSafetensors startup comparison (intermediate, December 2)
 

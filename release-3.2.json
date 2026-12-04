@@ -5,7 +5,7 @@
     "is_draft": true,
     "publication_approved": false,
     "published": false,
-    "container": "Not built yet: no publication, build ID or image digest exists. Planned artifact convention 3.2.0 / pennyroyal-v3.2.0 / v3.2.0. Latest published downloads stay 3.1.7 until publication."
+    "container": "Candidate image build in progress (see source.image). A separate stable publication — the immutable release tag and the verified index digest — is pending; latest published downloads stay 3.1.7 until then. Artifact convention 3.2.0 / pennyroyal-v3.2.0 / v3.2.0."
   },
   "source": {
     "previous_public_release": {
@@ -14,15 +14,19 @@
     },
     "accepted_qualification_source": "8e3106c31d127c2422882853988fdfbb046cce8f",
     "candidate_ref": "work/3.2rc1",
-    "candidate_note": "Public release candidate. The runtime work is already on the branch; this release preparation moves version assets, the container image default, user-visible profile labels and documentation, and adds these notes and the Dec 3 qualification rows. No runtime feature change and no image build are included here.",
+    "candidate_note": "Public release candidate. The runtime work is already on the branch; this release preparation moves version assets, the container image default, user-visible profile labels and documentation, and adds these notes and the Dec 3 qualification rows. No runtime feature change is included here.",
     "release_tag": "pennyroyal-v3.2.0",
     "release_tag_note": "The immutable annotated tag is cut at publication; it is not created here and no SHA is assumed.",
     "publication": "pending",
     "image": {
       "tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0",
+      "build_source": "f51946489275906880cb8dde2ba3587073f18f24",
+      "build_source_note": "The image build source is distinct from the accepted native qualification source 8e3106c31d127c2422882853988fdfbb046cce8f.",
+      "build_run": 47239652586,
+      "build_status": "in_progress",
+      "build_run_url": "https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/47239652586",
       "digest": null,
-      "build_run": null,
-      "note": "Publication and image fields are pending; nothing is asserted before it exists."
+      "note": "Candidate image build started; the published tag and index digest are recorded only after verification, so no publication tag or digest is asserted yet."
     }
   },
   "profile_policy": {
@@ -33,12 +37,11 @@
   },
   "changes": [
     {
-      "summary": "Faster checkpoint startup via intentional FastSafetensors load.",
-      "profiles": ["Every profile"],
-      "note": "Packaging/Dockerfile, dependency pins and the FlashInfer/FastSafetensors runtime launch parity belong to the separate package-integration task."
+      "summary": "Faster checkpoint startup via intentional FastSafetensors load on the two native NEXTN Flash-Next launch paths (FR-Spec and plain).",
+      "profiles": ["Flash-Next native NEXTN MTP (next, next-plain)"]
     },
     {
-      "summary": "Target runs the FlashInfer SM12x NVFP4 path with a CUTLASS NEXTN draft.",
+      "summary": "The FlashInfer SM12x NVFP4 target path applies to the TP1 FR-Spec launch; the plain NEXTN path and the TP2 fallback use CUTLASS. The native NEXTN drafter's BF16 routed experts use the FlashInfer CUTLASS backend.",
       "profiles": ["Flash-Next native NEXTN MTP"]
     },
     {
@@ -47,7 +50,7 @@
       "credit": "aiueo52 (#47)"
     },
     {
-      "summary": "Cache-tier reporting now states, per request, the device / host (HiCache) / FILE (NIXL) tokens actually reused rather than one lumped figure.",
+      "summary": "Per-request cache-tier reporting: which tiers (device / host HiCache / FILE NIXL) each request reused, rather than one lumped figure.",
       "profiles": ["Flash-Next native NEXTN MTP"]
     },
     {
@@ -55,10 +58,15 @@
       "profiles": ["Flash-Next native NEXTN MTP"]
     },
     {
+      "summary": "Wide verify and grouped QSA paths (used in the Dec 3 measurement).",
+      "profiles": ["Flash-Next native NEXTN MTP"],
+      "credit": "Lesilva (wide/grouped QSA lineage)"
+    },
+    {
       "pr": 181,
       "summary": "Container Prometheus multiprocess metrics land on the shared memory mount.",
       "profiles": ["Every container profile"],
-      "credit": "Ray Chang / @CJRChang via the original PR #181; wide/grouped QSA lineage from Lesilva"
+      "credit": "Ray Chang / @CJRChang via the original PR #181"
     },
     {
       "issue": 169,
@@ -86,7 +94,7 @@
     "note": "Those are the operator's live preference, not public defaults. The 37 GB / 4 GB figure is the everyday operator selection and is kept separate from the 32 GB qualification measurements below."
   },
   "validation": {
-    "review": "Release preparation: version, labels, documentation and the Dec 3 measurement rows. No runtime feature change here, no image build, no publication assertion. A new version does not change an already-running service.",
+    "review": "Release preparation: version, labels, documentation and the Dec 3 measurement rows. No runtime feature change here and no publication assertion; the candidate image build has started (source.image). A new version does not change an already-running service.",
     "cpu": "Configurator, recipe and startup identity checks run on CPU: the standalone pennyroyal setup/config/recipes/startup-summary suite and the container-launch, startup-version and Flash-Next DFlash2 profile unit tests pass with the 3.2 version asset, the deprecated profile labels (including the wizard PENNYROYAL_PROFILE help) and the v3.2.0 image default. Fresh defaults start on native NEXTN next; legacy saved deprecated selections still load and validate; --help output and version parity checked.",
     "serving": "Serving was re-run on the maintained Flash-Next native NEXTN profile only. The deprecated 27B / DFlash2 serving is not re-qualified on this candidate; label-only reclassification does not trigger full legacy requalification.",
     "tp2": "3.2 TP2 awaits community confirmation on the maintained profile; report a TP_SIZE=2 start, graph capture and served request in #161."
@@ -132,8 +140,10 @@
       "kv_tokens_reused": 31936,
       "mamba_states_reused": 2,
       "following_turn_reused_tokens": 32064,
-      "heavier_churn": "a heavier-churn host case loaded 2 Mamba states / 63,872 device-resident KV and recomputed rather than mis-restored."
+      "note": "This is the separate fresh-process NIXL FILE restart; it is distinct from the host-Mamba reload and the zero-reuse long-context repeat below."
     },
+    "host_mamba_reload": "One host-Mamba case reloaded two states for 63,872 KV tokens that were already device-resident.",
+    "heavier_churn": "Separately, under heavier churn the host recomputed rather than mis-restored.",
     "fastsafetensors_startup_comparison": {
       "date": "2026-12-02",
       "source": "b2634bb6e0f4",
