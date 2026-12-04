@@ -52,11 +52,16 @@ is copied out of the image and no image rebuild is needed.
 
 ## Get the launch files
 
-Download the launch files for the published image. Use the same release for
-`RELEASE_REF` and the image tag. [3.2 release record](../../release-3.2.json)
+Download the launch files for the image you run: the same release for
+`RELEASE_REF` and the image. The smoke-tested 3.2 candidate is not tagged yet, so
+until publication its launch files come from the tested build source and its
+image is addressed by index digest ([3.2 release record](../../release-3.2.json)).
+The latest published release is
+[3.1.7](../../RELEASE_NOTES_3.1.7.md) — `RELEASE_REF='pennyroyal-v3.1.7'` with
+`ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7`.
 
 ```bash
-RELEASE_REF='pennyroyal-v3.2.0'
+RELEASE_REF='f51946489275906880cb8dde2ba3587073f18f24'  # the tested 3.2 image source
 BASE="https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
@@ -156,15 +161,18 @@ requested there by name instead of ignoring it.
 
 ## Start and verify
 
-Run from your launch-file folder, using the image tag from the release.
-The default startup is the maintained native-MTP profile, which needs only
-the target checkpoint; add `--startup config/start-flash-next-dflash2.sh`
+Run from your launch-file folder, using the image you chose above. The default
+startup is the maintained native-MTP profile, which needs only the target
+checkpoint; add `--startup config/start-flash-next-dflash2.sh`
 for the optional DFlash2 profile, which also needs its draft checkpoint:
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0'
+# the tested 3.2 candidate; a published release uses that release's tag
+IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:ed9014de1bed79554b58a1309557b68343340f0079a5f61354b31e7962457281'
 ./run.sh --image "$IMAGE"
 ```
+
+The same reference works as a `PENNYROYAL_IMAGE` value in the Compose `.env`.
 
 The script runs `docker run` in the foreground and shows the server logs.
 Docker pulls the image if needed. Wait for API readiness, then check it from

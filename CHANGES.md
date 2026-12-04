@@ -2,11 +2,12 @@
 
 ## 3.2 — Flash-Next native NEXTN is the only maintained profile
 
-**Public release candidate — publication pending.** A candidate image build is in
-progress ([Actions run 47239652586](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/47239652586),
-build source `f51946489275`); the immutable release tag and verified image digest
-are recorded on publication. Convention `3.2.0` / `pennyroyal-v3.2.0` /
-`v3.2.0`. The latest published release remains 3.1.7 below.
+**Public release candidate — publication pending.** The candidate image is built
+and smoke-tested ([Actions run 47239652586](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/47239652586),
+build source `f51946489275`); the verified index digest and the check detail are
+in the [release record](release-3.2.json). The immutable release tag and the
+`v3.2.0` registry promotion are still pending. Convention `3.2.0` /
+`pennyroyal-v3.2.0` / `v3.2.0`. The latest published release remains 3.1.7 below.
 
 - As of 3.2 the maintained profile is Qwen3.8 Flash-Next with native NEXTN MTP
   (FR-Spec in the default recipe, automatic KV sizing, tiered width policy by
