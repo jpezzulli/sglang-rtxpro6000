@@ -2,10 +2,11 @@
   "schema": "release-notes/3.2",
   "version": "3.2.0",
   "status": {
-    "is_draft": true,
-    "publication_approved": false,
-    "published": false,
-    "container": "Candidate image built and smoke-tested; the verified index digest is in source.image. Stable publication is still held for approval - no v3.2.0 registry promotion and no immutable release tag - so latest published downloads stay 3.1.7. Artifact convention 3.2.0 / pennyroyal-v3.2.0 / v3.2.0."
+    "is_draft": false,
+    "publication_approved": true,
+    "published": true,
+    "published_date": "2026-12-04",
+    "container": "The v3.2.0 tag resolves to the verified OCI index digest."
   },
   "source": {
     "previous_public_release": {
@@ -14,15 +15,13 @@
     },
     "accepted_qualification_source": "8e3106c31d127c2422882853988fdfbb046cce8f",
     "candidate_ref": "work/3.2rc1",
-    "candidate_note": "Public release candidate. The runtime work is already on the branch; this release preparation moves version assets, the container image default, user-visible profile labels and documentation, and adds these notes and the Dec 3 qualification rows. No runtime feature change is included here.",
+    "candidate_note": "Native TP1 qualification was run on this source on December 3.",
     "release_tag": "pennyroyal-v3.2.0",
-    "release_tag_note": "The immutable annotated tag is cut at publication; it is not created here and no SHA is assumed.",
-    "publication": "pending",
+    "release_tag_note": "Annotated release tag for the integrated source and publication documentation.",
+    "publication": "published",
     "image": {
       "tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:build-f51946489275906880cb8dde2ba3587073f18f24",
-      "stable_tag": null,
-      "stable_tag_convention": "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0",
-      "stable_tag_note": "Not pushed yet. v3.2.0 is the artifact convention; any promotion of this digest and the immutable tag stay with John's publication approval, and no SHA or date is assumed here.",
+      "stable_tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0",
       "build_source": "f51946489275906880cb8dde2ba3587073f18f24",
       "build_source_note": "The image build source is distinct from the accepted native qualification source 8e3106c31d127c2422882853988fdfbb046cce8f. The lint cleanup on the later contributor-check ancestry moves only Python formatting, import order, one string-quoted return annotation and a packaging script's executable bit, plus tests and docs, so this SHA stays the exact tested image source.",
       "build_run": 47239652586,
@@ -31,8 +30,17 @@
       "digest": "sha256:ed9014de1bed79554b58a1309557b68343340f0079a5f61354b31e7962457281",
       "digest_scope": "OCI index",
       "amd64_manifest": "sha256:045842f05b70650d9aebc429f766cb4f5aba4b16a91e132e24433366af84c572",
-      "note": "Hosted build succeeded and the pushed image was verified: pulled by this index digest, with the OCI revision label and the real Penny Royal 3.2.0 version output checked. The digest is the candidate identity, not a publication claim."
-    }
+      "note": "The version tag and build tag resolve to the same verified OCI index. The amd64 image reports Penny Royal 3.2.0 and carries the OCI revision label for the build source.",
+      "promotion": {
+        "run": 47339992611,
+        "url": "https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/47339992611",
+        "status": "success",
+        "rebuilt": false
+      },
+      "config_digest": "sha256:1c97093c0859aa88f5a5e085296739e22f94c1623194525ab6b49515257f905f",
+      "compressed_layer_bytes": 7784436943
+    },
+    "release_url": "https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.0"
   },
   "profile_policy": {
     "maintained": ["next", "next-plain"],
@@ -99,7 +107,7 @@
     "note": "Those are the operator's live preference, not public defaults. The 37 GB / 4 GB figure is the everyday operator selection and is kept separate from the 32 GB qualification measurements below."
   },
   "validation": {
-    "review": "Release preparation: version, labels, documentation and the Dec 3 measurement rows. No runtime feature change here and no publication assertion; the candidate image is built and smoke-tested (source.image, validation.container). A new version does not change an already-running service.",
+    "review": "The accepted native qualification and both container smokes are recorded below. All 27 release PRs passed contributor checks.",
     "cpu": "Configurator, recipe and startup identity checks run on CPU: the standalone pennyroyal setup/config/recipes/startup-summary suite and the container-launch, startup-version and Flash-Next DFlash2 profile unit tests pass with the 3.2 version asset, the deprecated profile labels (including the wizard PENNYROYAL_PROFILE help) and the v3.2.0 image default. Fresh defaults start on native NEXTN next; legacy saved deprecated selections still load and validate; --help output and version parity checked.",
     "serving": "Serving was re-run on the maintained Flash-Next native NEXTN profile only. The deprecated 27B / DFlash2 serving is not re-qualified on this candidate; label-only reclassification does not trigger full legacy requalification.",
     "container": {

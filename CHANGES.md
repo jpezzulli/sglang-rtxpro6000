@@ -2,12 +2,7 @@
 
 ## 3.2 — Flash-Next native NEXTN is the only maintained profile
 
-**Public release candidate — publication pending.** The candidate image is built
-and smoke-tested ([Actions run 47239652586](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/47239652586),
-build source `f51946489275`); the verified index digest and the check detail are
-in the [release record](release-3.2.json). The immutable release tag and the
-`v3.2.0` registry promotion are still pending. Convention `3.2.0` /
-`pennyroyal-v3.2.0` / `v3.2.0`. The latest published release remains 3.1.7 below.
+**Released December 4, 2026.** Git tag `pennyroyal-v3.2.0` and container `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0`. The versioned image uses the digest verified on the RTX PRO 6000. [GitHub release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.0) · [Release record](release-3.2.json)
 
 - As of 3.2 the maintained profile is Qwen3.8 Flash-Next with native NEXTN MTP
   (FR-Spec in the default recipe, automatic KV sizing, tiered width policy by
@@ -26,7 +21,7 @@ in the [release record](release-3.2.json). The immutable release tag and the
   failed on idempotency (official 35/100 after cap). John accepted the 10-slide
   OWUI presentation on operator review.
 
-[Release notes (draft)](RELEASE_NOTES_3.2.md) · [Release record](release-3.2.json)
+[Release notes](RELEASE_NOTES_3.2.md) · [Release record](release-3.2.json)
 
 ## 3.1.7 — Claude Code compatibility and multi-GPU Flash-Next startup
 

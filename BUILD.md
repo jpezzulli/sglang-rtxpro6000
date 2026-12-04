@@ -31,10 +31,10 @@ Run this sequence in Bash. It creates a new checkout and Python environment,
 installs the build tools, then installs SGLang and its dependencies once:
 
 ```bash
-RELEASE_REF='f51946489275906880cb8dde2ba3587073f18f24'  # tested 3.2 image source
+RELEASE_REF='pennyroyal-v3.2.0'
 git clone https://github.com/jpezzulli/sglang-rtxpro6000.git pennyroyal
 cd pennyroyal
-git fetch origin "$RELEASE_REF"
+git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
 
 uv python install 3.12.13
@@ -56,7 +56,7 @@ uv pip install --prerelease=allow --index-strategy unsafe-best-match \
 .venv/bin/python scripts/pennyroyal/flashinfer/install.py
 ```
 
-The editable installation resolves FastSafetensors 0.5.0 on Linux x86_64. Keep the checkout in place while using this environment. For a published release, substitute its Git tag for `RELEASE_REF`.
+The editable installation resolves FastSafetensors 0.5.0 on Linux x86_64. Keep the checkout in place while using this environment.
 
 The last command packages the accepted FlashInfer SM120 source into the
 FlashInfer installation of that same environment and compiles the fused-MoE
@@ -80,8 +80,8 @@ Stop the server using this checkout and save any local edits before switching. T
 
 ```bash
 cd /path/to/pennyroyal
-RELEASE_REF='f51946489275906880cb8dde2ba3587073f18f24'
-git fetch origin "$RELEASE_REF"
+RELEASE_REF='pennyroyal-v3.2.0'
+git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
 source .venv/bin/activate
 

@@ -1,14 +1,14 @@
 # Penny Royal 3.2
 
-> Penny Royal is an SGLang-derived runtime for long-context agents on NVIDIA RTX PRO 6000 Blackwell. The supported model is Qwen3.8 Flash-Next NVFP4 with its in-checkpoint NEXTN head. The release candidate is qualified on one 96 GB GPU. Two-GPU serving awaits field confirmation.
+> Penny Royal is an SGLang-derived runtime for long-context agents on NVIDIA RTX PRO 6000 Blackwell. The supported model is Qwen3.8 Flash-Next NVFP4 with its in-checkpoint NEXTN head. The release is qualified on one 96 GB GPU. Two-GPU serving awaits field confirmation.
 
-## Run the candidate
+## Run Penny Royal 3.2
 
-- [Container](docker/pennyroyal/README.md): download the matching launch files and run the verified hosted image by digest.
+- [Container](docker/pennyroyal/README.md): download the matching launch files and run the published v3.2.0 image.
 - [Native build](BUILD.md): install the tested source and dependencies, or upgrade a 3.1.7 environment.
 - [Native launch](RUN.md) and [guided setup](CONFIGURE.md): select the checkpoint, configure host paths and check the API.
 - [Configuration](CONFIGURATION.md): defaults, GPU visibility, width policy, cache budgets, API model identity and restart effects.
-- [Release notes](RELEASE_NOTES_3.2.md) and [release record](release-3.2.json): changes, contributor credits, candidate image digest and publication status. [Published releases](https://github.com/jpezzulli/sglang-rtxpro6000/releases).
+- [Release notes](RELEASE_NOTES_3.2.md) and [release record](release-3.2.json): changes, contributor credits, published image digest and verification. [Published releases](https://github.com/jpezzulli/sglang-rtxpro6000/releases).
 
 The default recipe is `next`, with FR-Spec on the native NEXTN head. `next-plain` uses the full proposal vocabulary. Defaults include TP1, medium reasoning, four active requests, 24 Mamba slots, a 32 GB HiCache budget and diagnostics off. The tiered policy uses width eight at C1 and four at C2+. The per-request limit is 524,288 tokens. The shared GPU KV pool is sized at startup. RAM PLE requires about 48 GiB of additional host RAM. NIXL FILE persistence is on by default.
 

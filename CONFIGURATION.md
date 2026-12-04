@@ -85,7 +85,6 @@ no JSON to copy, no launch flag to keep in step and no wizard run needed.
   ```bash
   PENNY_MTP_POLICY=fixed-w4 ./run-penny            # nothing saved: the shell decides
   PENNY_MTP_POLICY=adaptive ./run-penny --profile next-plain
-  # For the 3.2 candidate, set PENNYROYAL_IMAGE in the Compose .env first (see below).
   PENNY_MTP_POLICY=tiered   docker compose -f docker/pennyroyal/compose.yaml up
   ```
 
@@ -228,7 +227,7 @@ export PENNY_MM_PREPROCESS_CACHE_SIZE_MB=3072
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0` | For the candidate, set the [tested image digest](docker/pennyroyal/README.md#start-and-verify) and use matching launch files. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. The shared image cache requires 3.1.6 or newer. |
+| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0` | Use matching launch files. You can pin the [verified image digest](docker/pennyroyal/README.md#start-and-verify). An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. The shared image cache requires 3.1.6 or newer. |
 | `PENNYROYAL_PORT` / `--port` | 8001 | Published API port. |
 | `PENNYROYAL_USER` / `--user`, `USER_ID`/`GROUP_ID` | `1000:1000` | Numeric identity that must own the writable cache mounts. |
 | `PENNYROYAL_STARTUP` / `--startup` | `config/start-flash-next-frspec.sh` | Selected host startup file; the whole directory is mounted read-only at `/config`. |

@@ -52,16 +52,10 @@ is copied out of the image and no image rebuild is needed.
 
 ## Get the launch files
 
-Download the launch files for the image you run: the same release for
-`RELEASE_REF` and the image. The smoke-tested 3.2 candidate is not tagged yet, so
-until publication its launch files come from the tested build source and its
-image is addressed by index digest ([3.2 release record](../../release-3.2.json)).
-The latest published release is
-[3.1.7](../../RELEASE_NOTES_3.1.7.md) — `RELEASE_REF='pennyroyal-v3.1.7'` with
-`ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7`.
+Use the launch files from the same release as the image. These commands download the Penny Royal 3.2.0 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.2.md)
 
 ```bash
-RELEASE_REF='f51946489275906880cb8dde2ba3587073f18f24'  # the tested 3.2 image source
+RELEASE_REF='pennyroyal-v3.2.0'
 BASE="https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
@@ -161,12 +155,11 @@ requested there by name instead of ignoring it.
 From your launch folder, start the tested image with the default Flash-Next FR-Spec recipe. It needs only the target checkpoint.
 
 ```bash
-# the tested 3.2 candidate; a published release uses that release's tag
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:ed9014de1bed79554b58a1309557b68343340f0079a5f61354b31e7962457281'
+IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0'
 ./run.sh --image "$IMAGE"
 ```
 
-The same reference works as a `PENNYROYAL_IMAGE` value in the Compose `.env`.
+Compose accepts the same reference in its `PENNYROYAL_IMAGE` setting. To pin the image by digest, use `ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:ed9014de1bed79554b58a1309557b68343340f0079a5f61354b31e7962457281`. [Image verification](../../release-3.2.json)
 
 The script runs `docker run` in the foreground and shows the server logs.
 Docker pulls the image if needed. Wait for API readiness, then check it from

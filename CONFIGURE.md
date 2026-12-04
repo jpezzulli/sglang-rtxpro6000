@@ -48,7 +48,7 @@ saved configuration with `./run-penny --config /path/to/file.env --show-config`.
 ./configure-penny --container
 ```
 
-For the 3.2 candidate, set **Expert: which container image to start** (`PENNYROYAL_IMAGE`) to the [tested digest](docker/pennyroyal/README.md#start-and-verify) before saving. The default tag becomes available at publication.
+The default container image is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0`. To pin the verified digest, set **Expert: which container image to start** (`PENNYROYAL_IMAGE`) before saving. [Container guide](docker/pennyroyal/README.md#start-and-verify)
 
 Saving creates a **new timestamped folder** containing the host `run.sh`,
 startup/configuration files, and the saved settings. Use the printed command

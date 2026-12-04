@@ -41,7 +41,7 @@ When updating the container, use the launch files that match your image. For a n
 The release was tested on one RTX PRO 6000. If you run two cards, we’d welcome a report covering startup, CUDA graph capture, and a served request. [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
 
 <details>
-<summary>Pull requests in Penny Royal 3.2</summary>
+<summary>All merged pull requests in Penny Royal 3.2</summary>
 
 **Weight loading**
 
@@ -84,4 +84,4 @@ The release was tested on one RTX PRO 6000. If you run two cards, we’d welcome
 
 </details>
 
-[Compare 3.1.7 with the tested 3.2 image source](https://github.com/jpezzulli/sglang-rtxpro6000/compare/pennyroyal-v3.1.7...f51946489275906880cb8dde2ba3587073f18f24)
+[Full changelog from 3.1.7 to 3.2.0](https://github.com/jpezzulli/sglang-rtxpro6000/compare/pennyroyal-v3.1.7...pennyroyal-v3.2.0)
