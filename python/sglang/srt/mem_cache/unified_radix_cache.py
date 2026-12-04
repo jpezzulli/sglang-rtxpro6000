@@ -5,7 +5,7 @@ import logging
 import threading
 import time
 from dataclasses import replace
-from queue import Queue
+from queue import Empty, Queue
 from typing import TYPE_CHECKING, Iterator, NamedTuple, Optional, Sequence, TypeVar
 
 import torch
@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
 )
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
+    PoolHitPolicy,
     PoolName,
     PoolTransfer,
     SidecarPoolSpec,
@@ -351,6 +352,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.prefetch_loaded_tokens_by_reqid: dict[str, int] = {}
         self.ongoing_prefetch: dict[str, _OngoingPrefetch] = {}
         self.ongoing_backup: dict[int, tuple[NodeId, DecLockRefParams]] = {}
+        # Requested KV tokens of each cache-mode storage write in
+        # ongoing_backup: the ack drain settles every write at a rank-agreed
+        # written prefix of this span (buffer mode reads it from its entry).
+        self._backup_requested_tokens: dict[int, int] = {}
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.reset()
 
@@ -486,6 +491,11 @@ class UnifiedRadixCache(BasePrefixCache):
         self.sidecar_pool_specs.append(spec)
 
     def release_host_resources(self) -> None:
+        # Storage workers can still read host buffers after requests finish.
+        # If a worker cannot stop, retain the buffers instead of freeing them
+        # (the raised stop surfaces to the caller).
+        if self.cache_controller is not None:
+            self.cache_controller._stop_storage_threads()
         if self.host_pool_group is not None:
             self.host_pool_group.destroy()
 
@@ -1594,6 +1604,9 @@ class UnifiedRadixCache(BasePrefixCache):
             node_id,
             self.inc_host_lock_ref(node_id).to_dec_params(),
         )
+        self._backup_requested_tokens[operation_id] = (
+            len(spec.hash_value) * self.page_size
+        )
 
     def is_backuped(self, node_id: NodeId) -> bool:
         return self.tree_core.is_backuped(node_id)
@@ -2293,26 +2306,95 @@ class UnifiedRadixCache(BasePrefixCache):
                     )
 
         def _drain_backup():
-            drained = 0
-            for operation in _drain_queue(cc.ack_backup_queue, n_backup):
-                drained += 1
-                if buffer_mode:
-                    # Storage write acked: free the staging.
-                    self.buffer_pipeline.finish_storage_write_ack(operation.id)
-                else:
-                    entry = self.ongoing_backup.pop(operation.id, None)
-                    if entry is not None:
-                        node_id, lock_params = entry
-                        self.dec_host_lock_ref(node_id, lock_params)
-                if (
-                    log_metrics
-                    and self.enable_storage_metrics
-                    and self.storage_metrics_collector is not None
-                ):
-                    self.storage_metrics_collector.log_backuped_tokens(
-                        operation.completed_tokens
+            acked = []
+            if n_backup is None:
+                while not cc.ack_backup_queue.empty():
+                    acked.append(cc.ack_backup_queue.get_nowait())
+            else:
+                for _ in range(n_backup):
+                    while True:
+                        try:
+                            acked.append(cc.ack_backup_queue.get(timeout=1.0))
+                            break
+                        except Empty:
+                            # A dead backup worker stopped producing acks and
+                            # _drain_queue would block the scheduler on an
+                            # ack that can no longer arrive, never reaching
+                            # the tick's liveness check. Fail here instead.
+                            self._raise_if_storage_workers_died()
+            if not acked:
+                return 0
+            page_size = self.page_size
+            # The requested KV span comes from the scheduler-side record, not
+            # the operation: a storage operation exposes only its id and
+            # completed_tokens. None is a write no longer tracked (dropped by
+            # reset or detach), which carries no KV pages and settles whole.
+            requested = [self._backup_requested_tokens_of(op.id) for op in acked]
+            if getattr(cc, "backup_skip", False):
+                # Not the KV writer (replicated MLA KV): this rank's
+                # completed_tokens carries no KV evidence, so it vouches for
+                # the whole span. The vouch is withheld where this rank had a
+                # required rank-sharded sidecar and it came back incomplete
+                # (hybrid _page_backup records the verdict): the checkpoint
+                # is not proved here either, and a per-rank belief would
+                # diverge admission. Ranks with no required sidecar keep
+                # voting neutral.
+                written = [
+                    0 if getattr(op, "sidecar_backed", None) is False else (req or 0)
+                    for op, req in zip(acked, requested)
+                ]
+            else:
+                written = [
+                    min(op.completed_tokens, req or 0)
+                    for op, req in zip(acked, requested)
+                ]
+            if self.pp_size > 1:
+                # Scoped limitation (deliberate, deferred): this base's
+                # _all_reduce forwards PP0's TP vote down a one-way
+                # _pp_sync, so a PP1 short write or failed sharded sidecar
+                # cannot cast a vote without a protocol change. PP>1 keeps
+                # the exact pre-port whole-span settlement on EVERY rank:
+                # a rank-local withhold would change buffer-mode admission
+                # there (covers_all on the local belief) and PP0's next
+                # count can then strand a peer on an ack of a never-
+                # enqueued op. Written-prefix settlement at PP>1 is deferred
+                # with the protocol that would make it agreeable.
+                written = [req if req is not None else 0 for req in requested]
+            elif n_backup is not None:
+                # n_backup is the rank-agreed count, so this tensor has the
+                # same shape on every rank. One MIN gives every rank the same
+                # written prefix per operation: backup submission and acks
+                # have no other collective and the acks pair by position, so
+                # beliefs settled from a rank-local count would diverge. The
+                # local detach drain passes None and enters no collective.
+                votes = torch.tensor(written, dtype=torch.int64)
+                self._all_reduce_storage_drain(votes)
+                written = votes.tolist()
+            if self.pp_size == 1:
+                # A required trailing-state checkpoint (Flash-Next Mamba
+                # backs up only the chain end) restores the span at its own
+                # boundary, not at any prefix. Withhold the unsettled span
+                # whenever that proved boundary lies beyond the agreed
+                # prefix — including where the pure-TP MIN is what shrank
+                # the span — or the shorter prefix is believed restorable
+                # while the backend cannot serve it.
+                written = [
+                    0 if self._backup_trailing_state_beyond_prefix(op, done) else done
+                    for op, done in zip(acked, written)
+                ]
+            for operation, req, done in zip(acked, requested, written):
+                if req is not None and not (0 <= done <= req and done % page_size == 0):
+                    raise RuntimeError(
+                        f"HiCache storage backup operation {operation.id} reported "
+                        f"{done} written tokens of {req} (page size {page_size})"
                     )
-            return drained
+                self._finish_backup_ack(
+                    operation,
+                    requested_tokens=req,
+                    agreed_tokens=done,
+                    log_metrics=log_metrics,
+                )
+            return len(acked)
 
         def _drain_release():
             host_indices_list = []
@@ -2349,6 +2431,107 @@ class UnifiedRadixCache(BasePrefixCache):
         _drain_backup()
         _drain_release()
         _drain_extra_release()
+
+    def _all_reduce_storage_drain(self, data: torch.Tensor) -> None:
+        """MIN-reduce a per-drain tensor over the ranks whose storage drain
+        runs in lockstep: the TP group set (the caller only enters this on a
+        single PP stage, where _all_reduce is exactly what
+        _sync_hicache_ready_counts uses for the queue counts)."""
+        self._all_reduce(data, torch.distributed.ReduceOp.MIN)
+
+    def _backup_requested_tokens_of(self, operation_id: int) -> Optional[int]:
+        """Requested KV tokens of an acked storage write; None for a write no
+        longer tracked (dropped by reset or detach), which carries no KV
+        pages and settles whole."""
+        if self.buffer_pipeline is None:
+            return self._backup_requested_tokens.get(operation_id)
+        entry = self.buffer_pipeline.ongoing_backup.get(operation_id)
+        if entry is None:
+            return None
+        return len(entry.intent.hash_values) * self.page_size
+
+    def _backup_trailing_state_beyond_prefix(
+        self, operation, written_tokens: int
+    ) -> bool:
+        """Whether the operation was required to checkpoint trailing state
+        at the chain end (hit_policy TRAILING_PAGES, e.g. the Flash-Next
+        Mamba snapshot of node.hash_value[-1]) and that proved boundary
+        reaches beyond the agreed written prefix of its KV span. A snapshot
+        at page 172 does not make a 128-page prefix restorable. Spans that
+        settle whole (or empty) are unaffected; all-pages sidecars carry
+        per-page prefixes and keep the existing accounting."""
+        if written_tokens <= 0:
+            return False
+        result = getattr(operation, "pool_storage_result", None)
+        hits = getattr(result, "extra_pool_hit_pages", None) or {}
+        span_pages = len(getattr(operation, "hash_value", None) or [])
+        page_size = self.page_size
+        for transfer in getattr(operation, "pool_transfers", None) or []:
+            if transfer.hit_policy != PoolHitPolicy.TRAILING_PAGES:
+                continue
+            expected = len(transfer.keys or [])
+            if expected == 0 or span_pages == 0:
+                continue
+            proved = hits.get(transfer.name, 0) or hits.get(transfer.name.value, 0)
+            boundary = (span_pages - expected + proved) * page_size
+            if written_tokens < boundary:
+                return True
+        return False
+
+    def _finish_backup_ack(
+        self,
+        operation,
+        *,
+        requested_tokens: Optional[int],
+        agreed_tokens: int,
+        log_metrics: bool,
+    ) -> None:
+        """Settle one acked storage write at its agreed written prefix.
+
+        Buffer mode believes only the written keys; the unwritten tail is
+        neither believed nor in flight, so the next write-through piece that
+        covers it writes it. Cache mode releases the host lock as before:
+        the span is sent again when the node's host copy is evicted and the
+        node is hit again, the existing write-through cycle. Nothing is
+        retried here; a shortfall is logged and counted.
+        """
+        page_size = self.page_size
+        short = requested_tokens is not None and agreed_tokens < requested_tokens
+        if self.buffer_pipeline is not None:
+            self.buffer_pipeline.finish_storage_write_ack(
+                operation.id,
+                written_pages=(
+                    None if requested_tokens is None else agreed_tokens // page_size
+                ),
+            )
+        else:
+            self._backup_requested_tokens.pop(operation.id, None)
+            entry = self.ongoing_backup.pop(operation.id, None)
+            if entry is not None:
+                node_id, lock_params = entry
+                self.dec_host_lock_ref(node_id, lock_params)
+        if short:
+            logger.warning(
+                "HiCache storage backup operation %d wrote %d of %d tokens; the "
+                "tail stays un-backed until a later write-through covers it.",
+                operation.id,
+                agreed_tokens,
+                requested_tokens,
+            )
+        if (
+            log_metrics
+            and self.enable_storage_metrics
+            and self.storage_metrics_collector is not None
+        ):
+            collector = self.storage_metrics_collector
+            # What this rank wrote of the agreed prefix.
+            collector.log_backuped_tokens(
+                min(operation.completed_tokens, agreed_tokens)
+            )
+            if short:
+                collector.log_storage_backup_failed_tokens(
+                    requested_tokens - agreed_tokens
+                )
 
     def drain_storage_control_queues(self) -> None:
         cc = self.cache_controller
@@ -2676,8 +2859,24 @@ class UnifiedRadixCache(BasePrefixCache):
             last_best_match_device_node_id,
         )
 
+    def _raise_if_storage_workers_died(self) -> None:
+        """A storage worker that raised out of its loop no longer drains or
+        acks, and the counts the tick reduces below would wait on it forever.
+        The rank that lost one exits loudly in its own tick; the peers follow
+        through the engine teardown (the parent's SIGQUIT on this host, the
+        NCCL watchdog elsewhere), so the check stays rank-local: no agreed
+        word, no row change, no PP caveat."""
+        dead = self.cache_controller.dead_storage_workers()
+        if dead:
+            raise RuntimeError(
+                "HiCache storage worker thread(s) exited on this rank: "
+                + ", ".join(dead)
+            )
+
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
+        if self.enable_storage and self.cache_controller is not None:
+            self._raise_if_storage_workers_died()
         # Reap the previous round's PP-sync sends before issuing new ones.
         self._drain_async_work()
 

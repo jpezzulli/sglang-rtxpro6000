@@ -647,8 +647,12 @@ class HybridCacheController(BaseHiCacheController):
         # (IO failure, timeout, TP mismatch), skip extra IO entirely to avoid
         # data misalignment.
         pool_hits: dict[str, int] = {}
-        if not operation.is_terminated() and kv_completed_pages == len(
-            operation.hash_value
+        # No sidecar read after the stop event either; its ack still goes out,
+        # so every rank keeps publishing the same per-operation ack sequence.
+        if (
+            not operation.is_terminated()
+            and not self.storage_stop_event.is_set()
+            and kv_completed_pages == len(operation.hash_value)
         ):
             # KV-derived sidecar pools are handled in CacheController._page_transfer_kv_batch.
             # Only handle non-KV-derived sidecar pools here.
@@ -661,8 +665,23 @@ class HybridCacheController(BaseHiCacheController):
                 transfers_nonkv, operation.hash_value, kv_completed_pages
             )
             self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
-            results = self.storage_backend.batch_get_v2(transfers_nonkv)
-            pool_hits = count_pool_hits(results)
+            try:
+                results = self.storage_backend.batch_get_v2(transfers_nonkv)
+                pool_hits = count_pool_hits(results)
+            except Exception:
+                # A backend failure must not change what this rank publishes:
+                # the guard covers the backend read itself, and the ack below
+                # goes out with zero hits on every pool (the sync thread's
+                # MIN agrees the same sequence on every rank). The key
+                # re-alignment above is deliberately unguarded: an invariant
+                # violation there is a bug, not IO, and escapes with the IO
+                # worker, where the tick's dead-worker check fails the rank.
+                logger.exception(
+                    "HiCache sidecar read failed for request %s; the transfer "
+                    "settles as zero sidecar hits.",
+                    operation.request_id,
+                )
+                pool_hits = {}
         # Emit PrefetchAck to prefetch_sync_queue, even the operation has been canceled by the
         # scheduler thread.  The prefetch sync thread expects the same number of PrefetchAck objects
         # to perform all_reduce.
@@ -675,7 +694,31 @@ class HybridCacheController(BaseHiCacheController):
         )
         return
 
+    def _sidecar_group_ok(self, results, backup_transfers) -> bool:
+        """Whether every pool this rank had to write came back fully
+        written. A raising batch_set_v2 yields an empty result map, so the
+        missing entry decides exactly like a failed one (conservative)."""
+        for transfer in backup_transfers:
+            result = results.get(transfer.name)
+            if result is None:
+                result = results.get(transfer.name.value)
+            expected = len(transfer.keys or [])
+            if expected == 0 and transfer.host_indices is not None:
+                expected = int(transfer.host_indices.numel())
+            if (
+                not isinstance(result, (list, tuple))
+                or len(result) != expected
+                or not all(bool(ok) for ok in result)
+            ):
+                return False
+        return True
+
     def _page_backup(self, operation):
+        if self.storage_stop_event.is_set():
+            # Stopping: no new backend writes (neither the KV batches the
+            # base loop checks per batch nor this rank's sidecar group). The
+            # ack carries what completed (nothing).
+            return
         # MLA KV is replicated across TP ranks and should still be written only
         # by TP0. Rank-sharded sidecars still need every TP rank.
         backup_transfers = [
@@ -684,35 +727,50 @@ class HybridCacheController(BaseHiCacheController):
             if self.should_backup(transfer)
         ]
 
+        # None: this rank had no required sidecar (the drain stays neutral).
+        sidecar_backed = None
         if backup_transfers:
             self._resolve_sidecar_kv_derived_pool_transfers(operation)
             self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
-            results = self.storage_backend.batch_set_v2(backup_transfers)
+            try:
+                results = self.storage_backend.batch_set_v2(backup_transfers)
+            except Exception:
+                # NIXL raises outside its False-return paths (get_xfer_descs,
+                # release_xfer_handle); that is an ordinary backend failure,
+                # not a worker fault. An empty map withholds every pool below.
+                logger.exception(
+                    "Write sidecar pages to storage raised (operation %d)",
+                    operation.id,
+                )
+                results = {}
             pool_hits = count_pool_hits(results)
             operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
+            sidecar_backed = self._sidecar_group_ok(results, backup_transfers)
+            operation.sidecar_backed = sidecar_backed
+            if not sidecar_backed:
+                # Not retried; a re-hit re-backs the node.
+                logger.warning(
+                    "Write sidecar pages to storage failed (operation %d, "
+                    "%s); the sidecar span stays un-backed.",
+                    operation.id,
+                    [transfer.name for transfer in backup_transfers],
+                )
 
         if not self.backup_skip:
             super()._page_backup(operation)
-        else:
-            sidecar_ok = bool(backup_transfers)
-            if sidecar_ok:
-                for transfer in backup_transfers:
-                    result = results.get(transfer.name)
-                    if result is None:
-                        result = results.get(transfer.name.value)
-                    expected = len(transfer.keys or [])
-                    if expected == 0 and transfer.host_indices is not None:
-                        expected = int(transfer.host_indices.numel())
-                    if (
-                        not isinstance(result, (list, tuple))
-                        or len(result) != expected
-                        or not all(bool(ok) for ok in result)
-                    ):
-                        sidecar_ok = False
-                        break
-            operation.completed_tokens = (
-                len(operation.hash_value) * self.page_size if sidecar_ok else 0
-            )
+            if sidecar_backed is False:
+                # The required trailing state (see the extra_pool_hit_pages
+                # restore contract, e.g. mamba_component) is a separate
+                # restorable boundary: without it no complete checkpoint is
+                # proved, so withhold the whole span conservatively. The
+                # un-backed tail re-backs through the write-through cycle.
+                operation.completed_tokens = 0
+        elif sidecar_backed:
+            # A backup_skip rank writes no KV: completed_tokens is not KV
+            # evidence, it is the vouch the drain asks for. A failed required
+            # sidecar leaves it 0 and the drain votes the span down from this
+            # rank's ack instead of vouching it.
+            operation.completed_tokens = len(operation.hash_value) * self.page_size
 
     def should_backup(self, transfer: PoolTransfer) -> bool:
         if not self.backup_skip:

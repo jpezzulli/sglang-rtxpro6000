@@ -570,17 +570,28 @@ class BufferModePipeline:
         )
         self.ongoing_backup[operation_id] = entry
 
-    def finish_storage_write_ack(self, operation_id: int) -> None:
+    def finish_storage_write_ack(
+        self, operation_id: int, written_pages: Optional[int] = None
+    ) -> None:
         """Storage write acked (rank-synced drain): free the entry's staging
-        outright. Existence entries are added unconditionally
-        (completed_tokens can diverge across ranks under backend failure) to
-        keep admission decisions TP-deterministic. No-op for operations this
-        pipeline does not own (e.g. acks for already-reset state)."""
+        outright and believe only the rank-agreed written prefix of its KV
+        chain. ``written_pages`` is that prefix (None: a write with no KV
+        evidence, every key counts); believing the same prefix on every rank
+        keeps admission TP-deterministic under per-rank backend failures,
+        and the un-backed tail reads as absent until a later write-through
+        covers it — an entry believed stored but only half written would
+        skip that cover and leave a permanent hole. No-op for operations
+        this pipeline does not own (e.g. acks for already-reset state)."""
         entry = self.ongoing_backup.pop(operation_id, None)
         if entry is None:
             return
         intent = entry.intent
-        self._cache.storage_existence_cache.add(PoolName.KV, intent.hash_values)
+        written = (
+            intent.hash_values
+            if written_pages is None
+            else intent.hash_values[:written_pages]
+        )
+        self._cache.storage_existence_cache.add(PoolName.KV, written)
         self._free_staging_now(entry.host_indices, entry.aux_xfers)
         self.write_staged_tokens_ -= len(entry.host_indices)
         self.inflight_backup_node_ids.discard(entry.intent.node_id)
