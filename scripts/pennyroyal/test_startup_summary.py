@@ -374,13 +374,16 @@ class StartupSummaryTest(unittest.TestCase):
         updated = list(argv)
         if "--load-format" in updated:
             updated[updated.index("--load-format") + 1] = "fastsafetensors"
-        positions = [i for i, value in enumerate(updated) if value == "--moe-runner-backend"]
+        positions = [
+            i for i, value in enumerate(updated) if value == "--moe-runner-backend"
+        ]
         if positions:
             assert len(positions) == 1, f"duplicate --moe-runner-backend in {argv}"
             value = updated[positions[0] + 1]
-            assert value in {"flashinfer_sm12x_nvfp4", "flashinfer_cutlass"}, (
-                f"unexpected target runner {value!r}"
-            )
+            assert value in {
+                "flashinfer_sm12x_nvfp4",
+                "flashinfer_cutlass",
+            }, f"unexpected target runner {value!r}"
             del updated[positions[0] : positions[0] + 2]
         return updated
 

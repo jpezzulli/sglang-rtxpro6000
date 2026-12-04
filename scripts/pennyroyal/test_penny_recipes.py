@@ -294,15 +294,15 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         for launcher in FRSPEC_LAUNCHERS:
             text = self.text(launcher)
             with self.subTest(launcher=str(launcher)):
-                self.assertIn(
-                    'pennyroyal_frspec_moe_runner "$TP_SIZE"', text
-                )
-                self.assertIn(
-                    '--moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND"', text
-                )
+                self.assertIn('pennyroyal_frspec_moe_runner "$TP_SIZE"', text)
+                self.assertIn('--moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND"', text)
         # Exactly one runner flag per FR-Spec launch line, TP1 and TP2 resolved once.
-        self.assertEqual(self._resolve_execution("1", {})["runner"], "flashinfer_sm12x_nvfp4")
-        self.assertEqual(self._resolve_execution("2", {})["runner"], "flashinfer_cutlass")
+        self.assertEqual(
+            self._resolve_execution("1", {})["runner"], "flashinfer_sm12x_nvfp4"
+        )
+        self.assertEqual(
+            self._resolve_execution("2", {})["runner"], "flashinfer_cutlass"
+        )
 
     def test_the_plain_next_launcher_leaves_the_runner_to_auto(self):
         # The Fast Startup alternative is the existing alternate CUTLASS path: it
@@ -350,7 +350,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             f'{prelude}; source "{helper}" && '
             f"pennyroyal_select_wide_verify {tp} && "
             f"pennyroyal_frspec_moe_runner {tp} && "
-            'for name in ' + names + '; do printf "%s=%s " "$name" '
+            "for name in " + names + '; do printf "%s=%s " "$name" '
             '"${!name-__absent__}"; done; '
             'printf "runner=%s" "$PENNY_MOE_RUNNER_BACKEND"; echo'
         )
@@ -369,7 +369,11 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         qualified = {name: "1" for name in self.WIDE_FLAGS}
         # Supported single-GPU QFN launch: the qualified paths default on.
         self.assertEqual(
-            {k: v for k, v in self._resolve_execution("1", {}).items() if k != "runner"},
+            {
+                k: v
+                for k, v in self._resolve_execution("1", {}).items()
+                if k != "runner"
+            },
             qualified,
         )
         # An operator's own value is never overwritten, in either direction.
@@ -385,7 +389,11 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         # landing on an unsupported topology (the runner still resolves, to cutlass).
         absent = {name: "__absent__" for name in self.WIDE_FLAGS}
         self.assertEqual(
-            {k: v for k, v in self._resolve_execution("2", {}).items() if k != "runner"},
+            {
+                k: v
+                for k, v in self._resolve_execution("2", {}).items()
+                if k != "runner"
+            },
             absent,
         )
 
