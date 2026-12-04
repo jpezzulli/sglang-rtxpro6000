@@ -754,6 +754,53 @@ def filter_duplicate_safetensors_files(
     return hf_weights_files
 
 
+def _safetensors_header_keys(path: str) -> Optional[List[str]]:
+    """Keys a safetensors file declares in its own header, or None if unreadable.
+
+    Metadata only: no tensor is constructed and the weight payload is not read.
+    """
+    try:
+        with safetensors.safe_open(path, framework="pt", device="cpu") as f:
+            return list(f.keys())
+    except Exception:
+        return None
+
+
+def _holds_key_hints(keys: Sequence[str], key_hints: Sequence[str]) -> bool:
+    return any(any(hint in key for hint in key_hints) for key in keys)
+
+
+def partition_safetensors_files_by_key_hints(
+    hf_weights_files: List[str],
+    key_hints: Sequence[str],
+) -> List[Tuple[bool, List[str]]]:
+    """Group files into consecutive (holds_hinted_key, files) runs.
+
+    Runs keep the incoming order, so a caller can hand each of them to the
+    reader that wants it without moving a file ahead of the files that were
+    loaded before it, and consecutive files wanting the same reader stay one
+    call. The same header-not-index rule as
+    ``filter_safetensors_files_by_key_hints`` applies: a shard that carries a
+    hinted key goes over whole, so a mixed shard is read once by one reader and
+    its unrelated keys are not lost. A file whose header cannot be read raises
+    rather than being guessed at, because the two readers are chosen per file
+    and ranks may not agree on a flaky read.
+    """
+    runs: List[Tuple[bool, List[str]]] = []
+    for path in hf_weights_files:
+        keys = _safetensors_header_keys(path)
+        if keys is None:
+            raise RuntimeError(
+                f"Cannot read the safetensors header of {path} to choose its reader"
+            )
+        holds = _holds_key_hints(keys, key_hints)
+        if runs and runs[-1][0] == holds:
+            runs[-1][1].append(path)
+        else:
+            runs.append((holds, [path]))
+    return runs
+
+
 def filter_safetensors_files_by_key_hints(
     hf_weights_files: List[str],
     key_hints: Sequence[str],
@@ -777,15 +824,10 @@ def filter_safetensors_files_by_key_hints(
     """
     selected = []
     for path in hf_weights_files:
-        try:
-            with safetensors.safe_open(path, framework="pt", device="cpu") as f:
-                keys = f.keys()
-        except Exception:
+        keys = _safetensors_header_keys(path)
+        if keys is None or _holds_key_hints(keys, key_hints):
             # Unreadable header: keep the file so the normal load path surfaces
             # the real error instead of silently losing its weights.
-            selected.append(path)
-            continue
-        if any(any(hint in key for hint in key_hints) for key in keys):
             selected.append(path)
     if not selected or len(selected) == len(hf_weights_files):
         return hf_weights_files

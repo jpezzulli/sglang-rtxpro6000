@@ -2287,6 +2287,13 @@ def _expert_params_mapping_lookup(
     return expert_weight_name_to_mapping.get(name[start : weight_end + 1])
 
 
+# Checkpoint keys of the n-gram table rows this model stores in pinned host RAM
+# (Qwen4ExpPLELayer nests ``ngram_embedding`` under ``ple.ple_embedding``, and
+# load_weights accepts only ``shard_N.weight`` rows), independent of publisher,
+# filenames, shard count and quantization. The scale alone stays on the GPU.
+PLE_HOST_RAM_KEY_HINTS = (".ple.ple_embedding.ngram_embedding.shard_",)
+
+
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
@@ -2367,6 +2374,25 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         buffer.copy_(loaded_weight.to(device=buffer.device, dtype=buffer.dtype))
         loaded_buffers.add(name)
         return True
+
+    @property
+    def host_ram_key_hints(self) -> Tuple[str, ...]:
+        """Keys to read with the CPU reader under FastSafetensors, else ().
+
+        ``Qwen4ExpNGramEmbedding`` builds the table as a
+        ``Qwen4ExpPinnedHostEmbedding`` for exactly the configurations that ask
+        for it (anything else raises rather than silently keeping it on device),
+        so the replicated config is both the real destination and an answer every
+        rank gives the same way -- the file split has to be identical across
+        ranks, whose FastSafetensors calls are collective. A model with no
+        offloaded table asks for nothing, and a draft has no table at all.
+        """
+        config = getattr(self.config, "text_config", self.config)
+        if bool(getattr(config, "ple_offload_embedding", False)) and getattr(
+            config, "ple_layer_ids", None
+        ):
+            return PLE_HOST_RAM_KEY_HINTS
+        return ()
 
     def post_load_weights(self) -> None:
         """Install the final rowwise-FP8 head before draft head sharing."""
