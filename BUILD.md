@@ -125,13 +125,13 @@ uv pip install 'fastsafetensors==0.5.0'
 # by install.py below. A 3.1.7 environment, though, still carries the older
 # flashinfer-cubin==0.7.0.post1, and install.py refuses a cubin at any version other
 # than the pin rather than guessing about it, so remove the stale wheel before the
-# compile. Guarding on presence keeps the step idempotent when nothing was installed,
-# and it does not weaken the gate: a cubin still present at the wrong version fails
-# install.py the same way. (A fresh install from an empty venv has none; this is the
-# upgrade path.)
-if .venv/bin/python -m pip show flashinfer-cubin >/dev/null 2>&1; then
-  uv pip uninstall 'flashinfer-cubin'
-fi
+# compile. A uv-created venv has no pip module, so probe with uv itself rather than
+# `python -m pip show` (which would silently skip the removal on such an env):
+# `uv pip uninstall` is the direct, idempotent step and returns success when the
+# wheel is already absent. It does not weaken the gate: a cubin still present at the
+# wrong version still fails install.py, and a fresh install has none (this is the
+# upgrade path).
+uv pip uninstall --python .venv/bin/python flashinfer-cubin
 
 # The SM12x runner is a CuTe DSL kernel, so the DSL family moves with it. Let the
 # resolver bring the DSL's own dependencies (portalocker is new to the baseline
@@ -382,10 +382,11 @@ same routing rules as the levers above.
 Keep that measured setup apart from the public defaults, which are unchanged: the
 tiered width policy, TP1, `medium` default reasoning and the KV pool sized from
 profiled memory. The reported numbers came from a deliberately different configuration
-— a fixed 32 GB host-RAM HiCache tier, the adaptive width policy, `xhigh` reasoning and
-C6 candidates, with a later local selection of 37 GB inside that budget — so a launch
-on the shipping defaults will not reproduce them and they are not a claim of parity
-across a different recipe or with these switches off.
+— the adaptive width policy, `xhigh` reasoning and C6 candidates on a fixed 32 GB
+host-RAM HiCache tier; a later local selection raised that to 37 GB, of which 4 GB was
+extra host Mamba, so it sits outside the earlier 32 GB budget rather than within it. A
+launch on the shipping defaults will not reproduce these numbers, and they are not a
+claim of parity across a different recipe or with these switches off.
 
 <a id="dependency-baseline"></a>
 
