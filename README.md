@@ -73,7 +73,7 @@ The native qualification used a single inference GPU. Two-GPU startup, graph cap
 | Native | [Build the runtime and get the weights](BUILD.md), then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec). |
 | Guided setup | [Use the beta configurator](CONFIGURE.md) to write the same configuration files for either installation. |
 
-The supported model is **Qwen3.8 Flash-Next NVFP4 with native NEXTN MTP**. The default `next` recipe enables FR-Spec. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
+Penny Royal 3.2 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. The default `next` recipe enables FR-Spec. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
 
 Image preprocessing can use the CPU or a separate Ampere or Ada GPU. [Media setup](RUN.md#cpu-model-gpu-or-secondary-gpu-media-preprocessing)
 
@@ -103,7 +103,8 @@ Running Penny on your hardware? Your context length, concurrency, and biggest bo
 
 ## Built for the way we use it
 
-Penny Royal started as my home runtime on thegrid. I wanted long conversations
+Penny Royal started on my home server (two Intel Xeon Platinum 8358 processors
+and 224 GiB of DDR4-3200 RAM). I wanted long conversations
 and useful coding agents on the hardware I already owned. The tuning follows
 that workload. I want to keep several requests moving, make tool calls usable, and avoid
 reprocessing a long conversation when its state can be restored.
