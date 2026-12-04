@@ -29,6 +29,19 @@ done
 # and a baked default could not be told apart from one.
 export TILELANG_CACHE_DIR="${TILELANG_CACHE_DIR:-$CACHE_BASE/tilelang}"
 
+# Set before dispatch so SGLang imports prometheus_client against it: the
+# per-worker *.db metrics files then land on the /dev/shm both launchers already
+# provision instead of host-backed /tmp, in one fresh private directory holding
+# only this server's metrics. A failed mktemp leaves the variable unset so
+# SGLang's ordinary temp-directory fallback serves; an explicit operator path is
+# kept verbatim.
+if [[ -z ${PROMETHEUS_MULTIPROC_DIR:-} ]]; then
+  unset PROMETHEUS_MULTIPROC_DIR
+  if metrics_dir=$(mktemp -d /dev/shm/sglang-metrics.XXXXXX 2>/dev/null); then
+    export PROMETHEUS_MULTIPROC_DIR="$metrics_dir"
+  fi
+fi
+
 profile="${1:-next}"
 if (( $# )); then shift; fi
 case "$profile" in
