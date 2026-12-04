@@ -2798,9 +2798,7 @@ def test_qsa_fa2_graph_scratch_outlives_eager_growth():
     del captured_k, captured_v, captured
 
     # A larger eager batch reallocates the live pair; the graph pair survives.
-    backend._get_fa2_scratch(
-        8, num_kv_heads, head_dim, dtype, dev, in_graph=False
-    )
+    backend._get_fa2_scratch(8, num_kv_heads, head_dim, dtype, dev, in_graph=False)
     assert backend._fa2_scratch[key][0].data_ptr() != captured_ptrs[0]
     assert weak_k() is not None and weak_v() is not None
     assert backend._fa2_graph_scratch[captured_ptrs[0]] is not None
