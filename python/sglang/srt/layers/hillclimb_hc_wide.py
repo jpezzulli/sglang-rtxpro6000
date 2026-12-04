@@ -6,17 +6,18 @@ weight/scale format as the resident online-FP8 Parameters; only the launcher
 differs: ROWS is padded to 16/32/64 instead of a hard 16-row gate, and the
 launch geometry is picked per ROWS bucket from GEOM (tuned by sweep.py).
 """
+
 from __future__ import annotations
 
-import triton
 import torch
+import triton
 
 from sglang.srt.layers.hc_mix2_triton import (
+    _STATS_BLOCK,
+    _STATS_WARPS,
     _hc_branch_stats_kernel,
     _hc_down_kernel,
     _hc_up_kernel,
-    _STATS_BLOCK,
-    _STATS_WARPS,
 )
 
 MAX_ROWS = 64
@@ -42,14 +43,17 @@ def rows_bucket(rows: int) -> int:
 _SEEN = set()
 
 
-def hc_norm_mix2_wide(x, norm_w, eps, w_down, w_up, s_down, s_up, hc=4, hs=2560,
-                      geom=None, use_pdl=False):
+def hc_norm_mix2_wide(
+    x, norm_w, eps, w_down, w_up, s_down, s_up, hc=4, hs=2560, geom=None, use_pdl=False
+):
     rows, k = x.shape
     if rows not in _SEEN:
         _SEEN.add(rows)
         import logging
 
-        logging.getLogger(__name__).info("hillclimb E' HC MIX2 wide: rows=%d bucket=%d", rows, rows_bucket(rows))
+        logging.getLogger(__name__).info(
+            "hillclimb E' HC MIX2 wide: rows=%d bucket=%d", rows, rows_bucket(rows)
+        )
     assert 1 <= rows <= MAX_ROWS and k == hc * hs
     lowrank = w_down.shape[0]
     bucket = rows_bucket(rows)
@@ -63,16 +67,57 @@ def hc_norm_mix2_wide(x, norm_w, eps, w_down, w_up, s_down, s_up, hc=4, hs=2560,
     t_raw = torch.empty((rp, lowrank), dtype=torch.float32, device=x.device)
     num_tasks, zero_span = rows * hc, rows * lowrank
     _hc_branch_stats_kernel[(num_tasks,)](
-        x, norm_w, normed, t_raw, num_tasks, zero_span, k, hs, eps,
-        HC=hc, BLOCK_S=_STATS_BLOCK,
+        x,
+        norm_w,
+        normed,
+        t_raw,
+        num_tasks,
+        zero_span,
+        k,
+        hs,
+        eps,
+        HC=hc,
+        BLOCK_S=_STATS_BLOCK,
         ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
-        USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=_STATS_WARPS)
+        USE_PDL=use_pdl,
+        launch_pdl=use_pdl,
+        num_warps=_STATS_WARPS,
+    )
     _hc_down_kernel[(k // (bk * bg), triton.cdiv(lowrank, bn))](
-        w_down, normed, t_raw, s_down, rows, k, lowrank,
-        ROWS=rp, BLOCK_N=bn, BLOCK_K=bk, BLOCK_G=bg, NUM_STAGES=ds,
-        USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=dw)
+        w_down,
+        normed,
+        t_raw,
+        s_down,
+        rows,
+        k,
+        lowrank,
+        ROWS=rp,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        BLOCK_G=bg,
+        NUM_STAGES=ds,
+        USE_PDL=use_pdl,
+        launch_pdl=use_pdl,
+        num_warps=dw,
+    )
     _hc_up_kernel[(triton.cdiv(hs, bj),)](
-        normed, w_up, t_raw, mixed, s_up, rows, k, hs, lowrank, 1.0 / hc,
-        ROWS=rp, HC=hc, BLOCK_J=bj, BLOCK_R=br, NUM_STAGES=us,
-        USE_PDL=use_pdl, launch_pdl=use_pdl, num_warps=uw)
+        normed,
+        w_up,
+        t_raw,
+        mixed,
+        s_up,
+        rows,
+        k,
+        hs,
+        lowrank,
+        1.0 / hc,
+        ROWS=rp,
+        HC=hc,
+        BLOCK_J=bj,
+        BLOCK_R=br,
+        NUM_STAGES=us,
+        USE_PDL=use_pdl,
+        launch_pdl=use_pdl,
+        num_warps=uw,
+    )
     return mixed, normed

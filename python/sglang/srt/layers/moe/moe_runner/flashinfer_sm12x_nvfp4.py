@@ -94,8 +94,8 @@ def _flashinfer_moe():
     from flashinfer.fused_moe import MoEActivationPack, MoEConfig, MoEWeightPack
     from flashinfer.fused_moe.api import (
         BackendOptions,
-        ExpertConfig,
         ExecutionConfig,
+        ExpertConfig,
         MoEFinalizeConfig,
         QuantConfig,
         QuantFormat,
@@ -294,7 +294,7 @@ class Sm12xNvfp4Experts:
         intermediate_size: int,
         runner_config: MoeRunnerConfig,
         device: torch.device,
-    ) -> "Sm12xNvfp4Experts":
+    ) -> Sm12xNvfp4Experts:
         api = _flashinfer_moe()
         # The bucket ladder this layer can ever reach.  The kernel keeps one
         # workspace per bucket reached for the layer's life, so the ceiling is
