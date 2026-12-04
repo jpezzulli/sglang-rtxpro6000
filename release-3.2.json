@@ -65,7 +65,7 @@
     {
       "summary": "Wide verify and grouped QSA paths (used in the Dec 3 measurement).",
       "profiles": ["Flash-Next native NEXTN MTP"],
-      "credit": "Lesilva (wide/grouped QSA lineage)"
+      "credit": "Lesilva supplied the wide-verify kernels and grouped QSA index scorer. Jim Smith brought Lesilva’s repository to the project."
     },
     {
       "pr": 181,
@@ -121,6 +121,13 @@
     "hardware": "one NVIDIA RTX PRO 6000 Blackwell (SM120), TP1",
     "config": "Flash-Next native NEXTN MTP, FR-Spec, wide verify + grouped QSA (operator PDL/autotune enabled), adaptive width policy at xhigh, six-request shape (6 requests / 36 Mamba slots), 32 decimal GB HiCache, normal non-greedy sampling",
     "note": "Verified against the native journal and request intervals; means are elapsed-weighted over complete native decode intervals, peaks the highest eligible native rate in the same windows, C4/C6 given as full-batch aggregates (see RESULTS.md 'How we measure current Penny performance'). These supersede, for the 3.2 baseline, the dated 3.1.x numbers, which stay as recorded.",
+    "warm_128k_c6_comparison": {
+      "scope": "Warm 128K, six concurrent requests, single RTX PRO 6000 at 450 W. The earlier and wide builds span intervening 3.2 changes.",
+      "earlier": {"source": "87c35c28e67c", "mean_tok_s": 526.31, "sampled_peak_tok_s": 629.00, "complete_intervals": 35},
+      "wide_verify": {"source": "226930aa9ded", "mean_tok_s": 722.10, "sampled_peak_tok_s": 867.96, "complete_intervals": 35},
+      "wide_plus_grouped_qsa": {"source": "aae809debbf1", "mean_tok_s": 743.47, "sampled_peak_tok_s": 905.53, "complete_intervals": 34},
+      "wide_vs_earlier_mean_gain_percent": 37.2
+    },
     "native_decode": {
       "C1": {"mean_tok_s": 217.58, "sampled_peak_tok_s": 356.23, "complete_intervals": 192},
       "C4_aggregate": {"mean_tok_s": 561.76, "sampled_peak_tok_s": 721.03, "complete_intervals": 176},
@@ -181,9 +188,15 @@
       "contribution": "Container metrics, via the original PR #181"
     },
     {
+      "name": "Jim Smith",
+      "url": "https://github.com/jhsmith409",
+      "contribution": "Introduced Penny Royal to the Lesilva repository used for wide verification and grouped QSA scoring."
+    },
+    {
       "name": "Lesilva",
       "url": "https://github.com/Lesilva",
-      "contribution": "Wide / grouped QSA lineage"
+      "contribution": "Wide FP8 projection, HyperConnection and output-head kernels, and the grouped QSA index scorer.",
+      "repository": "https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv"
     },
     {
       "name": "aiueo52",

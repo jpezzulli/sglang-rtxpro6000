@@ -35,6 +35,18 @@ notes) on operator review; that producing run reached its executor deadline afte
 the deck was produced, so it is credited as operator acceptance rather than a
 clean executor completion.
 
+### Warm 128K decode with six requests
+
+On one 450 W RTX PRO 6000, the earlier 3.2 build and the wide-verify build ran the same warm 128K workload with six requests generating together. The screen used native NEXTN/FR-Spec at width four, FP8 KV, and xhigh reasoning. Rates are native aggregate decode across complete full-C6 intervals. The short-prompt release qualification is recorded in the table above.
+
+| 3.2 build | Native mean tok/s | Sampled peak tok/s | Complete C6 intervals |
+|---|---:|---:|---:|
+| Earlier SM12x target build (`87c35c28e67c`) | 526.31 | 629.00 | 35 |
+| Wide verification (`226930aa9ded`) | 722.10 | 867.96 | 35 |
+| Wide verification plus grouped QSA (`aae809debbf1`) | 743.47 | 905.53 | 34 |
+
+The wide-verify build gained **37.2% in mean throughput** over the earlier build. The comparison spans two release revisions, including intervening runtime fixes. Both wide-verify trials generated six 2,048-token responses and averaged 720.00 and 723.71 tok/s. The grouped build added only grouped QSA scoring to the wide-verify parent. Its two trials averaged 724.93 and 761.72 tok/s. [Kernel sources and attribution](PROVENANCE.md#wide-verification-and-grouped-qsa)
+
 ### Correctness, cache and behaviour on this candidate
 
 | Check | What happened |

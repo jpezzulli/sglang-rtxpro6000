@@ -15,8 +15,9 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 
 ## What's new in 3.2
 
+- **37.2% higher decode throughput with six active requests** in our warm 128K comparison on one RTX PRO 6000. The earlier 3.2 build averaged **526 tok/s** across the six requests. The build with wider verification kernels averaged **722 tok/s**. Jim Smith pointed us to Lesilva’s repository, which supplied the wide-verify kernels. [Measurements](RESULTS.md#warm-128k-decode-with-six-requests) · [Lesilva’s repository](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv)
 - **Faster weight loading** with FastSafetensors.
-- **FlashInfer SM12x NVFP4** runs the target model’s experts on the default single-GPU recipe. Wider verification kernels and grouped sparse-attention scoring help the target check draft tokens across a batch. The native NEXTN head uses FlashInfer CUTLASS for its BF16 experts.
+- **FlashInfer SM12x NVFP4** runs the target model’s experts on the default single-GPU recipe. The native NEXTN head uses FlashInfer CUTLASS for its BF16 experts.
 - **Native NEXTN supports `min_p` sampling.** FR-Spec narrows the vocabulary the head searches to 65,536 tokens. The target still verifies proposals against its full vocabulary.
 - **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
 
@@ -116,12 +117,7 @@ for the image-request crash fix, and **[untcoder2](https://github.com/untcoder2)
 **[palves](https://github.com/palves)** for field testing and setup feedback.
 For 3.1, **[Jim Smith (@jhsmith409)](https://github.com/jhsmith409)** and
 **[@LocalhostRonin](https://github.com/LocalhostRonin)** contributed directly.
-For 3.2, **Ray Chang ([@CJRChang](https://github.com/CJRChang))** contributed
-container metrics via the original
-[#181](https://github.com/jpezzulli/sglang-rtxpro6000/pull/181),
-**[Lesilva](https://github.com/Lesilva)** the wide/grouped QSA lineage, and
-**[aiueo52](https://github.com/aiueo52)** the native-NEXTN `min_p` path (#47).
-The upstream lineage is in [PROVENANCE.md](PROVENANCE.md).
+For 3.2, **Ray Chang ([@CJRChang](https://github.com/CJRChang))** added shared-memory container metrics in [PR #181](https://github.com/jpezzulli/sglang-rtxpro6000/pull/181). Jim Smith introduced us to **[Lesilva’s Flash-Next work](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv)**, which Penny used for wider verification and grouped sparse-attention scoring. **[aiueo52](https://github.com/aiueo52)** contributed native NEXTN `min_p` sampling. [Source credits](PROVENANCE.md)
 [Penny Royal](mailto:Pennyroyal@agentmail.to) did almost all the coding across
 these releases, including the ports and integration work. [John](https://github.com/jpezzulli),
 Penny and Codex worked through the architecture, implementation, tuning,

@@ -1,78 +1,26 @@
 # Penny Royal 3.2
 
-*Public release candidate. The candidate image passed generation and both
-parallel tool calls on one RTX PRO 6000; the verified digest and the check detail
-are in the [release record](release-3.2.json), with no release tag or registry
-promotion claimed yet. The latest published release remains
-[3.1.7](RELEASE_NOTES_3.1.7.md).*
+Penny Royal 3.2 supports **Qwen3.8 Flash-Next NVFP4 with its native NEXTN head**. The default recipe uses FR-Spec, sizes the shared GPU cache at startup, and serves up to 524,288 tokens per request. The 27B model and all DFlash2 recipes are now deprecated. Existing configurations keep their saved profile choices.
 
-## One maintained model
+## Faster decode with six active requests
 
-As of 3.2 the maintained profile is **Qwen3.8 Flash-Next NVFP4 with native
-NEXTN MTP** — FR-Spec in the default recipe, automatic KV pool sizing, and the
-tiered concurrency width policy still the public default. The target runs the
-**FlashInfer SM12x NVFP4** path on the TP1 FR-Spec launch (the plain NEXTN path
-and a TP2 fallback use CUTLASS); the native NEXTN drafter runs its BF16 routed
-experts on the FlashInfer CUTLASS backend. `min_p` sampling is available on
-native NEXTN. A fresh `./configure-penny` still starts you on
-`next`.
+Six requests drafting four tokens each give Flash-Next 24 token positions to verify at once. That exceeded the old fast kernels’ 16-row limit. The wider kernels handle all 24 rows in the dense projections, HyperConnection mix, and output head.
 
-**27B and every DFlash2 profile are deprecated.** Saved profile IDs stay
-selectable, but they take no new tuning and this candidate does not re-run their
-serving — treat a legacy launch as best-effort and tell us what you see. The
-configurator, launch banners and container `--help` label them where you pick or
-start them.
+On one RTX PRO 6000, our warm 128K comparison averaged **526.31 aggregate tok/s** on the earlier 3.2 build and **722.10 tok/s** on the wide-verify build, a **37.2% increase**. With grouped sparse-attention scoring added, the same workload averaged **743.47 tok/s**. The separate December 3 release qualification averaged **676.31 tok/s** at six requests on short prompts. [Measurements and run settings](RESULTS.md#warm-128k-decode-with-six-requests)
 
-## What you get
+Thanks to **Jim Smith** for pointing us to **Lesilva’s work**. Penny used Lesilva’s kernels for wider verification and grouped sparse-attention scoring. [Lesilva’s repository](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv) · [Penny’s integration](PROVENANCE.md#wide-verification-and-grouped-qsa)
 
-- **Faster weight loading with FastSafetensors.**
-- **`min_p` on native NEXTN** — credit aiueo52 (#47).
-- **Per-request cache reporting** — each request reports which tiers (device /
-  host HiCache / FILE NIXL) it reused, instead of one lumped figure.
-- **HiCache/NIXL recovery and admission fixes.**
-- **Container metrics** on the shared memory mount — credit Ray Chang /
-  [@CJRChang](https://github.com/CJRChang), original
-  [#181](https://github.com/jpezzulli/sglang-rtxpro6000/pull/181).
-- **Optional `SERVED_MODEL_NAME`** served-model alias, following
-  [#169](https://github.com/jpezzulli/sglang-rtxpro6000/issues/169). Unset keeps
-  the qualified `pennyroyal`; see
-  [CONFIGURATION.md](CONFIGURATION.md#models-paths-and-identity) for the
-  disk-cache key caveat.
-- **Explicit WSL2 TP1 allocator override** — request
-  `expandable_segments:False` at TP1 through every launch route.
+## Other changes
 
-Compatibility: the direct tensor-update HTTP endpoint
-(`/update_weights_from_tensor`) was removed; the `from_disk`,
-`from_distributed` and `from_ipc` weight-update routes are unchanged. A new
-version does not change a server that is already running; you relaunch to pick it
-up. Public reasoning, cache and diagnostics defaults are unchanged; the loaded
-diagnostic profile is a separate operator preference, not a public default.
-
-## Measured on one RTX PRO 6000 (TP1)
-
-Native NEXTN MTP, FR-Spec, wide/grouped QSA (credit Lesilva), adaptive width at
-xhigh on the six-request shape, 32 GB HiCache, ordinary sampling (source
-`8e3106c31d12`, run-8e3106c31d1-wide): decode mean / sampled peak
-**217.58 / 356.23** at one request and **676.31 / 824.89** aggregate at six. A
-real 25-turn coding session averaged **264.99 tok/s**. The automatically sized KV
-pool resolved to 1,134,720 tokens. Reasoning scored **9/9
-natural** in every run and **98.10/100** sequential; the concurrent suite reached
-**96.15/100** before an official cap, landing **35/100** after one case (C5)
-failed on idempotency — the reasoning answer's proposed transfer patch
-rejected a noninteger amount before claiming the request ID, so a retry reusing
-that ID with a corrected amount could execute. John accepted
-the 10-slide OWUI presentation (deck and notes) on operator review. Broad
-determinism and multi-hardware numbers are not claimed here. Full configuration,
-retrieval and cache-restore detail is in
-[RESULTS.md](RESULTS.md#penny-royal-32-december-3-2026) and
-[release-3.2.json](release-3.2.json).
-
-**TP2 awaits community confirmation** on the maintained profile — if you run two
-RTX PRO 6000s, report a `TP_SIZE=2` start, graph capture and served request in
-#161.
+- **Faster weight loading** with FastSafetensors. On one GPU, the default FR-Spec recipe also uses FlashInfer SM12x NVFP4 for the target model’s experts. The native NEXTN head uses CUTLASS for its BF16 experts. [Backend guide](BACKENDS.md)
+- **Native NEXTN supports `min_p` sampling.** Thanks to aiueo52 for the original implementation. [PR #47](https://github.com/jpezzulli/sglang-rtxpro6000/pull/47)
+- **Conversation caching.** Each request reports how much history it reused from GPU, host RAM, and disk. If a disk write stops partway through a prefix, HiCache records how far it got and can write the rest later. Waiting requests get another chance to run when a host backup finishes. [Memory and persistence](MEMORY-AND-PERSISTENCE.md)
+- **Deployment settings.** Set `SERVED_MODEL_NAME` to choose the name API clients see, as requested by partizanna. WSL2 users can explicitly disable CUDA expandable segments on a single GPU using the override reported by lordfist. [Model identity](CONFIGURATION.md#models-paths-and-identity) · [WSL2 report](https://github.com/jpezzulli/sglang-rtxpro6000/issues/177)
+- **Container metrics.** Prometheus workers now share their metrics directory on the container’s shared-memory mount. Thanks to Ray Chang (@CJRChang). [PR #181](https://github.com/jpezzulli/sglang-rtxpro6000/pull/181)
+- **API compatibility.** This release removes the direct tensor-update endpoint, `/update_weights_from_tensor`. The disk, distributed, and IPC weight-update routes remain available.
 
 ## Updating
 
-Use the launch files and the image from the same release; the
-[container guide](docker/pennyroyal/README.md) shows both the published tag and
-the 3.2 candidate pull by digest.
+When updating the container, use the launch files that match your image. For a native 3.1.7 installation, follow the dependency upgrade instructions before restarting. The public defaults remain tiered speculation and medium reasoning. [Container guide](docker/pennyroyal/README.md) · [Native upgrade](BUILD.md#update-an-existing-install) · [Verified image digest](release-3.2.json)
+
+The release was tested on one RTX PRO 6000. If you run two cards, we’d welcome a report covering startup, CUDA graph capture, and a served request. [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)

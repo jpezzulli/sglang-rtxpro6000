@@ -63,6 +63,10 @@ no change to the released graph implementation. Dependencies and launch
 settings are unchanged. [CHANGES.md](CHANGES.md) records the focused
 two-profile regression scope; existing performance results are not refreshed.
 
+## Wide verification and grouped QSA
+
+Jim Smith (@jhsmith409) introduced us to Lesilva’s Flash-Next repository. Penny ported the wide kernels for dense FP8 projections, HyperConnection MIX2, and the target and FR-Spec output heads from Lesilva’s patch 0004. The grouped QSA index scorer came from Lesilva’s patch 0006, adapting the four-row compressed-key sharing in upstream SGLang PR #46631 for the SM120 path. [Lesilva’s wide-verify commit](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv/commit/f40256a0e05acc9f7652c39666b963462c9438dc) · [Lesilva’s grouped-scorer commit](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv/commit/a6ff917cb6f17001920a925e04e9214d8ab28abd) · [Upstream SGLang PR #46631](https://github.com/sgl-project/sglang/pull/46631)
+
 ## FlashInfer SM120 accepted source
 
 Pennyroyal ships two already accepted FlashInfer source changes, plus one
