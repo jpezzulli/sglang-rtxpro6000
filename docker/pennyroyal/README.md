@@ -53,10 +53,10 @@ is copied out of the image and no image rebuild is needed.
 ## Get the launch files
 
 Download the launch files for the published image. Use the same release for
-`RELEASE_REF` and the image tag. [3.1.7 release record](../../release-3.1.7.json)
+`RELEASE_REF` and the image tag. [3.2 release record](../../release-3.2.json)
 
 ```bash
-RELEASE_REF='pennyroyal-v3.1.7'
+RELEASE_REF='pennyroyal-v3.2.0'
 BASE="https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
@@ -90,19 +90,18 @@ PLE placement and image preprocessing are in this startup file.
 
 | Profile | Startup file |
 |---|---|
-| Flash-Next, native NEXTN MTP with FR-Spec (default, qualified) | `config/start-flash-next-frspec.sh` |
-| Flash-Next without FR-Spec | `config/start-flash-next.sh` |
-| Flash-Next with DFlash2 + FR-Spec + FlashInfer verify (optional, **experimental / alpha**) | `config/start-flash-next-dflash2.sh` |
-| 27B FP8 with DFlash2 (established and qualified) | `config/start-27b-dflash2.sh` |
+| Flash-Next, native NEXTN MTP with FR-Spec (default, maintained) | `config/start-flash-next-frspec.sh` |
+| Flash-Next without FR-Spec (maintained) | `config/start-flash-next.sh` |
+| Flash-Next with DFlash2 + FR-Spec + FlashInfer verify (deprecated) | `config/start-flash-next-dflash2.sh` |
+| 27B FP8 with DFlash2 (deprecated) | `config/start-27b-dflash2.sh` |
 
-The native-MTP profiles are the maintained default with their existing
-recipes, and 27B with its DFlash2 draft is the established, qualified 27B path.
-The Flash-Next DFlash2 profile is **experimental / alpha** but supported and
-fully available for experimentation (see
-[DFlash2 maturity](../../README.md#dflash2-maturity)). Either DFlash2 startup
-file also needs the draft checkpoint mounted, and the draft's host cache sits
-**on top of** the HiCache figure in the startup file. An explicitly saved
-profile choice is always preserved.
+The two native-MTP Flash-Next profiles are the only ones maintained as of 3.2;
+`next` is the default. The 27B and Flash-Next DFlash2 profiles are deprecated:
+their launch files stay in the image, an explicitly saved profile choice is
+always preserved, and their legacy recipes keep working, but they no longer
+receive new tuning (see [DFlash2 maturity](../../README.md#dflash2-maturity)).
+Either DFlash2 startup file also needs the draft checkpoint mounted, and the
+draft's host cache sits **on top of** the HiCache figure in the startup file.
 
 For TP2, `TP_SIZE` does not grant GPU access: expose both RTX PRO 6000 GPUs
 (`device_ids: ["0", "1"]` in the Compose device reservation, `--gpu 0,1` in
@@ -163,7 +162,7 @@ the target checkpoint; add `--startup config/start-flash-next-dflash2.sh`
 for the optional DFlash2 profile, which also needs its draft checkpoint:
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7'
+IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0'
 ./run.sh --image "$IMAGE"
 ```
 

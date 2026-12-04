@@ -15,30 +15,32 @@ hardware. Penny Royal is an SGLang-derived runtime tuned for **NVIDIA RTX PRO
 keep reusable state in system RAM and on NVMe, beyond what fits on the GPU,
 so long-running sessions can pick up from cached history.
 
-**524K context · HiCache + NIXL · FR-Spec · FlashInfer verification · DFlash2**
+**524K context · HiCache + NIXL · FR-Spec · native NEXTN MTP · automatic KV sizing**
 
 [Get started](#build-and-launch) · [Conversation cache](#hicache-and-nixl) ·
 [Performance](#performance) ·
-[3.1.7 release notes](RELEASE_NOTES_3.1.7.md) · [Community results](COMMUNITY-RESULTS.md)
+[3.2 release notes](RELEASE_NOTES_3.2.md) · [Community results](COMMUNITY-RESULTS.md)
 
-**Penny Royal 3.1:** Flash-Next runs native NEXTN MTP with FR-Spec as the
-maintained default profile, with automatic KV pool sizing replacing the preset
-cap; Flash-Next DFlash2 with a separate draft model, fixed concurrency
-width routing (block 6 for one request, block 4 for two or more) and
-FlashInfer draft-token verification is an **experimental / alpha** profile,
-fully available to opt into.
+**Penny Royal 3.2 (public release candidate).** The one maintained model is
+**Qwen3.8 Flash-Next NVFP4 with native NEXTN MTP** — FR-Spec by default,
+automatic KV sizing, the FlashInfer SM12x NVFP4 target with a CUTLASS NEXTN
+draft, and `min_p` now available. On one RTX PRO 6000 it sustains **676 tok/s
+across six concurrent requests** ([full results](RESULTS.md#penny-royal-32-december-3-2026)).
+**27B and every DFlash2 profile are deprecated:** still selectable and saved
+selections preserved, but no new tuning and serving not re-qualified on this
+candidate, and **TP2 awaits community confirmation**.
+[Release notes](RELEASE_NOTES_3.2.md) · [change history](CHANGES.md).
 
-**3.1.7 (November 19, 2026).** Claude Code requests can use `thinking.display: "updates"`. Multi-GPU Flash-Next launchers default CUDA expandable segments off. The release image is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7`. [Release notes](RELEASE_NOTES_3.1.7.md)
-
-**3.1.6 (published 2026-11-06):** faster prefill on long cached prefixes, optional shared image preprocessing, and a hybrid-cache prefetch fix. The verified container is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.6`, promoted without rebuilding. See the [3.1.6 notes](RELEASE_NOTES_3.1.6.md).
-
-**3.1.5 (published 2026-11-03):** bounds temporary GPU memory in hybrid-Mamba checkpoint copies. The release image is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.5`, promoted without rebuilding; see the [3.1.5 notes](RELEASE_NOTES_3.1.5.md). [3.1.4](RELEASE_NOTES_3.1.4.md), published 2026-10-29, stays available as the previous release.
-
-**3.1.4 (published 2026-10-29):** fixes Anthropic `tool_reference` histories, improves Responses tools, replay and image handling, and installs the dependency versions qualified on the native host. [Release notes](RELEASE_NOTES_3.1.4.md). [3.1.3](RELEASE_NOTES_3.1.3.md) stays available as the previous release.
+**Staying on 3.1.x?** [3.1.7](RELEASE_NOTES_3.1.7.md) (2026-11-19) is the latest
+published release (Claude Code `thinking.display: "updates"`, multi-GPU
+Flash-Next expandable segments off, image
+`ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7`). [3.1.6](RELEASE_NOTES_3.1.6.md) ·
+[3.1.5](RELEASE_NOTES_3.1.5.md) · [3.1.4](RELEASE_NOTES_3.1.4.md) ·
+[3.1.3](RELEASE_NOTES_3.1.3.md) stay available.
 
 <a id="dflash2-maturity"></a>
 
-> **DFlash2:** 27B is established and qualified; Flash-Next DFlash2 is alpha. Both need extra host RAM for the draft cache — **24.83 GB extra** in our 27B run. [RAM guidance](CONFIGURATION.md#capacity-and-memory).
+> **DFlash2 (deprecated as of 3.2):** 27B and Flash-Next DFlash2 remain launchable with saved selections, but neither takes new tuning. Both needed extra host RAM for the draft cache — **24.83 GB extra** in our 27B run. The maintained path is Flash-Next native NEXTN MTP. [RAM guidance](CONFIGURATION.md#capacity-and-memory).
 
 <a id="hicache-and-nixl"></a>
 
@@ -62,8 +64,9 @@ Qwen's hybrid models need their recurrent state restored alongside the
 attention cache. Penny handles that complete state, including Flash-Next's
 additional PLE and QSA state, so restored conversations can continue correctly.
 
-Penny restored a **490K-token conversation** from cache and processed just
-**five new tokens**, skipping almost half a million tokens of repeated prefill.
+In an earlier (3.0-era) demonstration, Penny restored a **490K-token
+conversation** from cache and processed just **five new tokens**, skipping almost
+half a million tokens of repeated prefill ([measurement history](RESULTS.md)).
 
 Both model profiles use this hierarchy. **NIXL disk caching is on by default**;
 you can disable it while keeping GPU and RAM caching. The
@@ -71,16 +74,17 @@ you can disable it while keeping GPU and RAM caching. The
 [memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) explains
 how the state is stored and restored.
 
-## What's new in 3.1
+## Speculation width and KV sizing
 
 Flash-Next keeps **native NEXTN MTP with FR-Spec as the maintained default**,
-and its verify width is now **fixed by active concurrency** - block 8 for a
+with its verify width **fixed by active concurrency** - block 8 for a
 single running request, block 4 for two or more - so the width is identical at
 every boot. **DFlash2 with FR-Spec** and its own draft model,
-`incoai/Qwen3.8-Flash-Next-DFlash2`, is an **experimental / alpha** opt-in
+`incoai/Qwen3.8-Flash-Next-DFlash2`, was an opt-in
 profile with the same concurrency-routed widths (block 6 at one request, block
-4 at two or more), and it now verifies accepted draft tokens with
-**FlashInfer's SM120 kernel**.
+4 at two or more), verifying accepted draft tokens with
+**FlashInfer's SM120 kernel**; as of 3.2 it and 27B's DFlash2 path are
+**deprecated** but still launch.
 The **KV pool is sized automatically** from profiled memory instead of a preset
 cap; an explicit `MAX_TOTAL_TOKENS` remains available. Scheduler admission,
 stop-regex inside speculative blocks and mixed-probability requests are fixed.
@@ -91,15 +95,18 @@ See the
 <a id="models-and-launch-recipes"></a>
 <a id="qualified-model-profiles-and-launch-recipes"></a>
 
-## Two model profiles
+## Model profiles
 
-Both profiles support **524,288-token context**, tool calling, reasoning,
-images, HiCache RAM prefix caching, and optional NIXL disk caching.
+Every profile supports **524,288-token context**, tool calling, reasoning,
+images, HiCache RAM prefix caching, and optional NIXL disk caching. As of 3.2
+the maintained profile is **Qwen3.8 Flash-Next with native NEXTN MTP**; the
+DFlash2 and 27B rows are **deprecated** but keep their recipes and saved
+selections.
 
 | Model | Weights | Speculative decoding | Checkpoints |
 |---|---|---|---|
-| **Qwen3.8 Flash-Next** | NVFP4 experts, automatic FP8 dense layers on SM120 | Maintained native NEXTN MTP with FR-Spec is the default, width routed by batch size (block 8 at C1, block 4 at C2+); **experimental / alpha** DFlash2 opt-in profile (separate draft model, FR-Spec, block 6 at C1 / block 4 at C2+) verifies draft tokens with FlashInfer | [Our OrcaRouter ModelOpt conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4) · [RadixArk](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) · [Flash-Next DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) |
-| **Qwen3.8-27B** | FP8 | DFlash2 (established and qualified integration), with a separate draft model at fixed block 8 | [Qwen FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) · [DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |
+| **Qwen3.8 Flash-Next** *(maintained)* | NVFP4 experts, automatic FP8 dense layers on SM120 | Maintained native NEXTN MTP with FR-Spec is the default, width routed by batch size (block 8 at C1, block 4 at C2+); the DFlash2 profile (separate draft model, FR-Spec, block 6 at C1 / block 4 at C2+) verifies draft tokens with FlashInfer and is now **deprecated** | [Our OrcaRouter ModelOpt conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4) · [RadixArk](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) · [Flash-Next DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) |
+| **Qwen3.8-27B** *(deprecated)* | FP8 | DFlash2, with a separate draft model at fixed block 8 (deprecated: still launches, no new tuning) | [Qwen FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) · [DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |
 
 I personally run Flash-Next on **one RTX PRO 6000 at C=6**, with **524,288-token
 context** and the KV pool sized automatically from profiled memory; the final
@@ -118,7 +125,7 @@ and the optional DFlash2 profile (NVFP4 target with the separate
 `incoai/Qwen3.8-Flash-Next-DFlash2` draft and FR-Spec) from
 `configs/pennyroyal/adaptive-dflash2.json`:
 
-| Requests generating together | Native MTP (`next`, `next-plain`) | DFlash2 (`next-dflash2`, optional) |
+| Requests generating together | Native MTP (`next`, `next-plain`) | DFlash2 (`next-dflash2`, deprecated) |
 |---|---|---|
 | **C=1** | Fixed eight-token blocks. | Fixed six-token blocks. |
 | **C=2 or more** | Fixed four-token blocks. | Fixed four-token blocks. |
@@ -142,11 +149,12 @@ target model keeps its full vocabulary. The maintained default is the
 [FR-Spec native-MTP recipe](RUN.md#launch-flash-next-with-fr-spec), with the
 [non-FR recipe](RUN.md#launch-flash-next-without-fr-spec-alternative) also
 selectable - without the map, and with the same block 8 / block 4 routing; the
-experimental / alpha [DFlash2 recipe](RUN.md#launch-flash-next-with-dflash2) -
+deprecated [DFlash2 recipe](RUN.md#launch-flash-next-with-dflash2) -
 which verifies its draft tokens with FlashInfer's SM120 kernel - remains
-available as an opt-in. DFlash2 offers more token-pool capacity; we are still
-evaluating performance across concurrency levels. TP2 for the DFlash2
-profile is expected to work; it has not been tested on two-GPU hardware.
+available to launch. DFlash2 offers more token-pool capacity; we were still
+evaluating performance across concurrency levels when it was deprecated. TP2 for
+the DFlash2 profile is expected to work; it has not been tested on two-GPU
+hardware.
 
 For 27B alternatives, see the [Swift 27B results](SWIFT-27B.md) and the
 [OrcaRouter FP8 checkpoint](https://huggingface.co/orcarouter/Qwen3.8-27B-Uncensored-FP8).
@@ -156,6 +164,17 @@ For 27B alternatives, see the [Swift 27B results](SWIFT-27B.md) and the
 <a id="flash-next-v250-online-fp8-performance-at-a-glance"></a>
 
 ## Performance
+
+### Flash-Next 3.2 (current)
+
+December 3, one RTX PRO 6000 (TP1), native NEXTN MTP with FR-Spec, wide verify +
+grouped QSA, `adaptive` at xhigh on the six-request shape, 32 GB HiCache, normal
+sampling: decode mean / sampled peak **217.58 / 356.23** at one request,
+**561.76 / 721.03** at four, and **676.31 / 824.89** aggregate at six; a 25-turn
+coding session averaged **264.99 tok/s**. Full configuration, reasoning,
+retrieval and cache-restore detail is in
+[RESULTS.md](RESULTS.md#penny-royal-32-december-3-2026). The dated sections below
+keep their original 3.1.x labels and timing methods.
 
 ### Flash-Next 3.1
 
@@ -204,9 +223,9 @@ no speed-up claim.
 
 <a id="27b-fp8--dflash2-performance-at-a-glance"></a>
 
-### Qwen3.8-27B FP8 with DFlash2
+### Qwen3.8-27B FP8 with DFlash2 (deprecated)
 
-Current recorded performance on one RTX PRO 6000, fixed block 8:
+The 27B DFlash2 profile is deprecated as of 3.2. Recorded performance on one RTX PRO 6000, fixed block 8 (kept as originally measured):
 
 | Workload | Mean tok/s | Sampled peak tok/s |
 |---|---:|---:|
@@ -319,6 +338,12 @@ for the image-request crash fix, and **[untcoder2](https://github.com/untcoder2)
 **[palves](https://github.com/palves)** for field testing and setup feedback.
 For 3.1, **[@jhsmith409](https://github.com/jhsmith409)** and
 **[@LocalhostRonin](https://github.com/LocalhostRonin)** contributed directly.
+For 3.2, **Ray Chang ([@CJRChang](https://github.com/CJRChang))** contributed
+container metrics via the original
+[#181](https://github.com/jpezzulli/sglang-rtxpro6000/pull/181),
+**[Lesilva](https://github.com/Lesilva)** the wide/grouped QSA lineage, and
+**[aiueo52](https://github.com/aiueo52)** the native-NEXTN `min_p` path (#47);
+upstream lineage stays in [PROVENANCE.md](PROVENANCE.md).
 [Penny Royal](mailto:Pennyroyal@agentmail.to) did almost all the coding across
 these releases, including the ports and integration work. [John](https://github.com/jpezzulli),
 Penny and Codex worked through the architecture, implementation, tuning,
@@ -336,7 +361,7 @@ over what was actually worth keeping.
 | Understand the FP8 and SSD options | [Online FP8](FP8.md) · [NVMe PLE](NVME-PLE.md) |
 | See measurements | [Results and history](RESULTS.md) · [Community reports](COMMUNITY-RESULTS.md) |
 | Read the implementation details | [Backends](BACKENDS.md) · [Memory and persistence](MEMORY-AND-PERSISTENCE.md) |
-| Check changes and source lineage | [3.1.7 notes](RELEASE_NOTES_3.1.7.md) · [Machine-readable notes](release-3.1.7.json) · [History](CHANGES.md) · [Provenance](PROVENANCE.md) |
+| Check changes and source lineage | [3.2 notes](RELEASE_NOTES_3.2.md) · [Machine-readable notes](release-3.2.json) · [History](CHANGES.md) · [Provenance](PROVENANCE.md) |
 | Check known issues | [Limitations](LIMITATIONS.md) |
 | Use an AI assistant for setup | [llms.txt](llms.txt) |
 
@@ -376,7 +401,7 @@ components retain their own licenses.
 <a id="scope-and-limitations"></a>
 <a id="documentation-map"></a>
 
-[3.1.7 release notes](RELEASE_NOTES_3.1.7.md) · [Benchmark history](RESULTS.md) ·
+[3.2 release notes](RELEASE_NOTES_3.2.md) · [Benchmark history](RESULTS.md) ·
 [Configuration reference](CONFIGURATION.md) · [Known issues](LIMITATIONS.md)
 
 <!-- Compatibility anchors for earlier versions of this guide. -->

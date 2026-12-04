@@ -1,5 +1,32 @@
 # Penny Royal release history
 
+## 3.2 — Flash-Next native NEXTN is the only maintained profile
+
+**Public release candidate — not yet published.** No image digest or build ID
+exists; the planned convention is `3.2.0` / `pennyroyal-v3.2.0` /
+`v3.2.0`. The latest published release remains 3.1.7 below.
+
+- As of 3.2 the maintained profile is Qwen3.8 Flash-Next with native NEXTN MTP
+  (FR-Spec in the default recipe, automatic KV sizing, tiered width policy by
+  default). **27B and every DFlash2 profile are deprecated** — recipes and saved
+  selections keep launching, no new tuning — and are labelled deprecated in the
+  configurator, the launch banners and the container `--help`.
+- Everyday-path work: faster checkpoint startup (intentional FastSafetensors
+  load), `min_p` on native NEXTN, real cache-tier reporting (the device / host /
+  FILE tokens each request reuses), and HiCache/NIXL recovery and admission
+  fixes. The target runs FlashInfer SM12x NVFP4 with a CUTLASS NEXTN draft.
+- Compatibility: the direct tensor-update HTTP endpoint
+  (`/update_weights_from_tensor`) was removed; `from_disk`, `from_distributed`
+  and `from_ipc` are unchanged.
+- Container metrics credit Ray Chang / @CJRChang via the original [#181](https://github.com/jpezzulli/sglang-rtxpro6000/pull/181); the wide/grouped QSA lineage credits Lesilva; native NEXTN `min_p` credits aiueo52 (#47); optional `SERVED_MODEL_NAME` follows [#169](https://github.com/jpezzulli/sglang-rtxpro6000/issues/169); an explicit WSL2 TP1 allocator override follows [#177](https://github.com/jpezzulli/sglang-rtxpro6000/issues/177).
+- #159, the four parser changes and the experimental speculative heads are out.
+  Dec 3 native measurements are in [RESULTS.md](RESULTS.md#penny-royal-32-december-3-2026).
+  3.2 TP2 awaits community confirmation; one concurrent-reasoning case (C5)
+  failed on idempotency (official 35/100 after cap). John accepted the 10-slide
+  OWUI presentation on operator review.
+
+[Release notes (draft)](RELEASE_NOTES_3.2.md) · [Release record](release-3.2.json)
+
 ## 3.1.7 — Claude Code compatibility and multi-GPU Flash-Next startup
 
 Published November 19, 2026 as `pennyroyal-v3.1.7` with image `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7`.

@@ -11,6 +11,61 @@ keeps credited external field reports separate from our measurements, including
 week-long agentic use, Max-Q, both model profiles and multi-GPU deployments.
 The older H3PO raw table remains at its existing link.
 
+## Penny Royal 3.2 (December 3, 2026)
+
+Measured on the accepted 3.2 qualification source `8e3106c31d12` (run
+`run-8e3106c31d1-wide`) on one RTX PRO 6000 Blackwell (TP1), with **Flash-Next
+native NEXTN MTP / FR-Spec**, the wide verify and grouped QSA paths (operator
+PDL/autotune enabled), the `adaptive` width policy at xhigh on the six-request
+shape (6 requests / 36 Mamba slots), 32 decimal GB HiCache, and ordinary
+non-greedy sampling. Means are elapsed-weighted over complete native decode
+intervals, peaks the highest eligible native rate in the same windows, and C4/C6
+are full-batch aggregates, as defined in
+[How we measure current Penny performance](#how-we-measure-current-penny-performance).
+These rows are the 3.2 baseline; they do **not** reuse the dated 3.1.x numbers,
+which stay below as recorded. The everyday operator selection (37 GB inclusive of
+4 GB extra host Mamba) is separate from and not mixed into these 32 GB
+qualification figures.
+
+### Decode rates (native NEXTN MTP, TP1)
+
+| Profile / workload | Mean tok/s | Sampled peak tok/s | Complete intervals | Configuration |
+|---|---:|---:|---:|---|
+| Native MTP, single request (C1) | **217.58** | **356.23** | 192 | FR-Spec, wide verify + grouped QSA, `adaptive` at xhigh, 6/36 shape, 32 decimal GB HiCache |
+| Native MTP, full C4 aggregate | **561.76** | **721.03** | 176 | as above |
+| Native MTP, full C6 aggregate | **676.31** | **824.89** | 139 | as above |
+| Pi coding session (agentic), 25 xhigh turns | **264.99** | **566.02** | 438 | as above; 11 tests plus 3 independent regressions passed |
+
+The automatically sized shared KV pool resolved to **1,134,720 tokens** on these
+launches. John accepted the actual 10-slide OWUI presentation (deck and ten
+notes) on operator review; that producing run reached its executor deadline after
+the deck was produced, so it is credited as operator acceptance rather than a
+clean executor completion.
+
+### Correctness, cache and behaviour on this candidate
+
+- **Reasoning:** 9/9 natural completions in each run; sequential suite
+  **98.10/100**. The three-user concurrent suite scored **96.15/100** before the
+  official cap, and **35/100** after it, because case **C5** failed on
+  idempotency — a reservation ID was issued before validation. The official
+  figure is reported with that caveat, not in place of the raw score alone.
+- **Cold retrieval:** a 489,921-token prompt returned **3/3** needles with a
+  **46.73 s** time to first token; the repeat pass again returned **3/3** and
+  logged **zero** cached-token reuse.
+- **Fresh-process NIXL FILE restore:** on a separate native FILE restart, the
+  first turn reused **31,936 of 31,947** KV tokens plus **2** Mamba states, and
+  the following turn reused **32,064** tokens. A heavier-churn host case loaded
+  **2** Mamba states / **63,872** device-resident KV and recomputed rather than
+  mis-restoring.
+
+### FastSafetensors startup comparison (intermediate, December 2)
+
+An intermediate checkpoint-load comparison, distinct from the final 3.2 stack and
+from the 3.1.7 baseline: on source `b2634bb6e0f4`, cold checkpoint and warm
+compiler caches, load time **83.71 s** with FastSafetensors versus **171.17 s**
+without, and first generation **208.28 s** versus **296.40 s**. This is a
+startup-time comparison, not a matched-baseline throughput claim.
+
 ## Penny Royal 3.1.6 candidate (November 6, 2026)
 
 Measured on the 3.1.6 candidate source `6c5cf32b51` (tree `fa6098786f`), above the

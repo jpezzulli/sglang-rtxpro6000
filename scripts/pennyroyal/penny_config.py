@@ -53,14 +53,16 @@ RECIPE_BY_PROFILE = {
     "next-dflash2": "serve-flash-next-dflash2.sh",
     "27b": "serve-qwen38-27b-dflash2.sh",
 }
-# The two native-MTP profiles are maintained: they are the default launch
-# path and keep receiving updates and testing. The label is where the wizard,
-# the saved-config summary, and --show-config describe each profile.
+# As of 3.2 the two native-MTP Flash-Next profiles are the only maintained
+# launch path and keep receiving updates and testing; the 27B and Flash-Next
+# DFlash2 profiles are deprecated (legacy IDs and saved selections still load,
+# and the ordinary native-MTP profile stays the default). The label is where the
+# wizard, the saved-config summary, and --show-config describe each profile.
 PROFILE_LABEL = {
     "next": "Flash-Next NVFP4 + FR-Spec/native NEXTN MTP (default)",
     "next-plain": "Flash-Next NVFP4 + native NEXTN MTP without FR-Spec",
-    "next-dflash2": "Flash-Next NVFP4 + DFlash2 (DFLASH, FR-Spec, routed widths) (alpha)",
-    "27b": "Qwen3.8-27B FP8 + DFlash2",
+    "next-dflash2": "Flash-Next NVFP4 + DFlash2 (DFLASH, FR-Spec, routed widths) (deprecated)",
+    "27b": "Qwen3.8-27B FP8 + DFlash2 (deprecated)",
 }
 # The --hicache-size literals the serve recipes pass when the operator
 # chose nothing. --hicache-size counts decimal GB (server_args.hicache_size is
@@ -72,7 +74,7 @@ PROFILE_HICACHE_SIZE_GB = {
     "27b": "96",
 }
 CONTAINER_MODELS_TARGET = "/models"
-DEFAULT_IMAGE = "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.7"
+DEFAULT_IMAGE = "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0"
 COMPOSE_RELPATH = "docker/pennyroyal/compose.yaml"
 # The accepted manual container path: an ordinary host run.sh plus a mounted,
 # user-editable directory of SGLang startup scripts and NIXL TOMLs. The beta
