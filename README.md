@@ -20,6 +20,7 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 - **Faster weight loading for the model and its prediction head.** Penny uses FastSafetensors to load the target weights. For the native NEXTN head, it reads checkpoint headers and loads only the shards containing draft weights. On our Flash-Next checkpoint that second pass needed **3 of 206 shards**.
 - **Native NEXTN supports `min_p` sampling.** FR-Spec narrows the vocabulary the head searches to 65,536 tokens. The target still verifies proposals against its full vocabulary.
 - **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
+- **Running Flash-Next at TP=2?** [Try the experimental two-GPU speedups](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215).
 
 [3.2 release notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
 
