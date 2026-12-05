@@ -1,6 +1,6 @@
 {
   "api_url": "https://huggingface.co/api/models/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4?expand%5B%5D=createdAt&expand%5B%5D=lastModified&expand%5B%5D=downloads&expand%5B%5D=downloadsAllTime&expand%5B%5D=likes",
-  "collected_at": "2026-12-04T01:05:28Z",
+  "collected_at": "2026-12-05T07:45:08Z",
   "created_at": "2026-09-17T03:42:44.000Z",
   "days": {
     "2026-10-06": {
@@ -422,6 +422,13 @@
       "downloads_last_30_days": 1533,
       "likes": 20,
       "source_sha256": "631553416a582cd029b541a42b0a0adf72006b375deea98ddab7f0d232b19574"
+    },
+    "2026-12-05": {
+      "collected_at": "2026-12-05T07:45:08Z",
+      "downloads_all_time": 7392,
+      "downloads_last_30_days": 1520,
+      "likes": 20,
+      "source_sha256": "56487dfee9bce3d2ef0484965429dfc57be11e104b594d8fa20019b24e5431a5"
     }
   },
   "first_collected_at": "2026-10-06T00:29:45Z",
