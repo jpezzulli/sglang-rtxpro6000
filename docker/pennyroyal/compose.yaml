@@ -35,6 +35,19 @@ services:
       # saved explicit false/true propagates unchanged as the private escape
       # hatch. The 27b profile is unaffected (Triton GDN, no Next conversion).
       SGLANG_SM120_ONLINE_MXFP8: ${SGLANG_SM120_ONLINE_MXFP8:-}
+      # 3.2.0-tp2-test execution-path opt-ins, empty by default so this path is the
+      # launch it always was: the startup profile's own defaults decide. The first
+      # is read at TP2 only, where unset/blank and flashinfer_cutlass are the CUTLASS
+      # control and flashinfer_sm12x_nvfp4 the SM12x candidate (any other value stops
+      # the launch); the four QWEN_* wide levers are independent opt-ins at any
+      # topology, and HC MIX2 on TP2 covers its 17..64 verify rows only. Empty is
+      # normalized to unset by the entrypoint, exactly like the knobs below, and a
+      # mounted startup file that exports a name outranks this line.
+      PENNY_MOE_RUNNER_BACKEND: ${PENNY_MOE_RUNNER_BACKEND:-}
+      QWEN_J_WIDE_FP8LIN: ${QWEN_J_WIDE_FP8LIN:-}
+      QWEN_EP_HC_WIDE: ${QWEN_EP_HC_WIDE:-}
+      QWEN_I_WIDE_LMHEAD: ${QWEN_I_WIDE_LMHEAD:-}
+      QWEN_A_MQA_DEC_GRP: ${QWEN_A_MQA_DEC_GRP:-}
       SGLANG_MM_PREPROCESS_DEVICE: ${SGLANG_MM_PREPROCESS_DEVICE:-cpu}
       # Optional shared image preprocessing cache, off by default: one private
       # directory inside the container and the MiB (1024*1024 bytes) budget it may

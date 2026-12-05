@@ -103,6 +103,18 @@ NIXL_TOML_BY_PROFILE = {
 # FLASHINFER_GDN_FP16_ACCUM_MMA is the accepted private GDN override rather
 # than a KeySpec: the wizard never asks for it, and the 27b recipe does not name
 # it at all (Triton GDN), so a saved value there is unused, never refused.
+# The five execution-path opt-ins are the same kind of knob (3.2.0-tp2-test): no
+# wizard question, no startup-script setting line, and both FR-Spec entry points
+# read them at dispatch. A saved blank for one of them is the explicit answer
+# "keep the default" (CUTLASS control, lever off), so the generated launch has to
+# carry the empty pair rather than drop it and let the caller's shell answer.
+EXPERIMENTAL_EXEC_KEYS = (
+    "PENNY_MOE_RUNNER_BACKEND",
+    "QWEN_J_WIDE_FP8LIN",
+    "QWEN_EP_HC_WIDE",
+    "QWEN_I_WIDE_LMHEAD",
+    "QWEN_A_MQA_DEC_GRP",
+)
 CONTAINER_PASSTHROUGH_KEYS = (
     "SGLANG_HICACHE_NIXL_MAX_CACHE_GB",
     "SGLANG_HICACHE_TORCH_PINNED_ALLOC",
@@ -113,7 +125,7 @@ CONTAINER_PASSTHROUGH_KEYS = (
     "PENNY_REASONING_EFFORT",
     "NCCL_P2P_DISABLE",
     "FLASHINFER_GDN_FP16_ACCUM_MMA",
-)
+) + EXPERIMENTAL_EXEC_KEYS
 # Settings that only mean something while the disk tier is mounted, so a
 # generated launch with the tier off does not carry them at all.
 DISK_ONLY_KEYS = ("SGLANG_HICACHE_NIXL_MAX_CACHE_GB",)
@@ -2220,7 +2232,14 @@ def _forward_runtime_env(text: str, plan: Plan) -> str:
     keys = [
         key
         for key in CONTAINER_PASSTHROUGH_KEYS
-        if plan.env.get(key)
+        if (
+            # A saved blank for an experimental opt-in is the explicit default
+            # choice: it travels as `-e NAME=` (which the image entrypoint reads as
+            # unset) so run.sh cannot let the caller's shell answer for it. Every
+            # other passthrough key keeps forwarding only a nonempty value.
+            (key in EXPERIMENTAL_EXEC_KEYS and key in plan.env)
+            or bool(plan.env.get(key))
+        )
         and not (key in DISK_ONLY_KEYS and plan.env.get("NIXL", "on") == "off")
     ]
     lines = [f"  -e {shlex.quote(f'{key}={plan.env[key]}')}" for key in keys]

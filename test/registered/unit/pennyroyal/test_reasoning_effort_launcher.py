@@ -203,6 +203,16 @@ def test_compose_forwards_optional_knobs_with_empty_defaults():
     assert environment["PENNY_REASONING_EFFORT"] == "${PENNY_REASONING_EFFORT:-}"
     assert environment["TP_SIZE"] == "${TP_SIZE:-1}"
     assert environment["NCCL_P2P_DISABLE"] == "${NCCL_P2P_DISABLE:-}"
+    # The 3.2.0-tp2-test execution-path opt-ins travel the same way, empty by
+    # default so a compose launch is the launch it was before they existed.
+    for name in (
+        "PENNY_MOE_RUNNER_BACKEND",
+        "QWEN_J_WIDE_FP8LIN",
+        "QWEN_EP_HC_WIDE",
+        "QWEN_I_WIDE_LMHEAD",
+        "QWEN_A_MQA_DEC_GRP",
+    ):
+        assert environment[name] == f"${{{name}:-}}", name
     # Preserved invariants: the qualified context/pool/precision/tool knobs
     # the container was built with remain untouched.
     assert environment["SGLANG_FORWARD_UNKNOWN_TOOLS"] == (
@@ -253,8 +263,59 @@ def test_entrypoint_normalizes_empty_passthroughs():
 
 def test_env_example_documents_the_optional_knobs():
     text = ENV_EXAMPLE.read_text()
-    for line in ("PENNY_REASONING_EFFORT=", "TP_SIZE=", "NCCL_P2P_DISABLE="):
+    for line in (
+        "PENNY_REASONING_EFFORT=",
+        "TP_SIZE=",
+        "NCCL_P2P_DISABLE=",
+        "PENNY_MOE_RUNNER_BACKEND=",
+        "QWEN_J_WIDE_FP8LIN=",
+        "QWEN_EP_HC_WIDE=",
+        "QWEN_I_WIDE_LMHEAD=",
+        "QWEN_A_MQA_DEC_GRP=",
+    ):
         assert line in text, line
+
+
+def test_entrypoint_normalizes_the_execution_opt_ins():
+    """An empty Compose passthrough is no choice at all, on every route.
+
+    Compose forwards the five names with empty defaults, so the entrypoint has to
+    drop empty values before the recipe reads them: the qualified default or the
+    mounted file's own export then decides, and the TP2 selector sees an unset
+    variable (the CUTLASS control) rather than a value it would refuse.
+    """
+    snippet = _entrypoint_normalizer_snippet()
+    names = (
+        "PENNY_MOE_RUNNER_BACKEND",
+        "QWEN_J_WIDE_FP8LIN",
+        "QWEN_EP_HC_WIDE",
+        "QWEN_I_WIDE_LMHEAD",
+        "QWEN_A_MQA_DEC_GRP",
+    )
+    for name in names:
+        assert name in snippet, name
+    reads = " ".join(f'"${{{name}-}}"' for name in names)
+    empty = subprocess.run(
+        ["bash", "-c", snippet + f'\nprintf "<%s><%s><%s><%s><%s>\\n" {reads}'],
+        env={**os.environ, **{name: "" for name in names}},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert empty.stdout == "<><><><><>\n", empty.stdout
+    # A value the operator did set survives, and reaches the recipe's own reader.
+    chosen = subprocess.run(
+        ["bash", "-c", snippet + f'\nprintf "<%s>\\n" "${{{names[0]}-}}"'],
+        env={
+            **os.environ,
+            **{name: "" for name in names},
+            names[0]: "flashinfer_sm12x_nvfp4",
+        },
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert chosen.stdout == "<flashinfer_sm12x_nvfp4>\n", chosen.stdout
 
 
 # ---------------- TP vs visible-GPU guard (CPU-only, faked device count) ---
@@ -382,6 +443,10 @@ def test_frspec_recipe_tp_size_defaults_to_qualified_one_and_validates():
     for value, expect_ok in (("1", True), ("2", True), ("0", False), ("x", False)):
         env = os.environ.copy()
         env.pop("TP_SIZE", None)
+        # The slice carries the recipe's own execution-helper source, which every
+        # maintained launcher resolves from its own directory; without it the block
+        # below dies on an unbound SCRIPT_DIR before it can validate anything.
+        env["SCRIPT_DIR"] = str(CONFIGS)
         if value is not None:
             env["TP_SIZE"] = value
         result = subprocess.run(

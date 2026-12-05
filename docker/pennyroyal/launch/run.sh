@@ -38,9 +38,10 @@
 #
 # Optional recipe knobs (PENNY_HICACHE_SIZE_GB, TP_SIZE, PENNY_PLE_BACKEND,
 # PENNY_REASONING_EFFORT, MAX_TOTAL_TOKENS, ...) are read by the startup script
-# from the container environment. This example forwards only PYTORCH_CUDA_ALLOC_CONF
-# and SERVED_MODEL_NAME below (and only when the caller exports them), the first
-# under a private handoff name so it
+# from the container environment. This example forwards PYTORCH_CUDA_ALLOC_CONF
+# and SERVED_MODEL_NAME below plus the five execution-path opt-ins the Flash-Next
+# startup files read (PENNY_MOE_RUNNER_BACKEND and the four QWEN_* wide levers), each
+# only when the caller exports it, the allocator override under a private handoff name so it
 # cannot leak into other container profiles; a WSL2 or any host can request
 # expandable_segments:False without editing the startup file, and an unset or empty
 # value adds no argument so the launch is unchanged. A nonempty SERVED_MODEL_NAME
@@ -166,6 +167,28 @@ fi
 if [[ -n "${SERVED_MODEL_NAME:-}" ]]; then
   docker_args+=(-e "SERVED_MODEL_NAME=$SERVED_MODEL_NAME")
 fi
+
+# Forward the five execution-path opt-ins the Flash-Next startup files read at
+# dispatch (the TP2 target MoE runner choice and the four wide verify levers) so the
+# downloadable image can A/B them without editing the mounted script. Same rule as
+# the two forwards above: set, each travels as one quoted -e pair; unset or empty
+# adds nothing and the startup file's own setting or the qualified default decides.
+# A generated launch already states the saved choice (including a saved blank, which
+# is the explicit "keep the default") in its own docker arguments, and a saved value
+# outranks the caller's shell for every other knob, so a name this array already
+# carries is left alone. The entrypoint reads an empty passthrough as unset, and a
+# '-e NAME=value' pair added to the docker arguments below (or a direct docker run)
+# still reaches the launched server.
+for opt_in in PENNY_MOE_RUNNER_BACKEND QWEN_J_WIDE_FP8LIN QWEN_EP_HC_WIDE \
+    QWEN_I_WIDE_LMHEAD QWEN_A_MQA_DEC_GRP; do
+  saved=no
+  for argument in "${docker_args[@]}"; do
+    [[ "$argument" == "$opt_in="* ]] && saved=yes
+  done
+  if [[ -n "${!opt_in:-}" && "$saved" == no ]]; then
+    docker_args+=(-e "$opt_in=${!opt_in}")
+  fi
+done
 
 # Mount the script's directory, not the file, and keep every custom location
 # working the same way: its own directory lands on /config (or /nixl-config).

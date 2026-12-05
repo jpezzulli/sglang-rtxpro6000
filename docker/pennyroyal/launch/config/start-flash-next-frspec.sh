@@ -24,7 +24,12 @@ set -euo pipefail
 TARGET_MODEL="/models/RadixArk-Qwen3.8-Flash-Next-NVFP4"
 # Host-RAM HiCache tier in decimal GB (SGLang sizes the pool at GB * 1e9).
 HICACHE_SIZE_GB=32
-# TP1 is the qualified topology; TP_SIZE=2 also needs run.sh --gpu 0,1.
+# TP1 is the qualified topology; TP_SIZE=2 also needs run.sh --gpu 0,1. On TP2 the
+# target MoE runs the incumbent CUTLASS kernel unless you export the SM12x candidate
+# for it (PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4 below; any other value
+# stops the launch), and each wide verify lever (QWEN_J_WIDE_FP8LIN, QWEN_EP_HC_WIDE,
+# QWEN_I_WIDE_LMHEAD, QWEN_A_MQA_DEC_GRP) is an independent opt-in there -- HC MIX2
+# on TP2 covers its 17..64 verify rows only. All of it is field-unverified.
 TP_SIZE=1
 # RAM keeps the original checkpoint and PLE path; nvme needs the prepared
 # snapshot plus run.sh --nvme-ple (see tools/ple_nvme/README.md).
@@ -367,10 +372,11 @@ launch_args=(serve \
   --max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE" --gdn-mtp-cache-mode none \
   --linear-attn-decode-backend flashinfer --linear-attn-prefill-backend flashinfer \
   # The target MoE runner comes from the helper above, chosen once from TP_SIZE the
-  # way the qualified configs/pennyroyal/serve-flash-next-frspec.sh recipe does:
-  # the SM12x NVFP4 CuTe-DSL kernel at TP1, the incumbent CUTLASS kernel on any
-  # larger topology (SM12x refuses a sharded MoE). The unquantized NEXTN draft
-  # keeps flashinfer_cutlass through the runtime's own default.
+  # way the qualified configs/pennyroyal/serve-flash-next-frspec.sh recipe does: the
+  # SM12x NVFP4 CuTe-DSL kernel at TP1, the incumbent CUTLASS kernel wherever SM12x
+  # is not selected (above TP1 by default; at TP2 the settings block above names the
+  # control or the candidate, and anything else stops the launch). The unquantized
+  # NEXTN draft keeps flashinfer_cutlass through the runtime's own default.
   --moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND" \
   --mamba-track-interval "$MAMBA_TRACK_INTERVAL" \
   --enable-hierarchical-cache --hicache-size "$HICACHE_SIZE_GB" --hicache-host-memory-mode cache \

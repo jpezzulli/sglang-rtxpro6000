@@ -10,6 +10,7 @@ before an ordinary user discovers it at a server boot.
 """
 
 import hashlib
+import shlex
 import sys
 import unittest
 from pathlib import Path
@@ -283,11 +284,12 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
                 self.assertIn("tokenizer.json", text)
 
     def test_every_frspec_launcher_selects_the_target_runner_by_topology(self):
-        # The accepted 3.2 server reports moe_runner_backend=flashinfer_sm12x_nvfp4,
-        # but SM12x refuses a sharded MoE (moe_tp_size != 1), so the recipe and its
-        # mounted copy must choose the kernel once from TP_SIZE through the shared
-        # helper: SM12x at TP1, the incumbent CUTLASS kernel above it. A literal
-        # --moe-runner-backend here would launch-break TP2.
+        # The accepted 3.2 server reports moe_runner_backend=flashinfer_sm12x_nvfp4.
+        # SM12x admits only the unsharded layer and the ordinary two-way MoE TP
+        # shard, so the recipe and its mounted copy must still choose the kernel
+        # once from TP_SIZE through the shared helper: SM12x at TP1, the incumbent
+        # CUTLASS kernel above it unless TP2 names the experimental route (below).
+        # A literal --moe-runner-backend here would launch-break TP3 and wider.
         helper = self.text(CONFIGS / "qfn-execution.sh")
         self.assertIn("PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4", helper)
         self.assertIn("PENNY_MOE_RUNNER_BACKEND=flashinfer_cutlass", helper)
@@ -331,6 +333,27 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         "QWEN_A_MQA_DEC_GRP",
     )
 
+    def _execution_script(self, tp: str, preset: dict[str, str]) -> str:
+        helper = CONFIGS / "qfn-execution.sh"
+        self.assertTrue(helper.is_file(), f"execution helper missing: {helper}")
+        names = " ".join(self.WIDE_FLAGS)
+        controlled = tuple(self.WIDE_FLAGS) + ("PENNY_MOE_RUNNER_BACKEND",)
+        prelude = "; ".join(
+            [f"unset {name}" for name in controlled]
+            + [f"export {name}={shlex.quote(value)}" for name, value in preset.items()]
+        )
+        # set -e and separate statements, exactly as both FR-Spec entry points call
+        # the helpers, so a refusal is this shell's exit status and not whatever the
+        # reporting printf after it happens to return.
+        return (
+            f'set -euo pipefail; {prelude}; source "{helper}"; '
+            f"pennyroyal_select_wide_verify {tp}; "
+            f"pennyroyal_frspec_moe_runner {tp}; "
+            "for name in " + names + '; do printf "%s=%s " "$name" '
+            '"${!name-__absent__}"; done; '
+            'printf "runner=%s" "$PENNY_MOE_RUNNER_BACKEND"; echo'
+        )
+
     def _resolve_execution(self, tp: str, preset: dict[str, str]) -> dict[str, str]:
         """Run both selectors and report the flags plus the chosen runner value.
 
@@ -339,31 +362,38 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         """
         import subprocess
 
-        helper = CONFIGS / "qfn-execution.sh"
-        self.assertTrue(helper.is_file(), f"execution helper missing: {helper}")
-        names = " ".join(self.WIDE_FLAGS)
-        prelude = "; ".join(
-            [f"unset {name}" for name in self.WIDE_FLAGS]
-            + [f"export {name}={value}" for name, value in preset.items()]
-        )
-        script = (
-            f'{prelude}; source "{helper}" && '
-            f"pennyroyal_select_wide_verify {tp} && "
-            f"pennyroyal_frspec_moe_runner {tp} && "
-            "for name in " + names + '; do printf "%s=%s " "$name" '
-            '"${!name-__absent__}"; done; '
-            'printf "runner=%s" "$PENNY_MOE_RUNNER_BACKEND"; echo'
-        )
-        out = subprocess.run(
-            ["bash", "-c", script, "bash"],
+        run = subprocess.run(
+            ["bash", "-c", self._execution_script(tp, preset), "bash"],
             capture_output=True,
             text=True,
-            check=True,
-        ).stdout.split()
-        resolved = dict(pair.split("=", 1) for pair in out)
+            check=False,
+        )
+        # A selector that refuses is a refused launch: both FR-Spec entry points
+        # call it under `set -e`, long before their exec line.
+        self.assertEqual(run.returncode, 0, run.stderr)
+        resolved = dict(pair.split("=", 1) for pair in run.stdout.split())
         result = {name: resolved[name] for name in self.WIDE_FLAGS}
         result["runner"] = resolved["runner"]
         return result
+
+    def _refused_execution(self, tp: str, value: str) -> str:
+        """One TP2 runner value the selector must refuse, and what it says."""
+        import subprocess
+
+        run = subprocess.run(
+            [
+                "bash",
+                "-c",
+                self._execution_script(tp, {"PENNY_MOE_RUNNER_BACKEND": value}),
+                "bash",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(run.returncode, 0, (value, run.stdout))
+        self.assertNotIn("runner=", run.stdout, "the selector printed a choice anyway")
+        return run.stderr
 
     def test_the_wide_verify_paths_are_a_tp1_default_honoring_operator_control(self):
         qualified = {name: "1" for name in self.WIDE_FLAGS}
@@ -396,6 +426,59 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             },
             absent,
         )
+        # The HC wide launcher is the one lever a TP2 launch reads: it is the opt-in
+        # to the 17..64-row MIX2 window there, it is still never defaulted on below
+        # TP1, and the runner the same topology selects is unaffected by it.
+        self.assertEqual(
+            self._resolve_execution("2", {"QWEN_EP_HC_WIDE": "1"}),
+            {
+                **absent,
+                "QWEN_EP_HC_WIDE": "1",
+                "runner": "flashinfer_cutlass",
+            },
+        )
+
+    def test_the_tp2_target_runner_is_a_narrowly_checked_override(self):
+        # The 3.2.0-tp2-test candidate has to be able to run the SM12x kernel on the
+        # two-rank MoE shard without a preset and without editing the recipe, so TP2
+        # is the one topology that reads PENNY_MOE_RUNNER_BACKEND -- and it reads two
+        # values, one per A/B leg. A misspelling has to stop the launch rather than
+        # quietly serve the control under a name that meant something else: an
+        # invalid value at any other topology would say the candidate refused, when
+        # what ran was CUTLASS. TP1 keeps the qualified SM12x selection however the
+        # environment was seeded, and above TP1 the choice is the control's alone.
+        sm12x = "flashinfer_sm12x_nvfp4"
+        cutlass = "flashinfer_cutlass"
+        cases = (
+            ("1", {}, sm12x),
+            ("1", {"PENNY_MOE_RUNNER_BACKEND": cutlass}, sm12x),
+            ("1", {"PENNY_MOE_RUNNER_BACKEND": "triton"}, sm12x),
+            ("2", {}, cutlass),
+            ("2", {"PENNY_MOE_RUNNER_BACKEND": ""}, cutlass),
+            ("2", {"PENNY_MOE_RUNNER_BACKEND": cutlass}, cutlass),
+            ("2", {"PENNY_MOE_RUNNER_BACKEND": sm12x}, sm12x),
+            ("3", {"PENNY_MOE_RUNNER_BACKEND": sm12x}, cutlass),
+            ("8", {"PENNY_MOE_RUNNER_BACKEND": "triton"}, cutlass),
+        )
+        for tp, preset, runner in cases:
+            with self.subTest(tp=tp, preset=preset):
+                self.assertEqual(self._resolve_execution(tp, preset)["runner"], runner)
+        for value in (
+            "triton",
+            "auto",
+            "cutlass",
+            "flashinfer_trtllm",
+            "SM12X",
+            "flashinfer_sm12x_nvfp4x",
+            " flashinfer_cutlass",
+        ):
+            with self.subTest(value=value):
+                refused = self._refused_execution("2", value)
+                self.assertIn("flashinfer_cutlass", refused, value)
+                self.assertIn(sm12x, refused, value)
+                self.assertIn(
+                    value, refused, "the refusal does not name what it refused"
+                )
 
     def test_the_non_frspec_alternative_stays_explicit(self):
         for launcher in PLAIN_LAUNCHERS:

@@ -292,9 +292,11 @@ launch_args=(serve \
   --linear-attn-decode-backend flashinfer --linear-attn-prefill-backend flashinfer \
   # The target MoE runner is chosen once from TP_SIZE by the helper above: the
   # SM12x NVFP4 CuTe-DSL kernel on the single qualified device, and the incumbent
-  # CUTLASS kernel on any larger tensor-parallel topology (SM12x refuses a sharded
-  # MoE). The unquantized NEXTN draft keeps flashinfer_cutlass through the runtime's
-  # own default. Exactly one --moe-runner-backend reaches the server.
+  # CUTLASS kernel wherever SM12x is not selected (above TP1 by default; at TP2 the
+  # variable takes the flashinfer_cutlass control or the flashinfer_sm12x_nvfp4
+  # candidate and refuses anything else). The unquantized NEXTN draft keeps
+  # flashinfer_cutlass through the runtime's own default. Exactly one
+  # --moe-runner-backend reaches the server.
   --moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND" \
   --mamba-track-interval "$MAMBA_TRACK_INTERVAL" \
   --enable-hierarchical-cache --hicache-size "$HICACHE_SIZE_GB" --hicache-host-memory-mode cache \

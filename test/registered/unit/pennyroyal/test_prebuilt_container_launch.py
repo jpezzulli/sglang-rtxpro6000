@@ -62,6 +62,7 @@ CONTROLLED = (
     "QWEN_EP_HC_WIDE",
     "QWEN_I_WIDE_LMHEAD",
     "QWEN_A_MQA_DEC_GRP",
+    "PENNY_MOE_RUNNER_BACKEND",
     "TILELANG_CACHE_DIR",
     "PYTORCH_CUDA_ALLOC_CONF",
     "PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF",
@@ -336,6 +337,110 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
     assert result.returncode == 0, result.stderr
     assert opted["wide_fp8lin"] == "0" and opted["mqa_grp"] == "1", opted
     assert opted["hc_wide"] == "1" and opted["wide_lmhead"] == "1", opted
+
+
+def test_the_tp2_sm12x_override_reaches_the_server_on_every_route(tmp_path):
+    # 3.2.0-tp2-test: the SM12x kernel admits the ordinary two-way MoE TP shard, so
+    # a tester has to be able to ask for it on TP2 through the same entry points,
+    # by the one existing variable, with no preset and no second runner flag. The
+    # HC wide lever travels on the same launch (the only one of the four the runtime
+    # reads below TP1); the rest of the launch is the CUTLASS control's launch. TP3
+    # cannot ask: the override is narrowed to the shard the kernel can actually run.
+    sm12x, cutlass = "flashinfer_sm12x_nvfp4", "flashinfer_cutlass"
+    override = {
+        "TP_SIZE": "2",
+        "PENNY_MOE_RUNNER_BACKEND": sm12x,
+        "QWEN_EP_HC_WIDE": "1",
+    }
+    mounted = prepared_config(tmp_path, "start-flash-next-frspec.sh", tp="2")
+    for label, startup, via_entrypoint, profile in (
+        ("native", RECIPES / "serve-flash-next-frspec.sh", False, {}),
+        ("built-in", None, True, {"profile": "next"}),
+        ("mounted", mounted / "start-flash-next-frspec.sh", True, {}),
+    ):
+        result, argv, server_env, _ = launch(
+            tmp_path,
+            startup,
+            through_entrypoint=via_entrypoint,
+            env=qualified_env(tmp_path, **override),
+            **profile,
+        )
+        assert result.returncode == 0, (label, result.stderr)
+        assert argv_after(argv, "--tp") == "2", (label, argv)
+        # One target runner, and it is the kernel the operator named.
+        assert _runner_values(argv) == [sm12x], (label, _runner_values(argv))
+        # The control's launch otherwise: accepted loader, allocator default off at
+        # TP2, and the three levers TP2 has no qualified default for stay unset.
+        assert argv_after(argv, "--load-format") == "fastsafetensors", label
+        assert server_env["alloc_conf"] == "expandable_segments:False", label
+        assert server_env["hc_wide"] == "1", (label, server_env)
+        for name in ("wide_fp8lin", "wide_lmhead", "mqa_grp"):
+            assert server_env[name] == "unset", (label, name, server_env)
+
+    # TP3 cannot ask for the experimental route at all.
+    wider = prepared_config(tmp_path, "start-flash-next-frspec.sh", tp="3")
+    result, argv, _, _ = launch(
+        tmp_path,
+        wider / "start-flash-next-frspec.sh",
+        env=qualified_env(
+            tmp_path, FAKE_CUDA_DEVICES="3", PENNY_MOE_RUNNER_BACKEND=sm12x
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    assert argv_after(argv, "--tp") == "3", argv
+    assert _runner_values(argv) == [cutlass], _runner_values(argv)
+
+
+def test_an_unlisted_tp2_runner_choice_stops_every_frspec_route(tmp_path):
+    # A field A/B is only worth running if a typo cannot quietly serve the control:
+    # the helper reads two names on TP2 and refuses everything else, and both FR-Spec
+    # entry points call it under set -e before their exec line, so the server is never
+    # invoked and the operator sees why. The same refusal happens through the mounted
+    # startup file an operator edits and through the image's own profile.
+    routes = (
+        ("native", RECIPES / "serve-flash-next-frspec.sh", False, {}),
+        ("built-in", None, True, {"profile": "next"}),
+    )
+    mounted = prepared_config(tmp_path, "start-flash-next-frspec.sh", tp="2")
+    routes += (("mounted", mounted / "start-flash-next-frspec.sh", True, {}),)
+    for value in ("flashinfer_trtllm", "triton", "flashinfer_sm12x_nvfp4x"):
+        for label, startup, via_entrypoint, profile in routes:
+            result, argv, _, _ = launch(
+                tmp_path,
+                startup,
+                through_entrypoint=via_entrypoint,
+                env=qualified_env(
+                    tmp_path, TP_SIZE="2", PENNY_MOE_RUNNER_BACKEND=value
+                ),
+                **profile,
+            )
+            assert result.returncode != 0, (label, value, argv)
+            # No server invocation at all: the recorder never ran.
+            assert argv is None, (label, value, argv)
+            assert value in result.stderr, (label, value, result.stderr)
+            assert "flashinfer_cutlass" in result.stderr, (label, value)
+            assert "flashinfer_sm12x_nvfp4" in result.stderr, (label, value)
+
+    # An unset or explicitly CUTLASS TP2 launch still boots the control, and the
+    # refusal is TP2's only: TP1 keeps its qualified kernel whatever was exported.
+    for value in ("", "flashinfer_cutlass"):
+        result, argv, _, _ = launch(
+            tmp_path,
+            RECIPES / "serve-flash-next-frspec.sh",
+            through_entrypoint=False,
+            env=qualified_env(tmp_path, TP_SIZE="2", PENNY_MOE_RUNNER_BACKEND=value),
+        )
+        assert result.returncode == 0, (value, result.stderr)
+        assert _runner_values(argv) == ["flashinfer_cutlass"], value
+    result, argv, _, _ = launch(
+        tmp_path,
+        RECIPES / "serve-flash-next-frspec.sh",
+        through_entrypoint=False,
+        env=qualified_env(tmp_path, PENNY_MOE_RUNNER_BACKEND="flashinfer_trtllm"),
+    )
+    assert result.returncode == 0 and _runner_values(argv) == [
+        "flashinfer_sm12x_nvfp4"
+    ], result.stderr
 
 
 def test_plain_next_launcher_is_the_alternate_cutlass_path(tmp_path):
@@ -1307,6 +1412,96 @@ def test_a_generated_launch_forwards_the_saved_value_end_to_end(tmp_path):
     )
 
 
+def test_a_generated_launch_holds_a_saved_blank_opt_in_against_the_shell(tmp_path):
+    """Saved blank means "keep the control", all the way to the server arguments.
+
+    The 3.2.0-tp2-test A/B is only honest if the answer written by the setup utility
+    survives a caller who happens to export the candidate: the generated run.sh
+    carries the empty pair, run.sh leaves a name its own docker arguments already
+    state alone, and the image entrypoint reads an empty passthrough as unset, so the
+    launch is the CUTLASS control at TP2 with the levers off.
+    """
+    sys.path.insert(0, str(REPO / "scripts" / "pennyroyal"))
+    import penny_config as pc  # noqa: E402
+
+    models, cache, nixl = host_dirs(tmp_path)
+    make_checkpoint(models / "stand-in", "blank-opt-in")
+    saved = {
+        "HOST_MODELS_ROOT": str(models),
+        "HOST_CACHE_BASE": str(cache),
+        "HOST_NIXL_STORAGE_BASE": str(nixl),
+        "LAUNCH_DIR": str(tmp_path / "generated blank opt-in"),
+        "TP_SIZE": "2",
+        "PENNY_MOE_RUNNER_BACKEND": "",
+        "QWEN_EP_HC_WIDE": "",
+        "TARGET_MODEL": "/models/stand-in",
+    }
+    env_file = tmp_path / "blank.optin.env"
+    env_file.write_text(
+        pc.serialize_env(
+            [("", sorted(saved.items()))], header=(f"{pc.PROFILE_KEY}=next",)
+        )
+    )
+    shell = {
+        "PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4",
+        "QWEN_EP_HC_WIDE": "1",
+        "FAKE_CUDA_DEVICES": "2",
+    }
+    plan = pc.build_plan(
+        "container",
+        pc.load_config("container", env_file, shell, REPO),
+        shell,
+        repo_root=REPO,
+    )
+    assert [issue.message for issue in plan.errors] == []
+    assert plan.env["PENNY_MOE_RUNNER_BACKEND"] == "", plan.env
+    pc.write_container_files(plan)
+
+    directory, capture = fake_docker(tmp_path)
+    result = subprocess.run(
+        ["bash", str(plan.launch_dir / "run.sh")],
+        env=clean_env(
+            PATH=f"{directory}:{os.environ['PATH']}",
+            DOCKER_CAPTURE=str(capture),
+            HOME=str(tmp_path / "home"),
+            **shell,
+        ),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    argv = capture.read_text().splitlines()
+    pairs = [argv[i + 1] for i, value in enumerate(argv) if value == "-e"]
+    assert "PENNY_MOE_RUNNER_BACKEND=" in pairs, pairs
+    assert "QWEN_EP_HC_WIDE=" in pairs, pairs
+    assert not any(
+        pair.startswith("PENNY_MOE_RUNNER_BACKEND=")
+        and pair != "PENNY_MOE_RUNNER_BACKEND="
+        for pair in pairs
+    ), pairs
+
+    # Container side: with exactly the pairs docker was handed, the recipe still
+    # selects the control at TP2, and the exported lever stays off.
+    received = dict(pair.split("=", 1) for pair in pairs)
+    startup = plan.launch_dir / "config" / "start-flash-next-frspec.sh"
+    generated = startup.read_text()
+    assert "TARGET_MODEL=/models/stand-in" in generated, generated
+    startup.write_text(
+        generated.replace(
+            "TARGET_MODEL=/models/stand-in",
+            f'TARGET_MODEL="{models / "stand-in"}"',
+        )
+    )
+    result, server_argv, server_env, _ = launch(
+        tmp_path, startup, env={**qualified_env(tmp_path), **received}
+    )
+    assert result.returncode == 0, result.stderr
+    assert argv_after(server_argv, "--tp") == "2", server_argv
+    assert _runner_values(server_argv) == ["flashinfer_cutlass"], server_argv
+    assert server_env["hc_wide"] == "unset", server_env
+
+
 def test_native_recipes_take_the_same_disk_tier_switch(tmp_path):
     # The native recipes carry the same on/off choice the mounted startup files
     # do: off drops the three storage-backend arguments (and every NIXL
@@ -1490,6 +1685,58 @@ def test_the_launcher_adds_no_environment_of_its_own(tmp_path):
         result, argv = run_launcher(tmp_path, *options, env=exported)
         assert result.returncode == 0, result.stderr
         assert "-e" not in argv, (exported, argv)
+
+
+def test_the_launcher_forwards_the_execution_opt_ins(tmp_path):
+    # The 3.2.0-tp2-test A/B has to survive the downloaded-image path: run.sh turns
+    # every one of the five opt-ins it finds set in its environment into one quoted
+    # -e pair, and adds nothing for the unset or empty ones, so an ordinary launch is
+    # still decided by the startup file's own settings and the qualified defaults.
+    names = (
+        "PENNY_MOE_RUNNER_BACKEND",
+        "QWEN_J_WIDE_FP8LIN",
+        "QWEN_EP_HC_WIDE",
+        "QWEN_I_WIDE_LMHEAD",
+        "QWEN_A_MQA_DEC_GRP",
+    )
+    startup = (
+        prepared_config(tmp_path, "start-flash-next-frspec.sh")
+        / "start-flash-next-frspec.sh"
+    )
+    models, cache, nixl = host_dirs(tmp_path)
+    options = [
+        "--startup",
+        str(startup),
+        "--models",
+        str(models),
+        "--cache",
+        str(cache),
+        "--nixl-root",
+        str(nixl),
+        "--image",
+        "pennyroyal:test",
+    ]
+    result, argv = run_launcher(tmp_path, *options)
+    assert result.returncode == 0, result.stderr
+    assert "-e" not in argv, argv
+    values = {
+        "PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4",
+        "QWEN_J_WIDE_FP8LIN": "1",
+        "QWEN_EP_HC_WIDE": "1",
+        "QWEN_I_WIDE_LMHEAD": "0",
+        "QWEN_A_MQA_DEC_GRP": "yes",
+    }
+    result, argv = run_launcher(tmp_path, *options, env=values)
+    assert result.returncode == 0, result.stderr
+    forwarded = [argv[index + 1] for index, item in enumerate(argv) if item == "-e"]
+    assert sorted(forwarded) == sorted(f"{name}={values[name]}" for name in names), (
+        forwarded,
+    )
+    # An empty export is no choice: it adds no pair, so the mounted settings line or
+    # the recipe default still decides (and the entrypoint would normalize it away).
+    result, argv = run_launcher(tmp_path, *options, env={name: "" for name in names})
+    assert result.returncode == 0, result.stderr
+    assert "-e" not in argv, argv
 
 
 def test_a_generated_launch_runs_the_policy_the_setup_saved(tmp_path):
