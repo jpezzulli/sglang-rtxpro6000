@@ -2,28 +2,28 @@
 
 Package: [`ghcr.io/jpezzulli/sglang-rtxpro6000`](https://github.com/users/jpezzulli/packages/container/package/sglang-rtxpro6000).
 Published: **2026-09-15**. First captured: **2026-09-16T12:21:06Z**.
-Latest capture: **2026-12-06T07:31:08Z**.
+Latest capture: **2026-12-07T08:09:09Z**.
 
 | Metric | Latest reported | Change from previous archived day |
 | --- | ---: | ---: |
-| Package total downloads | 23,690 | +191 |
+| Package total downloads | 23,877 | +187 |
 | Version `build-b976bb329cfc1376b7d4589d55871f586d460ad4`, `v2.5.0` | 1,326 | +0 |
 | Version `build-2d6689abdac6f200091e9aa1ae65e95b86d9dd82`, `v2.5.1` | 1,144 | +0 |
-| Version `build-5cd0818abf27cc524ee15b1fedb23070855d9ea6`, `v2.5.2` | 1,413 | +1 |
-| Version `build-d00d88efc8d6281b12be4f4073126aec95038c55`, `v2.5.3` | 1,883 | +1 |
+| Version `build-5cd0818abf27cc524ee15b1fedb23070855d9ea6`, `v2.5.2` | 1,414 | +1 |
+| Version `build-d00d88efc8d6281b12be4f4073126aec95038c55`, `v2.5.3` | 1,885 | +2 |
 | Version `build-5d33142c1f3fd3df1548b9682f728fcdd8c7a710`, `v3.0.0` | 973 | +0 |
-| Version `build-6ade93c1a4c52b595ada318466bc41ae190b2709`, `v3.0.1` | 2,630 | +30 |
-| Version `build-6b501b800181756890561fe3107c2ed551c1d302`, `v3.0.2` | 675 | +2 |
+| Version `build-6ade93c1a4c52b595ada318466bc41ae190b2709`, `v3.0.1` | 2,659 | +29 |
+| Version `build-6b501b800181756890561fe3107c2ed551c1d302`, `v3.0.2` | 676 | +1 |
 | Version `build-fe5f02ccacb50d3aea10bea2044a9816292e120f`, `v3.1.0` | 211 | +0 |
-| Version `build-94219ff8a381d54a827e0d488e6bc3233079e78d`, `v3.1.1` | 188 | +1 |
-| Version `build-fe35e1d817d1875c57d0cfa54c950427104b4d31`, `v3.1.2` | 394 | +0 |
+| Version `build-94219ff8a381d54a827e0d488e6bc3233079e78d`, `v3.1.1` | 188 | +0 |
+| Version `build-fe35e1d817d1875c57d0cfa54c950427104b4d31`, `v3.1.2` | 397 | +3 |
 | Version `build-ec1f64e850f31f33decee6d925ab2d57a52341c3`, `v3.1.3` | 720 | +0 |
 | Version `build-d777f943062c30d3a52cf247694d6276916b3d23`, `v3.1.4` | 351 | +0 |
-| Version `build-6825003f79580f54f433a8bdc0ca53b812f6dbee`, `v3.1.5` | 275 | +1 |
-| Version `build-470eada6c67f4096cb35b237b67e1d07f9dae1b6`, `v3.1.6` | 1,452 | +33 |
-| Version `build-c0f6a5372032031002629274efd8f3b7d452df0b`, `v3.1.7` | 435 | +5 |
-| Version `build-cache`, `build-f51946489275906880cb8dde2ba3587073f18f24`, `v3.2.0` | 108 | +38 |
-| Version `flashinfer-sm120-cache` | 1 | +1 |
+| Version `build-6825003f79580f54f433a8bdc0ca53b812f6dbee`, `v3.1.5` | 275 | +0 |
+| Version `build-470eada6c67f4096cb35b237b67e1d07f9dae1b6`, `v3.1.6` | 1,485 | +33 |
+| Version `build-c0f6a5372032031002629274efd8f3b7d452df0b`, `v3.1.7` | 441 | +6 |
+| Version `build-cache`, `build-f51946489275906880cb8dde2ba3587073f18f24`, `v3.2.0` | 141 | +33 |
+| Version `flashinfer-sm120-cache` | 1 | +0 |
 
 These are GitHub package download counters, not unique users, successful installations, or repository clones. Container clients may fetch an index, platform manifests, and layers; builds and tests can also contribute downloads.
 
@@ -113,5 +113,6 @@ These are GitHub package download counters, not unique users, successful install
 | 2026-12-04 | 2026-12-04T01:04:53Z | 23,160 | +158 |
 | 2026-12-05 | 2026-12-05T07:44:56Z | 23,499 | +339 |
 | 2026-12-06 | 2026-12-06T07:31:08Z | 23,690 | +191 |
+| 2026-12-07 | 2026-12-07T08:09:09Z | 23,877 | +187 |
 
 GitHub exposes these counters on the public package pages. Its documented Packages REST responses provide package/version metadata but do not include download counters, so this collector validates and archives the public HTML representation. A markup change fails the package step loudly; the preceding repository-traffic step remains safely committed.
