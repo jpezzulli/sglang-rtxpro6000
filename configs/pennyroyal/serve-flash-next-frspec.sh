@@ -297,9 +297,8 @@ launch_args=(serve \
   --linear-attn-decode-backend flashinfer --linear-attn-prefill-backend flashinfer \
   # The target MoE runner is chosen once from TP_SIZE by the helper above: the
   # SM12x NVFP4 CuTe-DSL kernel on the single qualified device and on the two-rank
-  # launch the field report covers, and the incumbent CUTLASS kernel wherever SM12x
-  # is not selected (above TP2, or at TP2 when the variable names the control it was
-  # measured against; anything else there stops the launch). The static fraction
+  # launch the field report covers, and the incumbent CUTLASS kernel above TP2 or
+  # when explicitly selected at TP2. The static fraction
   # comes from the same helper: 0.94 on the two-rank launch, the recipe's 0.97
   # everywhere else. The unquantized NEXTN draft keeps flashinfer_cutlass through
   # the runtime's own default. Exactly one --moe-runner-backend reaches the server.

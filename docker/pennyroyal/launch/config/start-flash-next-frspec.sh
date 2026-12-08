@@ -32,9 +32,9 @@ HICACHE_SIZE_GB=32
 # 0.97 ran the second cold prefill out of memory. All three belong to this file and
 # the image it runs on: keep an older copy of this file, or run it inside an image
 # pinned before 3.2.1, and the launch stays the one you already had. Export
-# PENNY_MOE_RUNNER_BACKEND=flashinfer_cutlass here or in the container environment
-# for the CUTLASS control (any other value stops the launch) and name any single
-# lever to turn it off; the fraction the helper selects is on the launch line below,
+# PENNY_MOE_RUNNER_BACKEND here or in the container environment to select
+# flashinfer_cutlass or flashinfer_sm12x_nvfp4 explicitly. Set a lever to 0 to
+# turn it off. The fraction the helper selects is on the launch line below,
 # yours to change. HC MIX2 runs there over its 17..64 verify rows only. The two-card
 # reports are community evidence, not a Penny qualification.
 TP_SIZE=1
@@ -395,8 +395,7 @@ launch_args=(serve \
   # The target MoE runner comes from the helper above, chosen once from TP_SIZE the
   # way the qualified configs/pennyroyal/serve-flash-next-frspec.sh recipe does: the
   # SM12x NVFP4 CuTe-DSL kernel at TP1 and at TP2, the incumbent CUTLASS kernel
-  # wherever SM12x is not selected (above TP2, or where the settings block above
-  # names the control; anything else stops the launch). The static fraction comes
+  # above TP2 or when explicitly selected at TP2. The static fraction comes
   # from the same helper: 0.94 on the two-rank launch, 0.97 everywhere else. The
   # unquantized NEXTN draft keeps flashinfer_cutlass through the runtime's own
   # default.

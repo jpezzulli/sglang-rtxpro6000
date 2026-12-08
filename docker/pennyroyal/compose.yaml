@@ -40,13 +40,11 @@ services:
       # launch is the measured stack (the SM12x NVFP4 target runner, the four wide
       # verify levers on, the 0.94 static fraction), wider than it the incumbent
       # CUTLASS runner and the untouched levers, and on the plain NEXTN profile or in
-      # an image pinned before 3.2.1 the launch it always was. Naming
-      # flashinfer_cutlass runs the control the two-card report was measured against,
-      # a lever 0 takes that one path off, and any other runner value stops the
-      # launch; HC MIX2 runs on TP2 over its 17..64
-      # verify rows only. Empty is
-      # normalized to unset by the entrypoint, exactly like the knobs below, and a
-      # mounted startup file that exports a name outranks this line.
+      # an image pinned before 3.2.1 the launch follows its own settings. At TP2
+      # the FR-Spec launcher accepts flashinfer_sm12x_nvfp4 and flashinfer_cutlass.
+      # Set a lever to 0 to turn off that path. HC MIX2 runs on TP2 over its 17..64
+      # verify rows only. The entrypoint treats an empty value as unset. A mounted
+      # startup file that exports a name outranks this line.
       PENNY_MOE_RUNNER_BACKEND: ${PENNY_MOE_RUNNER_BACKEND:-}
       QWEN_J_WIDE_FP8LIN: ${QWEN_J_WIDE_FP8LIN:-}
       QWEN_EP_HC_WIDE: ${QWEN_EP_HC_WIDE:-}
