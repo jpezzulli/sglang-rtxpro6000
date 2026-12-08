@@ -79,6 +79,30 @@
       "rebase": "Rebased onto flashinfer-python 0.7.5.post1 (upstream 61f84d72101563f78f51598dc4d9d82c24197055): the carried hunks are the same semantic change re-applied to the newer stock source, with the conflict resolutions named in scope."
     },
     {
+      "patch": "patches/sm12x-csf-source.patch",
+      "root": "..",
+      "author": "Penny <Pennyroyal@agentmail.to>",
+      "commits": [
+        "5b43debbe2819b80851f1ba308ddb27d41e292a4"
+      ],
+      "attribution": "Penny <Pennyroyal@agentmail.to>, written for this packaging step; the staging it carries was qualified on one RTX PRO 6000 as config 28 of the SM12x experiment in scripts/pennyroyal/flashinfer/sm12x_csf (bundle HEAD 19ec240100aba8b94c27df7e6f0604ceca740cc0), not an upstream FlashInfer change.",
+      "scope": "SM12x CuTe-DSL NVFP4 W4A4 MoE only: both grouped GEMMs may stage the B-side (expert) block scales from the 4-bit range-plus-literal container instead of the prepared swizzled tensor, with the fused SwiGLU gate/up pair readable in consuming-N-tile order, and run_moe_w4a4 keeps the donor's signature with the container, the capture flag and the launched parts as keyword-only additions (csf=0 is the stock call, and its raw-control container, descriptor and capture buffer are made once per device instead of allocated per launch). A matrix the packer flagged raw is copied from its own prepared bytes inside the container at the offset its descriptor names, with the block index taken inside that matrix, because the serving integration releases the layer's prepared scale parameters once the container exists; that needs an intermediate size that is a multiple of 128 and an even split of the prepared w13 grid, which the packer refuses otherwise. No MMA, TMA, epilogue, atomic or routing body moves, and no other backend reads a word of this file.",
+      "reason": "the packed SM12x expert block scales a startup-selected Flash-Next TP1 candidate serves with",
+      "files": [
+        {
+          "path": "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py",
+          "stock_sha256": "b91b043293176c7cb1e8833c1a86a0197f2d81416071fcbbb34b6b019812127f",
+          "accepted_sha256": "b0e1b0b12f5f92376e07f26acacb2a73516ce7113149ffc9aead519f3401e7d3"
+        },
+        {
+          "path": "flashinfer/fused_moe/runners.py",
+          "stock_sha256": "1f665f986162651be33284451c5a24c6d3103a106637cc02979f5d950d705ea8",
+          "accepted_sha256": "eaeb75e6d1cbf1673b524295267b5b0b1fd0f7fbcfc5f6dfc574702a5402bb8b"
+        }
+      ],
+      "rebase": "Applies clean to flashinfer-python 0.7.5.post1 (upstream 61f84d72101563f78f51598dc4d9d82c24197055): the two files are the wheel's own, and the only carried precondition is the moe-source.patch C++ prologue, which this Python staging does not touch."
+    },
+    {
       "patch": "patches/asan-include-compat.patch",
       "root": "..",
       "author": "Penny <Pennyroyal@agentmail.to>",

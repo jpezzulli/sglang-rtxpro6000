@@ -46,6 +46,7 @@ every captured batch size before capturing it, which is what warms them.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -60,6 +61,11 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
     register_fused_func,
+)
+from sglang.srt.layers.moe.moe_runner.sm12x_csf import (
+    CSF_LAUNCH,
+    ScaleGeometry,
+    Sm12xCompressedScales,
 )
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
@@ -76,6 +82,8 @@ if TYPE_CHECKING:
 
 # FlashInfer's own key for this backend; also the weight-view key.
 BACKEND_KEY = "sm12x_nvfp4"
+
+logger = logging.getLogger(__name__)
 
 # The activations this runner can quantize: the kernel implements SwiGLU with
 # its default scalars (an optional finite limit selects the modular operators)
@@ -279,6 +287,11 @@ class Sm12xNvfp4Experts:
     pack: Any = field(default=None, repr=False)
     activation_pack: Any = field(default=None, repr=False)
     max_num_tokens: int = 0
+    # This layer's packed block scales, or None when it keeps the donor's prepared
+    # tensors.  When set, ``view["w1_scale"]``/``["w2_scale"]`` are the canonical
+    # regions of the process's shared scale scratch and the layer's registered
+    # ``w13_weight_scale``/``w2_weight_scale`` no longer hold them.
+    scales: Optional[Sm12xCompressedScales] = field(default=None, repr=False)
     _scales: tuple = field(default=(), repr=False)
     # Buckets a CUDA graph recorded: their scratch is referenced by replayed
     # launches and must outlive this process' eager traffic.
@@ -348,8 +361,14 @@ class Sm12xNvfp4Experts:
         hidden_size: int,
         intermediate_size: int,
         runner_config: MoeRunnerConfig,
-    ) -> None:
+        compress: bool = False,
+    ) -> Optional[str]:
         """Publish the donor's view onto the layer's own resident storage.
+
+        Returns the reason this layer could *not* be packed when ``compress`` was asked
+        for and the packer declined it, and None otherwise; a declined layer is left
+        exactly as the unmodified backend leaves it, so the answer is a line in the
+        startup log rather than a failed launch.
 
         ``SM12xNvfp4Config.prepare_weights`` is the only supported route to the
         layout this kernel reads: it takes the packed weights and *linear* E4M3
@@ -386,7 +405,7 @@ class Sm12xNvfp4Experts:
             source_format="modelopt",
             device=w13_weight.device,
         )
-        swizzled = {}
+        prepared = {}
         for name, param, key, rows, columns in (
             (
                 "w13_weight_scale",
@@ -412,13 +431,38 @@ class Sm12xNvfp4Experts:
                     f"{_pad(rows, 128) * _pad(columns // 16, 4)} and the loaded "
                     f"parameter holds {param.numel()}"
                 )
-            # Same bytes, the donor's own shape (its swizzled grid, or the linear
-            # one off-device); the runner re-views them for the MMA itself.
-            param.data.view(tensor.shape).copy_(tensor)
-            swizzled[key] = param.data.view(tensor.shape)
+            prepared[key] = tensor
         w13_weight.data.copy_(donor["w1"])
         w2_weight.data.copy_(donor["w2"])
 
+        declined = None
+        if compress:
+            declined = self._pack_scales(
+                prepared,
+                geometry=ScaleGeometry(
+                    experts=num_local_experts,
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                ),
+                device=w13_weight.device,
+            )
+        if self.scales is None:
+            # The incumbent path: write the donor's bytes back into the registered
+            # parameters and let the view alias that storage.
+            swizzled = {}
+            for key, tensor in prepared.items():
+                param = w13_weight_scale if key == "w1_scale" else w2_weight_scale
+                param.data.view(tensor.shape).copy_(tensor)
+                swizzled[key] = param.data.view(tensor.shape)
+        else:
+            # The packed layer publishes the process's canonical scale scratch as its
+            # scale view: the monolithic launch never reads it (the kernel decodes from
+            # the container) and the modular chain reads it after rewriting it, so the
+            # layer itself holds nothing but the container.
+            swizzled = {
+                "w1_scale": self.scales.views[True],
+                "w2_scale": self.scales.views[False],
+            }
         if self._scales:
             resident_g1, resident_g2, resident_a1, resident_a2 = self._scales
         else:
@@ -446,16 +490,60 @@ class Sm12xNvfp4Experts:
             "w1_input_global_scale": resident_a1,
             "w2_input_global_scale": resident_a2,
         }
+        if self.scales is not None:
+            # What the packaged runner hands to the monolithic launch, and what the
+            # modular chain asks to rebuild the two scale views it was given.
+            view["w_scale_csf"] = self.scales
         if self.pack is None:
             self.pack = api["MoEWeightPack"]()
             self.view = view
             self.activation_pack = api["MoEActivationPack"]
         else:
             # Reload: keep one pack object and one view dict, so the runner, its
-            # captured workspaces and the pointers any graph recorded all stay.
+            # captured workspaces and the pointers any graph recorded all stay.  The
+            # scale views are the same scratch regions, and a re-packed layer updates
+            # them in place because they are derived from the same singleton.
             self.view.clear()
             self.view.update(view)
         self.pack.prepare_for(BACKEND_KEY, self.view)
+        return declined
+
+    def _pack_scales(
+        self, prepared: dict, *, geometry: ScaleGeometry, device: torch.device
+    ) -> Optional[str]:
+        """Compress this layer's prepared scales, or explain why it is not profitable.
+
+        The bytes are the donor's own swizzled result -- the same ones the incumbent
+        path would have copied into the registered parameters -- so the encode happens
+        once per layer, after the gate/up reorder, and the layer's prepared tensors can
+        be released as soon as it returns.  Nothing here aliases them: the container
+        owns its bytes.
+        """
+        if self.scales is not None:
+            return None  # a reload keeps the container it already published
+        w13_sf = prepared["w1_scale"].view(torch.uint8)
+        w2_sf = prepared["w2_scale"].view(torch.uint8)
+        scales = Sm12xCompressedScales.pack(
+            geom=geometry, w13_sf=w13_sf, w2_sf=w2_sf, device=device
+        )
+        if scales is None:
+            return (
+                "the container would not be smaller than the prepared scales, so the "
+                "layer keeps them registered"
+            )
+        reason = scales.dispatch_check(CSF_LAUNCH)
+        if reason is not None:
+            raise ValueError(f"flashinfer_sm12x_nvfp4 cannot pack this layer: {reason}")
+        # Prove the container, while the bytes it was made from are still resident: a
+        # packed layer that did not round-trip here would otherwise serve a different
+        # model than the one that was loaded, silently.
+        scales.expand_into(verify_against=(w13_sf, w2_sf))
+        self.scales = scales
+        logger.info(
+            "flashinfer_sm12x_nvfp4 packed this layer's expert block scales: %s",
+            scales.report(),
+        )
+        return None
 
     def forward(
         self,

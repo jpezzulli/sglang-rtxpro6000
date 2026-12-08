@@ -78,6 +78,13 @@ class WeightExporter:
         ports,
         group_name,
     ):
+        reason = self._packed_scale_rejection("send_weights_to_remote_instance")
+        if reason is not None:
+            # Before the barrier, before the broadcast of the first parameter: a receiver
+            # of a one-element placeholder is a decode-side model that will not load, and
+            # it is worse than that -- it loads, and its experts are wrong.
+            logger.error(reason)
+            return False, reason
         assert (
             torch.distributed.is_initialized()
         ), "Default torch process group must be initialized"
@@ -123,6 +130,9 @@ class WeightExporter:
     def save_remote_model(self: WeightExporter, url: str):
         from sglang.srt.model_loader.loader import RemoteModelLoader
 
+        reason = self._packed_scale_rejection("save_remote_model")
+        if reason is not None:
+            raise RuntimeError(reason)
         logger.info(f"Saving model to {url}")
         RemoteModelLoader.save_model(self.get_model(), self.get_model_path(), url)
 
@@ -134,10 +144,33 @@ class WeightExporter:
     ):
         from sglang.srt.model_loader.loader import ShardedStateLoader
 
+        reason = self._packed_scale_rejection("save_sharded_model")
+        if reason is not None:
+            # ShardedStateLoader.save_model would otherwise succeed: it writes the
+            # parameters it finds, and a packed layer's registered block scales *are*
+            # parameters -- one element each.  The checkpoint it produces is loadable and
+            # wrong, which is the failure this refuses.
+            raise RuntimeError(reason)
         logger.info(
             f"Save sharded model to {path} with pattern {pattern} and max_size {max_size}"
         )
         ShardedStateLoader.save_model(self.get_model(), path, pattern, max_size)
+
+    def _packed_scale_rejection(self: WeightExporter, op: str) -> Optional[str]:
+        """Why this export or send cannot run while the model holds packed expert scales.
+
+        The same answer :class:`WeightUpdater` gives a hot update, from the same seam, because
+        the reason is identical: a layer that packed its block scales at load time registers a
+        one-element placeholder under each scale's name, so anything that walks
+        ``named_parameters()`` -- a broadcast to a decode instance, a sharded save, a remote
+        save -- ships a placeholder and calls it a checkpoint.  Refusing here is honest; the
+        only way to export a packed model is to restart without the flag.
+        """
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _packed_scale_rejection,
+        )
+
+        return _packed_scale_rejection(self.get_model(), op)
 
     def get_weights_by_name(
         self: WeightExporter, name: str, truncate_size: int = 100

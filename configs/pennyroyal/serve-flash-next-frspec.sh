@@ -22,6 +22,21 @@ case "$SGLANG_MM_PREPROCESS_DEVICE" in
   cuda:*) IMAGE_PROCESSOR_BACKEND=torchvision ;;
   *) echo "Choose SGLANG_MM_PREPROCESS_DEVICE=cpu or cuda:N" >&2; exit 1 ;;
 esac
+# Packed expert block scales: off (the qualified default) or 1. With 1 the SM12x NVFP4
+# target MoE keeps each Flash-Next layer's E4M3 expert block scales in a 4-bit
+# range-plus-literal container -- tile-ordered gate and up beside a physically ordered
+# down -- which the decode kernel decodes in place, so no layer holds its scales twice.
+# The modular prefill chain still reads prepared tensors, so one canonical scratch, sized
+# and budgeted before the KV pool is profiled, is rewritten per layer before its launch.
+# The representation changes; the numbers do not: a packed layer's staged scale tiles and
+# expanded bytes are the incumbent bytes, so the cache namespace names nothing new.
+# Startup-only: a launch that cannot keep one scratch consistent (TP above 1, a quantized
+# draft, pdmux or batch overlap, the CUDA-IPC weight cache, CPU offload) is refused rather
+# than left quietly uncompressed, and every hot weight update is refused. The unquantized
+# FR-Spec draft and every other profile are unaffected. See
+# python/sglang/srt/layers/moe/moe_runner/sm12x_csf.py.
+export SGLANG_SM12X_COMPRESSED_EXPERT_SCALES="${SGLANG_SM12X_COMPRESSED_EXPERT_SCALES:-0}"
+
 # Accepted FlashInfer GDN fix: run the patched SM12x delta-rule prefill kernels
 # in FP16-accumulate MMA mode. This is the qualified default of the Flash-Next
 # profiles, exported before Python imports FlashInfer. Change it to 0 (or export

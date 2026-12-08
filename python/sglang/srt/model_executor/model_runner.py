@@ -1170,7 +1170,25 @@ class ModelRunner:
             load_format=draft_load_format,
         )
 
-        with self._load_format_scope(draft_load_format):
+        # The switch is answered where the serving target was chosen, before this runner
+        # builds a model: a launch that selected another quantization or another MoE runner
+        # would otherwise load happily, never pack anything, and leave the operator reading
+        # the memory profile they asked to avoid as the mode not working.  A draft is exempt
+        # from the target rules -- the maintained FR-Spec launch drafts unquantized, and its
+        # runner must not be refused for that -- but a *quantized* draft is not, because it
+        # would want a second canonical scratch.
+        self._reject_unservable_compressed_scales()
+
+        # And this runner, not the module that allocates them, owns the canonical scale
+        # scratch its layers claim: the allocation is stored on this object, so every packed
+        # layer of this model shares one buffer, a second runner cannot acquire it, and
+        # tearing the runner down is what releases it.
+        from sglang.srt.layers.moe.moe_runner.sm12x_csf import scale_scratch_owner
+
+        with (
+            self._load_format_scope(draft_load_format),
+            scale_scratch_owner(self),
+        ):
             loaded = load_model_with_memory_saver(
                 server_args=self.server_args,
                 model_config=self.model_config,
@@ -1362,6 +1380,44 @@ class ModelRunner:
             if size_full is not None:
                 return size_full
         return self.effective_max_total_num_tokens
+
+    def _reject_unservable_compressed_scales(self: ModelRunner) -> None:
+        """Refuse an opt-in this selected target cannot serve, before anything is loaded."""
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.moe import get_moe_runner_backend
+        from sglang.srt.layers.moe.moe_runner.sm12x_csf import (
+            TargetRequest,
+            target_rejection_reason,
+        )
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+        if not envs.SGLANG_SM12X_COMPRESSED_EXPERT_SCALES.get():
+            return
+        server_args = self.server_args
+        reason = target_rejection_reason(
+            TargetRequest(
+                moe_runner_backend=get_moe_runner_backend().value,
+                quantization=self.model_config.quantization,
+                is_draft_worker=self.is_draft_worker,
+                tp_size=self.ps.tp_size,
+                a2a_backend=get_moe_a2a_backend().value,
+                concurrent_streams=server_args.enable_pdmux,
+                batch_overlap=bool(
+                    server_args.enable_two_batch_overlap
+                    or server_args.enable_single_batch_overlap
+                ),
+                weight_cache=server_args.weight_cache_mode != "off",
+                cpu_offload=server_args.cpu_offload_gb > 0
+                or server_args.offload_group_size > 0,
+                speculative_algorithm=server_args.speculative_algorithm,
+                draft_quantization=server_args.speculative_draft_model_quantization,
+            )
+        )
+        if reason is not None:
+            raise ValueError(
+                "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES cannot serve this launch: "
+                + reason
+            )
 
     def _load_format_scope(self, load_format: Optional[str]):
         """Make this runner's load format the published one while it loads.

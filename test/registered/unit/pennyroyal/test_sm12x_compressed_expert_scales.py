@@ -1,0 +1,1074 @@
+"""CPU-only checks for the startup-selected SM12x packed expert block scales.
+
+The mode (``SGLANG_SM12X_COMPRESSED_EXPERT_SCALES=1``) replaces a Flash-Next TP1
+layer's resident block scales with a 4-bit range-plus-literal container, and what holds
+it together is not one behaviour but four invariants, all of them checkable without a
+device:
+
+* the *format*: a packed layer expands back to the bytes it was packed from, bit for
+  bit, through the same operations the prefill path runs -- including a layer whose
+  matrices split between encoded and raw, and a matrix whose literals sit outside any
+  window (non-canonical E4M3 patterns and the escape seam included);
+* the *ownership*: the container is the layer's only resident copy, the canonical
+  scratch is one allocation claimed once per device, and the second geometry that would
+  want a second one is refused rather than quietly allocated;
+* the *dispatch*: a container is never handed to a launch mask that would cp.async the
+  bytes it meant to decode, and the gate refuses the topologies whose concurrency the
+  single scratch cannot survive;
+* the *stock path*: with the flag off nothing is packed, nothing is released, and the
+  layer's registered parameters stay the kernel's view, exactly as before.
+
+Kernel numerics, graph capture and the served token rate are qualified on the RTX PRO
+6000; nothing here claims them.  What is claimed is that the bytes are right, that the
+memory accounting is honest, and that the launch that reads them is handed a container it
+can decode.
+"""
+
+import os
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+
+REPO = Path(__file__).resolve().parents[4]
+MANIFEST = REPO / "scripts" / "pennyroyal" / "flashinfer" / "accepted-sources.json"
+CSF_PATCH = "patches/sm12x-csf-source.patch"
+DONOR_MOE = "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py"
+DONOR_DESC = "b91b043293176c7cb1e8833c1a86a0197f2d81416071fcbbb34b6b019812127f"
+DIGEST = re.compile(r"\A[0-9a-f]{64}\Z")
+
+RUNTIME_IMPORT_ERROR = None
+try:
+    import torch
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.moe.moe_runner import flashinfer_sm12x_nvfp4 as sm12x
+    from sglang.srt.layers.moe.moe_runner import sm12x_csf as csf
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptNvFp4FusedMoEMethod,
+    )
+    from sglang.srt.model_executor.model_runner_components import weight_updater
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        WeightUpdater,
+    )
+except Exception as error:  # pragma: no cover - an incomplete dev environment
+    envs = sm12x = csf = ModelOptNvFp4FusedMoEMethod = WeightUpdater = None
+    RUNTIME_IMPORT_ERROR = error
+
+needs_runtime = pytest.mark.skipif(
+    csf is None, reason=f"sglang.srt is not importable: {RUNTIME_IMPORT_ERROR}"
+)
+
+# One shape for both of this mode's test files -- hidden 512, intermediate 512, 16 KiB
+# matrices -- because the process deliberately keeps one canonical scale scratch: a second
+# geometry in the same process is the refusal the check below pins, not something a second
+# test file may trip on its way past.
+GEOM = None  # filled in once csf is importable
+if csf is not None:
+    GEOM = csf.ScaleGeometry(experts=2, hidden_size=512, intermediate_size=512)
+
+
+# --- fixtures and helpers -------------------------------------------------------------
+def prepared(rng, raw=(), escape=0.07, shape=GEOM):
+    """Donor-layout prepared scale tensors, mostly inside one window, some forced raw."""
+    shape13, shape2 = shape.prepared_shape13(), shape.prepared_shape2()
+    w13, w2 = np.zeros(shape13, np.uint8), np.zeros(shape2, np.uint8)
+    half = shape13[1] // 2
+    for expert in range(shape.experts):
+        for kind in (csf.KIND_GATE, csf.KIND_UP):
+            src = _matrix(rng, shape.n13, raw=(expert, kind) in raw, escape=escape)
+            w13[expert, kind * half : (kind + 1) * half] = src.reshape(half, shape13[2])
+        src = _matrix(rng, shape.n2, raw=(expert, csf.KIND_DOWN) in raw, escape=escape)
+        w2[expert] = src.reshape(shape2[1], shape2[2])
+    return torch.from_numpy(w13), torch.from_numpy(w2)
+
+
+def _matrix(rng, n, raw, escape):
+    if raw:  # flat over the whole byte space: no 15-wide window covers it
+        return rng.integers(0, 256, size=n, dtype=np.uint8)
+    base = int(rng.integers(0, 242))
+    out = (base + rng.integers(0, csf.SPAN, size=n)).astype(np.uint8)
+    mask = rng.random(n) < escape
+    out[mask] = rng.integers(0, 256, size=int(mask.sum()), dtype=np.uint8)
+    return out
+
+
+class _Runner:
+    """A stand-in for the model runner that owns a load's canonical scale scratch."""
+
+
+def pack(w13, w2, device="cpu", owner=None):
+    """Pack one layer the way a weight load does: inside the runner that owns the scratch.
+
+    ``owner`` is how a test asks for a *specific* scope; left out, the pack gets a runner of
+    its own, which is what keeps the layer fixtures independent of each other.
+    """
+    with csf.scale_scratch_owner(owner or _Runner()):
+        return csf.Sm12xCompressedScales.pack(
+            geom=GEOM,
+            w13_sf=w13.view(torch.uint8),
+            w2_sf=w2.view(torch.uint8),
+            device=torch.device(device),
+        )
+
+
+def request(**over):
+    base = dict(
+        geometry=GEOM,
+        is_gated=True,
+        swiglu_default=True,
+        tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        a2a_backend="none",
+        concurrent_streams=False,
+        batch_overlap=False,
+        weight_cache=False,
+        cpu_offload=False,
+        speculative_algorithm=None,
+        draft_quantization=None,
+    )
+    base.update(over)
+    return csf.CompressionRequest(**base)
+
+
+# --- the format: bit-exact both ways, raw fallback included ---------------------------
+@needs_runtime
+def test_packed_layer_expands_byte_exactly():
+    rng = np.random.default_rng(11)
+    w13, w2 = prepared(rng)
+    scales = pack(w13, w2)
+    assert scales is not None
+    assert scales.stats["raw_entries"] == 0, scales.stats
+    scales.expand_into(verify_against=(w13, w2))
+    assert torch.equal(scales.views[True].view(torch.uint8), w13.view(torch.uint8))
+    assert torch.equal(scales.views[False].view(torch.uint8), w2.view(torch.uint8))
+
+
+@needs_runtime
+def test_mixed_raw_and_compressed_layer_expands_byte_exactly():
+    """A layer that is part container, part raw slab, and still exactly itself."""
+    rng = np.random.default_rng(12)
+    # One gate half and one down matrix of the layer fall back; the other four matrices
+    # encode. Any more raw and this geometry would decline the layer as a whole, which is
+    # the unprofitable answer the check below the pack makes.
+    raw = ((0, csf.KIND_GATE), (1, csf.KIND_DOWN))
+    w13, w2 = prepared(rng, raw=raw)
+    scales = pack(w13, w2)
+    assert scales is not None, scales
+    assert scales.stats["raw_entries"] == len(raw), scales.stats
+    # Only the raw matrices' own bytes are stored, each at its own projection's size: a
+    # gate, an up and a down matrix, not a slab the layer keeps for the fallback.
+    assert scales.stats["raw_matrix_bytes"] == sum(
+        GEOM.matrix_bytes(kind != csf.KIND_DOWN) for _, kind in raw
+    ), scales.stats
+    scales.expand_into(verify_against=(w13, w2))
+    assert torch.equal(scales.views[True].view(torch.uint8), w13.view(torch.uint8))
+    assert torch.equal(scales.views[False].view(torch.uint8), w2.view(torch.uint8))
+
+
+@needs_runtime
+def test_literal_bytes_survive_the_escape_seam_and_non_canonical_patterns():
+    """Every byte value round-trips, including the ones E4M3 calls NaN and the seams."""
+    n = GEOM.n13
+    base = 240  # the window [240, 254]; the wrapped 0xFF and 0x7F are escapes
+    w13_sf = np.zeros((GEOM.experts, 2 * n), np.uint8)
+    for row in range(GEOM.experts * 2):
+        m = (base + np.arange(n, dtype=np.uint16) % csf.SPAN).astype(np.uint8)
+        m[7] = m[8] = m[9] = 0xFF
+        m[n // 2] = m[n // 2 + 1] = 0x7F
+        m[31], m[32] = 0x00, 0x01  # the very bottom of the space, at a group seam
+        w13_sf[row // 2, (row % 2) * n : (row % 2 + 1) * n] = m
+    w13 = torch.from_numpy(w13_sf.reshape(GEOM.prepared_shape13()))
+    _, w2 = prepared(np.random.default_rng(5))
+    scales = pack(w13, w2)
+    assert scales is not None, "a 7% escape-rate layer must not be declined"
+    assert scales.stats["literal_bytes"] > 0
+    scales.expand_into(verify_against=(w13, w2))
+    assert torch.equal(scales.views[True].view(torch.uint8), w13.view(torch.uint8))
+
+
+@needs_runtime
+def test_unprofitable_layer_is_declined_and_left_stock():
+    """The packer's own raw-fallback rule one level up: no container, no scratch claim.
+
+    A raw matrix keeps its whole prepared copy *and* its placeholder code region, so a
+    layer with too few encodable matrices would ship larger than the bytes it replaces.
+    """
+    everything = tuple((e, k) for e in range(GEOM.experts) for k in (0, 1, 2))
+    assert pack(*prepared(np.random.default_rng(13), raw=everything)) is None
+    assert (
+        pack(*prepared(np.random.default_rng(14), raw=everything[:11])) is None
+    ), "one encodable matrix in twelve must not be worth a container"
+    # A layer with enough left to gain is packed, and says how much it saved.
+    some = pack(*prepared(np.random.default_rng(15), raw=everything[:2]))
+    assert some is not None and some.stats["raw_entries"] == 2
+    assert some.resident_bytes() < some.stats["prepared_bytes"]
+
+
+@needs_runtime
+def test_descriptor_offsets_are_the_uniform_strides_the_expander_reads():
+    """The kernel reaches streams by offset and the expander by stride: they agree.
+
+    Raw rows are the exception the rule allows -- their word 0 names their own slab, not
+    a code stream -- so the check is made over the rows that were encoded, and it is the
+    same check the packer runs on the host before uploading.
+    """
+    scales = pack(
+        *prepared(
+            np.random.default_rng(15), raw=((0, csf.KIND_GATE), (1, csf.KIND_DOWN))
+        )
+    )
+    table = scales.desc.view(GEOM.experts, 3, csf.DESC_WORDS).cpu().numpy()
+    for kind, w13 in (
+        (csf.KIND_GATE, True),
+        (csf.KIND_UP, True),
+        (csf.KIND_DOWN, False),
+    ):
+        n = GEOM.matrix_bytes(w13)
+        stride, column, flags = n // 2, table[:, kind, 0], table[:, kind, 4]
+        encoded = ((flags >> 8) & 0xF) != csf.FMT_RAW
+        # One descriptor column per expert, one destination row per expert-matrix: the
+        # gate and up columns address alternating rows of the w13 slab.
+        destination_rows = (
+            2 * np.arange(GEOM.experts) + kind if w13 else np.arange(GEOM.experts)
+        )
+        want = (
+            scales.regions["codes13" if w13 else "codes2"] + stride * destination_rows
+        )
+        assert np.array_equal(column[encoded], want[encoded]), (kind, column, want)
+
+
+# --- the shared scratch ---------------------------------------------------------------
+@needs_runtime
+def test_scratch_is_one_allocation_whose_canonical_region_is_the_prepared_slab():
+    scales = pack(*prepared(np.random.default_rng(16)))
+    scratch = scales.scratch
+    assert scratch.storage.numel() == scratch.retained_bytes
+    assert scratch.canonical_bytes == GEOM.slab13() + GEOM.slab2()
+    # The published views are windows into the one allocation, not copies of it.
+    for view in scales.views.values():
+        assert view.data_ptr() >= scratch.storage.data_ptr()
+        assert view.data_ptr() < scratch.storage.data_ptr() + scratch.retained_bytes
+    assert scratch.lut.numel() == (csf.MAX_BASE + 1) * 256
+    assert "in one allocation" in scratch.report()
+
+
+@needs_runtime
+def test_a_second_geometry_refuses_the_shared_scratch_instead_of_growing_it():
+    """One owner, one geometry: a second expert shape is a refusal, not a second buffer."""
+    owner = _Runner()
+    scales = pack(*prepared(np.random.default_rng(17)), owner=owner)
+    other = csf.ScaleGeometry(experts=4, hidden_size=512, intermediate_size=256)
+    with csf.scale_scratch_owner(owner):
+        with pytest.raises(ValueError, match="one canonical scale scratch"):
+            csf.scale_scratch(other, torch.device("cpu"))
+    assert scales.scratch.geom == GEOM
+    assert (
+        getattr(owner, csf.SCALE_SCRATCH_ATTR) is scales.scratch
+    ), "the refusal grew nothing"
+
+
+@needs_runtime
+def test_the_layer_holds_nothing_but_the_container_after_packing():
+    """The registered parameters may be released: nothing here aliases them."""
+    rng = np.random.default_rng(18)
+    w13, w2 = prepared(rng)
+    scales = pack(w13, w2)
+    sources = [w13.untyped_storage(), w2.untyped_storage()]
+    import weakref
+
+    refs = [weakref.ref(s) for s in sources]
+    del w13, w2, sources
+    import gc
+
+    gc.collect()
+    assert all(
+        ref() is None for ref in refs
+    ), "the container aliased the prepared scales"
+    # What it does keep, and only this:
+    assert scales.resident_bytes() == (
+        scales.blob.numel()
+        + scales.desc.numel()
+        + sum(t.numel() * 4 for t in scales.meta.values())
+    )
+
+
+@needs_runtime
+def test_expansion_is_idempotent_and_refuses_a_view_it_did_not_publish():
+    """The rewrite is a function of the container alone -- and of nothing else.
+
+    Two launches in a row, with the scratch left as some other layer put it, and then a
+    destination that is the right shape in the wrong storage: the first must agree with
+    the packed bytes both times, the second must be a refusal rather than a silent write
+    into somebody else's scales.
+    """
+    rng = np.random.default_rng(19)
+    w13, w2 = prepared(rng)
+    scales = pack(w13, w2)
+    # Dirty the canonical region: those are the bytes the rewrite must fully replace. The
+    # code-byte table rides in the tail of the same allocation and is derived once at build.
+    scales.scratch.storage.narrow(0, 0, scales.scratch.canonical_bytes).fill_(0xA5)
+    for _ in range(2):
+        scales.expand(scales.views[True], scales.views[False])
+        assert torch.equal(scales.views[True].view(torch.uint8), w13.view(torch.uint8))
+        assert torch.equal(scales.views[False].view(torch.uint8), w2.view(torch.uint8))
+    stranger = torch.zeros_like(scales.views[True])
+    with pytest.raises(ValueError, match="canonical scale scratch"):
+        scales.expand(stranger, scales.views[False])
+    with pytest.raises(ValueError, match="canonical scale scratch"):
+        scales.expand(scales.views[False], scales.views[False])
+
+
+# --- the gate and the dispatch contract ----------------------------------------------
+@needs_runtime
+def test_gate_accepts_the_maintained_launch_only():
+    assert csf.launch_rejection_reason(request()) is None
+    next_geom = csf.ScaleGeometry.for_layer(
+        num_experts=512, hidden_size=2560, intermediate_size=640
+    )
+    assert csf.launch_rejection_reason(request(geometry=next_geom)) is None
+    for field, reason in (
+        ("tp_size", "tp_size=2"),
+        ("moe_tp_size", "moe_tp_size=2"),
+        ("moe_ep_size", "moe_ep_size=2"),
+        ("a2a_backend", "moe_a2a_backend"),
+        ("concurrent_streams", "--enable-pdmux"),
+        ("batch_overlap", "overlap"),
+        ("weight_cache", "--weight-cache-mode"),
+        ("cpu_offload", "--cpu-offload-gb"),
+        ("swiglu_default", "clamped"),
+        ("is_gated", "ungated"),
+    ):
+        over = {
+            field: (
+                2
+                if field.endswith("size")
+                else ("deepep" if field == "a2a_backend" else True)
+            )
+        }
+        if field == "is_gated":
+            over = {"is_gated": False}
+        if field == "swiglu_default":
+            over = {"swiglu_default": False}
+        got = csf.launch_rejection_reason(request(**over))
+        assert got and reason in got, (field, got)
+
+
+@needs_runtime
+def test_gate_keeps_a_quantized_draft_on_the_stock_path():
+    reason = csf.launch_rejection_reason(
+        request(speculative_algorithm="NEXTN", draft_quantization="modelopt_fp4")
+    )
+    assert reason and "draft" in reason, reason
+    for unquant in ("unquant", "unquantized", None, ""):
+        assert (
+            csf.launch_rejection_reason(
+                request(speculative_algorithm="NEXTN", draft_quantization=unquant)
+            )
+            is None
+        )
+
+
+@needs_runtime
+def test_container_is_not_handed_to_a_mask_it_cannot_decode():
+    scales = pack(*prepared(np.random.default_rng(20)))
+    assert scales.dispatch_check() is None  # the mask this integration packs for
+    assert scales.dispatch_check(csf.CSF_LAUNCH | csf.CSF_GATE_TILE) is None
+    assert (
+        scales.dispatch_check(csf.CSF_DOWN) is not None
+    )  # tiled gate/up, physical mask
+    assert scales.dispatch_check(csf.CSF_GATE_TILE | csf.CSF_UP_TILE) is not None
+    assert scales.arguments()[0] == csf.CSF_LAUNCH
+    assert scales.arguments()[1:] == (scales.blob, scales.desc)
+
+
+# --- the stock path and the refusal of hot mutation ----------------------------------
+@needs_runtime
+def test_launch_refusal_is_early_and_names_the_startup_only_mode():
+    """Every update path asks the packed layer before it touches anything."""
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    layer = SimpleNamespace(_sm12x_nvfp4_scales_packed=True, quant_method=method)
+    for op in (
+        "update_weights_from_disk",
+        "update_weights_from_tensor (flattened bucket)",
+        "update_weights_from_distributed",
+        "update_weights_from_ipc",
+    ):
+        reason = method.rejects_weight_update(layer, op)
+        assert reason and op in reason, (op, reason)
+        assert "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES" in reason
+    assert (
+        method.rejects_weight_update(SimpleNamespace(), "update_weights_from_disk")
+        is None
+    )
+
+    asked = []
+
+    class Model:
+        """One packed MoE layer: the flag lives on the layer, as it does in the model."""
+
+        def named_modules(self):
+            yield "model.layers.0.mlp.experts", layer
+
+    updater = WeightUpdater(
+        tp_rank=0,
+        device="cuda",
+        gpu_id=0,
+        model_config=SimpleNamespace(),
+        custom_weight_loaders={},
+        get_model=lambda: Model(),
+        update_model_fields=lambda **kwargs: asked.append(kwargs),
+        recapture_cuda_graph=lambda: asked.append("recapture"),
+        get_model_runner=lambda: SimpleNamespace(
+            server_args=SimpleNamespace(weight_cache_mode="off")
+        ),
+    )
+    assert weight_updater._packed_scale_rejection(
+        updater.get_model(), "update_weights_from_disk"
+    )
+    ok, message = updater.update_weights_from_disk(
+        model_path="/tmp/whatever", load_format="auto"
+    )
+    assert not ok and "packed" in message, message
+    assert asked == [], f"a refused update moved engine state: {asked}"
+    ok, message = updater.update_weights_from_tensor(
+        [("model.layers.0.mlp.experts.w1_weight", object())]
+    )
+    assert not ok and "packed" in message, message
+    ok, message = updater.update_weights_from_distributed(
+        ["model.layers.0.mlp.experts.w1_weight"], [torch.uint8], [(1,)], "g"
+    )
+    assert not ok and "packed" in message, message
+
+
+@needs_runtime
+def test_stock_launch_is_unchanged_and_packs_nothing(monkeypatch):
+    """The flag off is the incumbent behaviour, decided without touching a container."""
+    assert envs.SGLANG_SM12X_COMPRESSED_EXPERT_SCALES.get() is False
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    layer = SimpleNamespace(
+        num_local_experts=GEOM.experts,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        hidden_size=GEOM.hidden_size,
+    )
+    config = SimpleNamespace(
+        is_gated=True, gemm1_clamp_limit=None, swiglu_limit=None, gemm1_alpha=None
+    )
+    monkeypatch.setenv("SGLANG_DISABLE_CUDNN_CHECK", "1")
+    compress, refusal = method._sm12x_compression_requested(
+        layer, config, GEOM.hidden_size, GEOM.intermediate_size
+    )
+    assert (compress, refusal) == (False, None)
+    experts = sm12x.Sm12xNvfp4Experts(runner=object(), max_num_tokens=8)
+    assert experts.scales is None
+    with monkeypatch.context() as late:
+        late.setenv("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES", "1")
+        assert envs.SGLANG_SM12X_COMPRESSED_EXPERT_SCALES.get() is True
+        # An expert object that never packed keeps the incumbent publish path.
+        assert experts.scales is None
+
+
+@needs_runtime
+def test_packed_prefill_expansion_touches_every_byte_of_the_scratch():
+    """Raw entries are rewritten too: no stale byte from a previous layer may survive.
+
+    The whole canonical region is the claim, so the whole canonical region is dirted; the
+    derived code-byte table in the allocation's tail is built once, not expanded.
+    """
+    rng = np.random.default_rng(21)
+    w13, w2 = prepared(rng, raw=((0, 0), (1, 1)))
+    scales = pack(w13, w2)
+    # Dirty the canonical region: those are the bytes the rewrite must fully replace. The
+    # code-byte table rides in the tail of the same allocation and is derived once at build.
+    scales.scratch.storage.narrow(0, 0, scales.scratch.canonical_bytes).fill_(0xA5)
+    scales.expand(scales.views[True], scales.views[False])
+    for view, want in ((scales.views[True], w13), (scales.views[False], w2)):
+        bytes_ = view.view(torch.uint8)
+        assert torch.equal(bytes_, want.view(torch.uint8))
+        assert (bytes_ != 0xA5).all() or torch.equal(bytes_, want.view(torch.uint8))
+
+
+# --- the source carry ---------------------------------------------------------------
+@needs_runtime
+def test_the_packed_scale_staging_is_a_declared_part_of_the_flashinfer_identity():
+    import json
+
+    source = json.loads(MANIFEST.read_text())
+    by_name = {entry["patch"]: entry for entry in source["patches"]}
+    assert set(by_name) == {
+        "patches/moe-source.patch",
+        "patches/gdn-source.patch",
+        CSF_PATCH,
+        "patches/asan-include-compat.patch",
+    }
+    # The two fingerprinted fixes stay the pair; the build guard stays last.
+    assert list(by_name).index("patches/asan-include-compat.patch") == len(by_name) - 1
+    entry = by_name[CSF_PATCH]
+    assert entry["root"] == "..", entry
+    assert [spec["path"] for spec in entry["files"]] == [
+        DONOR_MOE,
+        "flashinfer/fused_moe/runners.py",
+    ]
+    assert entry["files"][0]["stock_sha256"] == DONOR_MOE_SHA
+    for spec in entry["files"]:
+        assert DIGEST.match(spec["stock_sha256"]) and DIGEST.match(
+            spec["accepted_sha256"]
+        )
+        assert spec["stock_sha256"] != spec["accepted_sha256"], spec["path"]
+    mailbox = (REPO / "scripts/pennyroyal/flashinfer" / entry["patch"]).read_text()
+    assert (
+        "19ec240100aba8b94c27df7e6f0604ceca740cc0" in mailbox
+        or "19ec240100aba8b94c27df7e6f0604ceca740cc0" in entry["attribution"]
+    )
+    for commit in entry["commits"]:
+        assert mailbox.count(f"From {commit} ") == 1, commit
+    # Both and only the two documented files move, and no other backend is touched.
+    assert mailbox.count("diff --git") == 2, mailbox
+    assert "fused_moe/cute_dsl/blackwell_sm12x" in mailbox
+    assert "trtllm" not in mailbox and "cutlass_fused_moe" not in mailbox
+
+
+DONOR_MOE_SHA = DONOR_DESC
+
+
+# --- the preflight, the common refusal, the owner, the launcher -------------------------
+@needs_runtime
+def test_an_incompatible_request_is_refused_before_anything_is_built_or_mutated(
+    monkeypatch,
+):
+    """A profitable layer, an explicit flag, a TP2 launch: nothing may happen at all.
+
+    The distinction this check exists for is the one between *incompatible* (refuse) and
+    *not worth it* (log and stay stock): the same input tensors, with the same encoder,
+    answer differently, and the refusal must arrive before the pack, before the runner is
+    built, before the weights are reordered and before a scale parameter is given up.
+    """
+    rng = np.random.default_rng(23)
+    w13, w2 = prepared(rng)
+    scales = pack(w13, w2)
+    assert (
+        scales is not None
+    ), "the input has to be worth packing, or the test proves nothing"
+
+    built = []
+    monkeypatch.setattr(
+        sm12x.Sm12xNvfp4Experts,
+        "build",
+        staticmethod(lambda **kwargs: built.append(kwargs) or object()),
+    )
+    layer = SimpleNamespace(
+        num_local_experts=GEOM.experts,
+        moe_tp_size=2,
+        moe_ep_size=1,
+        top_k=2,
+        moe_runner_config=SimpleNamespace(
+            is_gated=True, gemm1_clamp_limit=None, swiglu_limit=None, gemm1_alpha=None
+        ),
+        w13_weight=torch.zeros(
+            GEOM.experts,
+            2 * GEOM.intermediate_size,
+            GEOM.hidden_size // 2,
+            dtype=torch.uint8,
+        ),
+        w2_weight=torch.zeros(
+            GEOM.experts,
+            GEOM.hidden_size,
+            GEOM.intermediate_size // 2,
+            dtype=torch.uint8,
+        ),
+        w13_weight_scale=w13.view(GEOM.prepared_shape(True)),
+        w2_weight_scale=w2.view(GEOM.prepared_shape(False)),
+        w13_weight_scale_2=torch.ones(GEOM.experts, dtype=torch.float32),
+        w2_weight_scale_2=torch.ones(GEOM.experts, dtype=torch.float32),
+        w13_input_scale_quant=torch.ones(1, dtype=torch.float32),
+        w2_input_scale_quant=torch.ones(1, dtype=torch.float32),
+    )
+    before = (layer.w13_weight.data_ptr(), layer.w13_weight_scale.data_ptr())
+    monkeypatch.setenv("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES", "1")
+    monkeypatch.setattr(csf, "get_server_args_for_test", None, raising=False)
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    method._moe_runner_backend = SimpleNamespace(
+        is_flashinfer_sm12x_nvfp4=lambda: True, value="flashinfer_sm12x_nvfp4"
+    )
+    import sglang.srt.runtime_context as rc
+
+    monkeypatch.setattr(
+        rc,
+        "get_server_args",
+        lambda: SimpleNamespace(
+            tp_size=2,
+            enable_pdmux=False,
+            enable_two_batch_overlap=False,
+            enable_single_batch_overlap=False,
+            weight_cache_mode="off",
+            cpu_offload_gb=0,
+            offload_group_size=0,
+            speculative_algorithm="NEXTN",
+            speculative_draft_model_quantization=None,
+            dtype="bf16",
+        ),
+    )
+    import sglang.srt.layers.moe.utils as mu
+
+    monkeypatch.setattr(
+        mu, "get_moe_a2a_backend", lambda: SimpleNamespace(value="none")
+    )
+    with pytest.raises(ValueError, match="SGLANG_SM12X_COMPRESSED_EXPERT_SCALES"):
+        method._prepare_sm12x_nvfp4_experts(layer)
+    assert built == [], "the runner was built before the launch was found incompatible"
+    assert (layer.w13_weight.data_ptr(), layer.w13_weight_scale.data_ptr()) == before
+    assert not hasattr(layer, "_sm12x_nvfp4_scales_packed")
+    assert (
+        layer.w13_weight_scale.numel() == w13.numel()
+    ), "the scales were given up anyway"
+
+
+@needs_runtime
+def test_the_flag_names_a_backend_and_refuses_another_one(monkeypatch):
+    """On a launch that resolved to another runner, the switch is refused, not ignored."""
+    import sglang.srt.layers.moe.utils as mu
+
+    monkeypatch.setenv("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES", "1")
+    monkeypatch.setattr(
+        mu,
+        "get_moe_runner_backend",
+        lambda: SimpleNamespace(
+            is_auto=lambda: False,
+            is_flashinfer_sm12x_nvfp4=lambda: False,
+            is_flashinfer_cutedsl=lambda: False,
+            is_flashinfer_cutlass=lambda: False,
+            value="flashinfer_trtllm",
+        ),
+    )
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    config = SimpleNamespace(
+        is_gated=True,
+        gemm1_clamp_limit=None,
+        swiglu_limit=None,
+        gemm1_alpha=None,
+        top_k=2,
+    )
+    with pytest.raises(ValueError, match="flashinfer_sm12x_nvfp4"):
+        method.create_moe_runner(
+            SimpleNamespace(
+                moe_tp_size=1,
+                moe_ep_size=1,
+                hidden_size=512,
+                intermediate_size_per_partition=128,
+            ),
+            config,
+        )
+    # And with the flag off, the same resolution is the unchanged incumbent.
+    monkeypatch.delenv("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES")
+    method.create_moe_runner(
+        SimpleNamespace(
+            moe_tp_size=1,
+            moe_ep_size=1,
+            hidden_size=512,
+            intermediate_size_per_partition=128,
+        ),
+        config,
+    )
+    assert method._moe_runner_backend.value == "flashinfer_trtllm"
+
+
+@needs_runtime
+def test_a_packed_target_refuses_the_update_before_the_draft_is_written(monkeypatch):
+    """The scheduler's entry is the common one: it must refuse before either worker moves.
+
+    The real tensor endpoint hands the request to the *draft* first (``draft_worker or
+    tp_worker``), and EAGLE/NEXTN's own endpoint deserializes the IPC tensors before it
+    reaches the target's guarded updater -- so a guard that lives only in the target's
+    updater rejects the update after the draft already has new weights.
+    """
+    from sglang.srt.managers.scheduler_components import weight_updater as scb
+
+    calls = []
+    # The refusal still joins the other ranks on the request's own CPU group; the
+    # collective itself is not what this check is about.
+    monkeypatch.setattr(torch.distributed, "barrier", lambda **kwargs: None)
+
+    class Worker:
+        def __init__(self, name, model):
+            self.name, self.model = name, model
+            self.model_runner = SimpleNamespace(model=model)
+
+        def __getattr__(self, item):
+            if item.startswith("update_weights_from"):
+                return lambda *args, **kwargs: calls.append((self.name, item)) or (
+                    True,
+                    "ok",
+                )
+            raise AttributeError(item)
+
+    packed = SimpleNamespace(
+        _sm12x_nvfp4_scales_packed=True,
+        quant_method=ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod),
+    )
+
+    class Model:
+        def __init__(self, layers):
+            self.layers = layers
+
+        def named_modules(self):
+            for index, layer in enumerate(self.layers):
+                yield f"model.layers.{index}.mlp.experts", layer
+
+    stock_model = Model([SimpleNamespace(quant_method=None)])
+    packed_model = Model([packed])
+    manager = scb.SchedulerWeightUpdaterManager(
+        tp_worker=Worker("target", packed_model),
+        draft_worker=SimpleNamespace(
+            draft_model_runner=SimpleNamespace(model=stock_model)
+        ),
+        tp_cpu_group="cpu-group",
+        memory_saver_adapter=None,
+        flush_cache=lambda **kwargs: True,
+        is_fully_idle=lambda: True,
+        scheduler=SimpleNamespace(record_weight_version_change=lambda **kwargs: None),
+        metrics_collector=None,
+    )
+    for name, req in (
+        (
+            "update_weights_from_disk",
+            SimpleNamespace(weight_version=None, flush_cache=False),
+        ),
+        (
+            "update_weights_from_distributed",
+            SimpleNamespace(weight_version=None, flush_cache=False),
+        ),
+        (
+            "update_weights_from_tensor",
+            SimpleNamespace(
+                weight_version=None, flush_cache=False, disable_draft_model=False
+            ),
+        ),
+        (
+            "update_weights_from_ipc",
+            SimpleNamespace(weight_version=None, flush_cache=False),
+        ),
+    ):
+        out = getattr(manager, name)(req)
+        assert out.success is False, name
+        assert "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES" in out.message, name
+        assert calls == [], f"{name} reached a worker: {calls}"
+
+    # A stock launch keeps every one of those paths open.
+    manager.tp_worker = Worker("target", stock_model)
+    out = manager.update_weights_from_tensor(
+        SimpleNamespace(
+            weight_version=None, flush_cache=False, disable_draft_model=True
+        )
+    )
+    assert out.success is True and calls == [
+        ("target", "update_weights_from_tensor")
+    ], calls
+
+
+@needs_runtime
+@needs_runtime
+def test_two_layers_of_one_load_share_the_scratch_and_two_loads_do_not():
+    """The scratch belongs to the runner whose weight load claimed it, and to nobody else.
+
+    Three claims, same device, same geometry: two layers of one load, then a layer of a
+    different load.  The first two must be the same allocation -- that is the memory story of
+    the mode -- and the third must be a *separate* one: a module-level registry would hand it
+    the first load's buffer and keep that 212 MiB resident after the runner that needed it was
+    gone, which is what "process-level" ownership silently means for a reloaded engine.
+    """
+    first_load, second_load = _Runner(), _Runner()
+    w13_a, w2_a = prepared(np.random.default_rng(24))
+    w13_b, w2_b = prepared(np.random.default_rng(25), raw=((1, 0),))
+    a = pack(w13_a, w2_a, owner=first_load)
+    b = pack(w13_b, w2_b, owner=first_load)
+    assert (
+        a.scratch is b.scratch
+    ), "a second canonical region would be the bug this checks"
+    assert getattr(first_load, csf.SCALE_SCRATCH_ATTR) is a.scratch
+    assert not hasattr(
+        second_load, csf.SCALE_SCRATCH_ATTR
+    ), "the other runner already has one"
+
+    c = pack(*prepared(np.random.default_rng(26)), owner=second_load)
+    assert c.scratch is not a.scratch, (
+        "a second load acquired the first load's scratch: the same device and geometry is "
+        "not the same owner"
+    )
+    assert (
+        c.scratch.storage.data_ptr() != a.scratch.storage.data_ptr()
+    ), "two owners, one allocation, and one of them is wrong about its size"
+
+    # Interleaved rewrites inside one owner: each layer's launch reads *its* bytes.
+    for scales, (w13, w2) in ((a, (w13_a, w2_a)), (b, (w13_b, w2_b))):
+        scales.expand(scales.views[True], scales.views[False])
+        assert torch.equal(scales.views[True].view(torch.uint8), w13.view(torch.uint8))
+        assert torch.equal(scales.views[False].view(torch.uint8), w2.view(torch.uint8))
+
+    # And a pack with no owner at all is a refusal, not a process-wide allocation.
+    with pytest.raises(RuntimeError, match="no owner"):
+        csf.Sm12xCompressedScales.pack(
+            geom=GEOM,
+            w13_sf=w13_a.view(torch.uint8),
+            w2_sf=w2_a.view(torch.uint8),
+            device=torch.device("cpu"),
+        )
+
+
+@needs_runtime
+def test_the_pack_time_gate_asks_the_installed_package_first(monkeypatch):
+    """The stock runner takes ``w_scale_csf`` and ignores it, so the probe is the guard.
+
+    The refusal must arrive before the pack, before the view is published and before the
+    layer's registered scales are given up: a packed layer whose kernel ignores its container
+    reads whichever layer the *last* expansion wrote, with every digest in the packaging
+    correct and nothing in the log.
+    """
+    monkeypatch.setattr(
+        csf,
+        "packaging_rejection_reason",
+        lambda: "the runner does not read w_scale_csf",
+    )
+    rng = np.random.default_rng(27)
+    w13, w2 = prepared(rng)
+    layer = SimpleNamespace(
+        num_local_experts=GEOM.experts,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        top_k=2,
+        moe_runner_config=SimpleNamespace(
+            is_gated=True, gemm1_clamp_limit=None, swiglu_limit=None, gemm1_alpha=None
+        ),
+        w13_weight=torch.zeros(
+            GEOM.experts,
+            2 * GEOM.intermediate_size,
+            GEOM.hidden_size // 2,
+            dtype=torch.uint8,
+        ),
+        w2_weight=torch.zeros(
+            GEOM.experts,
+            GEOM.hidden_size,
+            GEOM.intermediate_size // 2,
+            dtype=torch.uint8,
+        ),
+        w13_weight_scale=w13.view(GEOM.prepared_shape(True)),
+        w2_weight_scale=w2.view(GEOM.prepared_shape(False)),
+        w13_weight_scale_2=torch.ones(GEOM.experts, dtype=torch.float32),
+        w2_weight_scale_2=torch.ones(GEOM.experts, dtype=torch.float32),
+        w13_input_scale_quant=torch.ones(1, dtype=torch.float32),
+        w2_input_scale_quant=torch.ones(1, dtype=torch.float32),
+    )
+    built = []
+    monkeypatch.setattr(
+        sm12x.Sm12xNvfp4Experts,
+        "build",
+        staticmethod(lambda **kwargs: built.append(kwargs) or object()),
+    )
+    monkeypatch.setenv("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES", "1")
+    import sglang.srt.layers.moe.utils as mu
+    import sglang.srt.runtime_context as rc
+
+    monkeypatch.setattr(
+        mu, "get_moe_a2a_backend", lambda: SimpleNamespace(value="none")
+    )
+    monkeypatch.setattr(
+        rc,
+        "get_server_args",
+        lambda: SimpleNamespace(
+            tp_size=1,
+            enable_pdmux=False,
+            enable_two_batch_overlap=False,
+            enable_single_batch_overlap=False,
+            weight_cache_mode="off",
+            cpu_offload_gb=0,
+            offload_group_size=0,
+            speculative_algorithm="NEXTN",
+            speculative_draft_model_quantization=None,
+            dtype="bf16",
+        ),
+    )
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    with pytest.raises(ValueError, match="w_scale_csf"):
+        method._prepare_sm12x_nvfp4_experts(layer)
+    assert built == [], "the runner was built against a package that cannot serve it"
+    assert not hasattr(layer, "_sm12x_nvfp4_scales_packed")
+    assert layer.w13_weight_scale.numel() == w13.numel()
+
+
+def test_the_container_launcher_forwards_the_opt_in(tmp_path):
+    """``run.sh`` passes the flag through and only when the caller exported it.
+
+    The startup file's own ``${SGLANG_SM12X_COMPRESSED_EXPERT_SCALES:-0}`` is the answer
+    for a launch that did not ask for anything, so the default container run has to stay
+    exactly the command it was.
+    """
+    import subprocess
+
+    launch = Path(__file__).resolve().parents[4] / "docker/pennyroyal/launch/run.sh"
+    if not launch.is_file():  # pragma: no cover - an odd test root
+        pytest.skip("the container launcher is not next to this test")
+    record = tmp_path / "argv"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "docker"
+    stub.write_text("#!/bin/bash\nprintf '%s\\n' \"$@\" > %s\n" % ("%s", record))
+    stub.chmod(0o755)
+    env = dict(
+        os.environ,
+        PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        HOST_MODELS_ROOT=str(tmp_path),
+        HOST_CACHE_BASE=str(tmp_path),
+        HOST_NIXL_STORAGE_BASE=str(tmp_path),
+        PENNYROYAL_STARTUP=str(launch.parent / "config/start-flash-next-frspec.sh"),
+    )
+    env.pop("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES", None)
+    subprocess.run([str(launch), "--no-nixl"], env=env, check=True, capture_output=True)
+    assert (
+        "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES" not in record.read_text()
+    ), "an ordinary container launch gained an argument it did not ask for"
+    subprocess.run(
+        [str(launch), "--no-nixl"],
+        env={**env, "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES": "1"},
+        check=True,
+        capture_output=True,
+    )
+    lines = record.read_text().split("\n")
+    pair = lines[lines.index("-e") + 1] if "-e" in lines else ""
+    assert pair == "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES=1", lines
+
+
+@needs_runtime
+def test_the_target_preflight_refuses_another_target_and_lets_the_draft_alone():
+    """The switch is answered where the target was chosen, not only by the ModelOpt method.
+
+    ``ModelOptNvFp4FusedMoEMethod.create_moe_runner`` is reached only when the target already
+    *is* ModelOpt NVFP4; an FP8 launch with the flag saved in the environment would otherwise
+    load, never pack, and present the memory profile the operator asked to avoid.  And the
+    maintained launch's draft is unquantized: refusing it for that would refuse the launch.
+    """
+
+    def ask(**over):
+        args = dict(
+            moe_runner_backend="flashinfer_sm12x_nvfp4",
+            quantization="modelopt_fp4",
+            is_draft_worker=False,
+            tp_size=1,
+            a2a_backend="none",
+            concurrent_streams=False,
+            batch_overlap=False,
+            weight_cache=False,
+            cpu_offload=False,
+            speculative_algorithm="NEXTN",
+            draft_quantization=None,
+        )
+        args.update(over)
+        return csf.target_rejection_reason(csf.TargetRequest(**args))
+
+    assert ask() is None
+    assert "quantization" in ask(
+        quantization="fp8"
+    ), "an FP8 target must not accept the flag"
+    assert "quantization" in ask(quantization=None)
+    assert "backend" in ask(moe_runner_backend="flashinfer_cutlass")
+    assert "tensor parallelism" in ask(tp_size=2)
+    assert "all-to-all" in ask(a2a_backend="deepep")
+    assert "pdmux" in ask(concurrent_streams=True)
+    assert "batch overlap" in ask(batch_overlap=True)
+    assert "weight cache" in ask(weight_cache=True)
+    assert "offload" in ask(cpu_offload=True)
+    # The unquantized draft of the maintained launch: its own runner is not the target, and
+    # it is not asked to pack anything.
+    assert (
+        ask(is_draft_worker=True) is None
+    ), "the normal NEXTN draft must stay admissible"
+    assert "draft" in ask(is_draft_worker=True, draft_quantization="modelopt_fp4")
+    assert "draft" in ask(draft_quantization="modelopt_fp4")
+
+
+@needs_runtime
+def test_an_export_of_a_packed_model_is_refused_before_it_writes_or_sends(monkeypatch):
+    """A placeholder is a parameter, so the exporters would ship it as a checkpoint.
+
+    Three public entries walk ``named_parameters()``: the sharded save, the remote save and the
+    broadcast to a decode instance.  The first two would *succeed* -- which is the bad outcome,
+    a loadable checkpoint whose expert block scales are one byte -- so the refusal has to come
+    from the exporter, before the writer or the collective, and a stock model must not notice.
+    """
+    from sglang.srt.model_executor.model_runner_components.weight_exporter import (
+        WeightExporter,
+    )
+
+    wrote = []
+    packed = SimpleNamespace(
+        _sm12x_nvfp4_scales_packed=True,
+        quant_method=ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod),
+    )
+
+    class Model:
+        def named_modules(self):
+            yield "model.layers.0.mlp.experts", packed
+
+        def named_parameters(self):
+            wrote.append("broadcast")
+            yield "w13_weight_scale", torch.zeros(1, dtype=torch.uint8)
+
+    exporter = WeightExporter(
+        tp_rank=0,
+        tp_size=1,
+        gpu_id=0,
+        get_model_path=lambda: "/tmp/does-not-matter",
+        get_model=lambda: Model(),
+        _weights_send_group={"g": object()},
+    )
+    import sglang.srt.platforms as _plat  # noqa: F401  (current_platform below)
+
+    monkeypatch.setattr(
+        "sglang.srt.model_executor.model_runner_components.weight_exporter.current_platform",
+        SimpleNamespace(empty_cache=lambda: None),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.model_executor.model_runner_components.weight_exporter.torch.distributed.broadcast",
+        lambda *a, **k: wrote.append("sent"),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.model_executor.model_runner_components.weight_exporter.torch.distributed.is_initialized",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "sglang.srt.model_executor.model_runner_components.weight_exporter.torch.distributed.barrier",
+        lambda **k: wrote.append("barrier"),
+    )
+    ok, message = exporter.send_weights_to_remote_instance("127.0.0.1", ["1234"], "g")
+    assert ok is False and "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES" in message, message
+    assert wrote == [], f"the send reached the network: {wrote}"
+
+    import sglang.srt.model_loader.loader as loader
+
+    def save_model(*args, **kwargs):
+        wrote.append("written")
+
+    monkeypatch.setattr(
+        loader.ShardedStateLoader, "save_model", staticmethod(save_model)
+    )
+    monkeypatch.setattr(
+        loader.RemoteModelLoader, "save_model", staticmethod(save_model)
+    )
+    with pytest.raises(RuntimeError, match="SGLANG_SM12X_COMPRESSED_EXPERT_SCALES"):
+        exporter.save_sharded_model("/tmp/nope")
+    with pytest.raises(RuntimeError, match="SGLANG_SM12X_COMPRESSED_EXPERT_SCALES"):
+        exporter.save_remote_model("http://127.0.0.1:1")
+    assert wrote == [], f"a packed export wrote files: {wrote}"
+
+    # A stock model keeps exporting, placeholders and all.
+    exporter.get_model = lambda: SimpleNamespace(
+        named_modules=lambda: iter([]), named_parameters=lambda: iter([])
+    )
+    exporter.save_sharded_model("/tmp/nope")
+    assert wrote == ["written"], "the guard reached a model it has nothing to say about"

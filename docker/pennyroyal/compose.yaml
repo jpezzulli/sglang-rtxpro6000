@@ -86,6 +86,7 @@ services:
       # Accepted private override of the patched FlashInfer SM12x GDN prefill
       # kernels. Empty keeps the Next startup files' qualified default (1); 0
       # opts out. The 27b profile uses Triton GDN and does not read it.
+      SGLANG_SM12X_COMPRESSED_EXPERT_SCALES: ${SGLANG_SM12X_COMPRESSED_EXPERT_SCALES:-}
       FLASHINFER_GDN_FP16_ACCUM_MMA: ${FLASHINFER_GDN_FP16_ACCUM_MMA:-}
       # Capacity pair: unset means "the selected profile's recipe decides", so
       # next-dflash2 gets its qualified 6/36 and the NEXTN recipes keep 4/24.

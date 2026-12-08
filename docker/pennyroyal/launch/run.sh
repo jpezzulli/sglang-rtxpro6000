@@ -167,6 +167,16 @@ if [[ -n "${SERVED_MODEL_NAME:-}" ]]; then
   docker_args+=(-e "SERVED_MODEL_NAME=$SERVED_MODEL_NAME")
 fi
 
+# Forward the packed-scale opt-in the same way, and only when the caller exported it: the
+# startup script's own ${SGLANG_SM12X_COMPRESSED_EXPERT_SCALES:-0} stays the answer for an
+# ordinary launch, so the default image run is unchanged, and an exported 1 (or a saved one
+# in docker/pennyroyal/.env.example, which compose reads) reaches the container. Later -e
+# pairs win in docker, so a value set here still overrides the startup file's default --
+# which is the precedence the allocator handoff above relies on.
+if [[ -n "${SGLANG_SM12X_COMPRESSED_EXPERT_SCALES:-}" ]]; then
+  docker_args+=(-e "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES=$SGLANG_SM12X_COMPRESSED_EXPERT_SCALES")
+fi
+
 # Mount the script's directory, not the file, and keep every custom location
 # working the same way: its own directory lands on /config (or /nixl-config).
 startup_dir="$(cd -- "$(dirname -- "$STARTUP")" && pwd)"
