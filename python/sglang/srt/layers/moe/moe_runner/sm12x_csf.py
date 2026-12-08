@@ -67,8 +67,9 @@ uint16 table turns a code byte into its two destination bytes already in address
 is what keeps the whole expansion to seven operations per chunk.
 
 ponytail: the expansion re-touches its chunk a few times (the int32 plane is the wide one), so
-modular prefill pays roughly twenty byte-touches per scale byte -- and only modular prefill
-pays it at all, because decode decodes inside the kernel.  The upgrade is one fused decompress
+a modular prefill that falls back to it pays roughly twenty byte-touches per scale byte -- and
+only that fallback pays it at all, because decode and every covered prefill dispatch decodes
+inside the kernel.  The upgrade is one fused decompress
 kernel in the same packaged module; the container, the descriptor and this file's public
 surface do not change.
 
@@ -420,6 +421,19 @@ def launch_rejection_reason(request: CompressionRequest) -> Optional[str]:
 #: The three keyword-only additions the packed launch makes to the donor's entry point.
 PACKED_LAUNCH_KEYWORDS = ("csf", "blob", "desc", "capture", "parts")
 
+#: The container additions the modular prefill entries make, so a packed layer can tell
+#: at load time whether its prefill expands or stages in the kernel.
+PACKED_MODULAR_KEYWORDS = ("csf", "blob", "desc")
+
+
+def _absent_parameters(function, names) -> list:
+    import inspect
+
+    parameters = getattr(function, "__signature__", None)
+    if parameters is None:
+        parameters = inspect.signature(function).parameters
+    return [name for name in names if name not in parameters]
+
 
 def packaging_rejection_reason() -> Optional[str]:
     """Why the *installed* FlashInfer cannot serve a packed container, or None.
@@ -427,13 +441,16 @@ def packaging_rejection_reason() -> Optional[str]:
     The stock 0.7.5.post1 runner accepts the same view keys, finds ``w_scale_csf`` in the dict
     and ignores it: it would launch against the shared canonical scratch and read whichever
     layer was expanded last, quietly, with every digest in this packaging still correct.  So
-    the mode is tied to the two facts that make the packed launch real rather than to a version
-    string -- and both are read off what is importable right now:
+    the mode is tied to the facts that make the packed launch real rather than to a version
+    string -- and all of them are read off what is importable right now:
 
     * ``flashinfer.fused_moe.runners`` resolves the container out of the weight view (the
       helper that raises rather than ignores a malformed one), and the packed launch inputs
       carry it;
-    * the CuTe-DSL entry point takes the container as keyword-only arguments.
+    * the monolithic CuTe-DSL entry point takes the container as keyword-only arguments;
+    * both modular prefill entry points do too, which is what lets a covered dispatch skip
+      the whole-layer expansion; without them the runner would only ever expand, a package
+      that answers here says so at load rather than raising on the first packed prefill.
 
     Anything else -- a wheel reinstalled over the image's, an image built without the mailbox,
     a future FlashInfer that moved the seam -- answers here, at load time, before a layer packs.
@@ -460,6 +477,27 @@ def packaging_rejection_reason() -> Optional[str]:
         missing.append(
             f"the CuTe-DSL entry point takes no {', '.join(absent)} argument"
         )
+    try:
+        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import (
+            moe_fp4_fc1_act_q1,
+            moe_fp4_fc2_finalize,
+        )
+
+        modular = (
+            (
+                "FC1/act/Q1",
+                moe_fp4_fc1_act_q1.cute_dsl_sm12x_route_fc1_act_q1_nvfp4,
+            ),
+            ("FC2/finalize", moe_fp4_fc2_finalize.cute_dsl_sm12x_fc2_finalize_nvfp4),
+        )
+        for arm, function in modular:
+            absent = _absent_parameters(function, PACKED_MODULAR_KEYWORDS)
+            if absent:
+                missing.append(
+                    f"the modular {arm} entry point takes no {', '.join(absent)} argument"
+                )
+    except (ImportError, AttributeError) as error:
+        missing.append(f"the modular prefill entries are not there ({error})")
     if missing:
         return (
             "; ".join(missing)

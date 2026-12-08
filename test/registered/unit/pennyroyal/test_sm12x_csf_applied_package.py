@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -116,7 +117,12 @@ def activation():
 
 
 def make_runner(kernel, view, gated=True, native=None):
-    """The real runner, with only the launch policy and workspace seams pinned."""
+    """The real runner, with only the launch policy and workspace seams pinned.
+
+    The modular tiles behind ``_native_workspace`` are pinned to a swap-AB FC2 pair
+    (the dispatch the staging does *not* cover), so the forward-level tests here watch
+    the expansion fallback; the staging dispatch itself is asked for by name below.
+    """
     config = api.MoEConfig(
         routing=api.RoutingConfig(num_experts=E, top_k=TOPK),
         quant=api.QuantConfig(
@@ -129,9 +135,33 @@ def make_runner(kernel, view, gated=True, native=None):
     runner = runners.SM12xNvfp4Runner(config, torch.device("cpu"))
     runner._built = True
     runner._run = moe.run_moe_w4a4  # the real host wrapper, not a permissive fake
+    swapab = lambda tile: tile[0] < 16  # the donor's own is_swapab rule, no imports
+    runner._fc1_module = SimpleNamespace(
+        is_swapab=swapab,
+        cute_dsl_sm12x_route_fc1_act_q1_nvfp4=lambda *a, **kw: kernel.calls.append(
+            ("fc1", kw)
+        )
+        or (None, None, None, None, None),
+    )
+    runner._fc2_module = SimpleNamespace(
+        is_swapab=swapab,
+        cute_dsl_sm12x_fc2_finalize_nvfp4=lambda *a, **kw: kernel.calls.append(
+            ("fc2", kw)
+        ),
+    )
+    runner._native_workspace = lambda x, ids: (
+        None,
+        None,
+        None,
+        (32, 128, 128),
+        (8, 128, 128),
+        None,
+    )
     if native is not None:
         runner._use_native = lambda *args: native
-        runner._forward_native = lambda inputs: kernel.calls.append(tuple(inputs))
+        runner._forward_native = lambda inputs, csf=None: kernel.calls.append(
+            tuple(inputs) + (csf,)
+        )
     else:
         runner._use_native = lambda *args: False
     runner._workspace = lambda capacity, hidden: [
@@ -274,7 +304,8 @@ def test_a_packed_launch_passes_the_container_by_keyword(kernel):
 
 
 def test_a_packed_modular_launch_expands_before_the_native_operators(kernel):
-    """The modular route's prepared views are rewritten from the container, in place."""
+    """The modular route the staging does not cover (a swap-AB FC2 tile here) still
+    rewrites the layer into the canonical views the donor operators read."""
     scales, w13, w2 = prepared_scales()
     # A packed layer publishes the canonical scratch as its own scale view -- that is what
     # the modular operators read -- so the view carries those views, not fresh zeros.
@@ -285,7 +316,7 @@ def test_a_packed_modular_launch_expands_before_the_native_operators(kernel):
     runner.forward(inputs)
     assert kernel.keys == [], "the modular route never enters the monolithic kernel"
     handed = kernel.calls[0]
-    # out, x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2
+    # out, x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2, csf
     s1, s2 = handed[5], handed[8]
     assert s1.data_ptr() == scales.views[True].data_ptr()
     assert s2.data_ptr() == scales.views[False].data_ptr()
@@ -293,6 +324,82 @@ def test_a_packed_modular_launch_expands_before_the_native_operators(kernel):
         s1.view(torch.uint8).reshape(-1), w13
     ), "the view the route/FC1/FC2 operators read is not the checkpoint's bytes"
     assert torch.equal(s2.view(torch.uint8).reshape(-1), w2)
+    assert handed[12] is None, "an expanded launch is handed no container"
+
+
+def test_a_supported_modular_launch_skips_the_expansion(kernel):
+    """With both staging producers in the chosen tiles, the layer is never expanded.
+
+    The canonical scratch keeps whatever the last expanded layer left in it; a covered
+    dispatch must leave those bytes alone and must carry the container itself, or the
+    launch either re-does work the staging made pointless or reads a stale layer.
+    """
+    scales, w13, w2 = prepared_scales()
+    pack, view = weights({"w_scale_csf": scales})
+    view["w1_scale"], view["w2_scale"] = scales.views[True], scales.views[False]
+    runner = make_runner(kernel, view, native=True)
+    # Both arms on standard grids: the fused gate/up and down producers decode.
+    runner._native_workspace = lambda x, ids: (
+        None,
+        None,
+        None,
+        (32, 128, 128),
+        (64, 128, 128),
+        None,
+    )
+    scales.views[True].view(torch.uint8).zero_()
+    scales.views[False].view(torch.uint8).zero_()
+    inputs = runner.pack_inputs(activation(), pack)
+    assert runner._packed_modular(inputs[1], inputs[2])
+    runner.forward(inputs)
+    assert kernel.keys == []
+    handed = kernel.calls[0]
+    assert handed[12] is scales, "the covered dispatch must carry the container"
+    assert not scales.views[True].view(torch.uint8).any(), "a staged launch expanded anyway"
+    assert not scales.views[False].view(torch.uint8).any()
+
+
+def test_the_forward_native_launch_hands_the_container_to_both_arms(kernel, monkeypatch):
+    """``_forward_native`` passes (csf, blob, desc) to the FC1 and FC2 entries.
+
+    Only the two entry-point bindings are faked here; the keyword-only additions and
+    the donor's positional order are the packaged interface, and a container passed
+    positionally or to only one arm fails this check.
+    """
+    from contextlib import nullcontext
+
+    # The launch pins itself to the inputs' device; on a CPU check box that scoping
+    # is the one CUDA-ism in the enqueue path.
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    scales, _, _ = prepared_scales()
+    pack, view = weights({"w_scale_csf": scales})
+    view["w1_scale"], view["w2_scale"] = scales.views[True], scales.views[False]
+    runner = make_runner(kernel, view)  # native stubs off: the real _forward_native runs
+    out = torch.zeros(T, H, dtype=torch.bfloat16)
+    inputs = runners._SM12xNvfp4Bf16Inputs(
+        [
+            out,
+            torch.zeros(T, H, dtype=torch.bfloat16),
+            torch.arange(T * TOPK, dtype=torch.int32).remainder(E).reshape(T, TOPK),
+            torch.ones(T, TOPK, dtype=torch.float32),
+            view["w1"],
+            view["w1_scale"],
+            view["w1_global_scale"],
+            view["w2"],
+            view["w2_scale"],
+            view["w2_global_scale"],
+            torch.ones(1, dtype=torch.float32),
+            torch.ones(1, dtype=torch.float32),
+        ]
+    )
+    inputs.num_tokens = T
+    runner._forward_native(inputs, csf=scales)
+    arms = {name: kw for name, kw in kernel.calls if isinstance(name, str)}
+    assert set(arms) == {"fc1", "fc2"}, kernel.calls
+    for arm, kw in arms.items():
+        assert kw["csf"] == csf.CSF_LAUNCH, arm
+        assert kw["blob"] is scales.blob, arm
+        assert kw["desc"] is scales.desc, arm
 
 
 def test_a_packed_layer_refuses_a_container_it_cannot_describe(kernel):
@@ -385,7 +492,7 @@ def test_the_applied_package_answers_the_capability_probe():
     mailbox applies to, without needing a second extraction).
     """
     assert csf.packaging_rejection_reason() is None
-    # The two facts the probe reads, named here so a future packaging that renames one of them
+    # The facts the probe reads, named here so a future packaging that renames one of them
     # fails this check rather than quietly refusing every packed launch.
     assert callable(runners._sm12x_csf_container)
     assert (
@@ -393,8 +500,19 @@ def test_the_applied_package_answers_the_capability_probe():
     ), "the packed launch inputs must carry a container, defaulted to none"
     import inspect
 
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import (
+        moe_fp4_fc1_act_q1,
+        moe_fp4_fc2_finalize,
+    )
+
     taken = inspect.signature(moe.run_moe_w4a4).parameters
     assert all(name in taken for name in csf.PACKED_LAUNCH_KEYWORDS), sorted(taken)
+    for entry in (
+        moe_fp4_fc1_act_q1.cute_dsl_sm12x_route_fc1_act_q1_nvfp4,
+        moe_fp4_fc2_finalize.cute_dsl_sm12x_fc2_finalize_nvfp4,
+    ):
+        taken = inspect.signature(entry).parameters
+        assert all(name in taken for name in csf.PACKED_MODULAR_KEYWORDS), sorted(taken)
 
 
 def test_the_mailbox_is_what_makes_the_probe_answer():
@@ -434,5 +552,201 @@ def test_the_mailbox_is_what_makes_the_probe_answer():
         assert (
             f"{name}:" in added
         ), f"the entry point's {name} argument must be an addition"
-    assert "def _sm12x_csf_container" not in removed
+    for name in csf.PACKED_MODULAR_KEYWORDS:
+        assert (
+            added.count(f"{name}: ") >= 3
+        ), f"the modular entry points' {name} argument must be an addition too"
+    assert (
+        "def _sm12x_csf_container" not in removed
+    ), "the runner's container check must not also be removed"
     assert "w_scale_csf" in added, "nothing reads the view key without this patch"
+
+
+# --- the review-1 fixes: packed FC2 K guard, device binding, autotune bypass -----------
+def _pin_sm120a(monkeypatch):
+    """Ask the real FP4 ops on a box whose DSL target did not start at sm_120a.
+
+    ``dsl_targets_sm12x()`` reads the target off the DSL singleton's envar at
+    call time, so the two host checks below scope the attribute themselves and
+    let monkeypatch restore it: collection stays unpolluted, and a later
+    graph/GPU test in this process still sees the target it arrived with.
+    """
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "arch", "sm_120a")
+
+
+def _fc1_modules():
+    return (
+        pytest.importorskip(
+            "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc1_act_q1"
+        ),
+        pytest.importorskip(
+            "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.kernel_moe_fp4_fc1_act_q1"
+        ),
+    )
+
+
+def _fc2_modules():
+    return (
+        pytest.importorskip(
+            "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc2_finalize"
+        ),
+        pytest.importorskip(
+            "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.kernel_moe_fp4_fc2_finalize"
+        ),
+    )
+
+
+def test_a_packed_fc2_refuses_a_partial_k_tile(monkeypatch):
+    """K=192 with the (128,128,128) tile built before this fix; the staging decodes
+    both 512-byte blocks of every K stage, so a ragged last stage read past the
+    matrix. Stock keeps its 64-aligned K on the scale TMA, and the maintained
+    geometry (K=640) still packs."""
+    _pin_sm120a(monkeypatch)
+    fc2m, _ = _fc2_modules()
+    with pytest.raises(TypeError, match="multiple of the 128-element K tile"):
+        fc2m.CuteDslSm120GroupedNvfp4Fc2FinalizeOp(
+            2560, 192, (128, 128, 128), fc2m.DEFAULT_EPI, False, 1
+        )
+    stock = fc2m.CuteDslSm120GroupedNvfp4Fc2FinalizeOp(2560, 192, (128, 128, 128))
+    assert stock.csf is False, "the 64-aligned K stays constructible uncontainered"
+    assert fc2m.CuteDslSm120GroupedNvfp4Fc2FinalizeOp(
+        2560, 640, (128, 128, 128), fc2m.DEFAULT_EPI, False, 1
+    ).csf
+
+
+def test_the_packed_entries_refuse_an_off_device_container(monkeypatch):
+    """The kernels dereference the container from the producer warps, so an aligned
+    container living elsewhere is a refusal, not a wild read: the entry validator
+    binds both arguments to the launching device (meta stands in for any device the
+    launch does not run on)."""
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    fc1m, kfc1m = _fc1_modules()
+    fc2m, kfc2m = _fc2_modules()
+    # The entry's own input validation insists on CUDA tensors; this check is a
+    # host check of the container binding, and the CUDA facts behind it are the
+    # donor's rules, already pinned elsewhere.
+    monkeypatch.setattr(fc1m, "_validate_inputs", lambda *a, **k: None)
+    monkeypatch.setattr(fc2m, "_validate_inputs", lambda *a, **k: None)
+    scales, _, _ = prepared_scales()
+    blob, desc = scales.blob.to("meta"), scales.desc.to("meta")
+
+    a_q = torch.zeros(T, H // 2, dtype=torch.uint8)
+    a_scale = torch.zeros(PAD(T + E, 128), H // 16, dtype=torch.uint8)
+    b_q = torch.zeros(E, N13, H // 2, dtype=torch.uint8)
+    b_scale = torch.zeros(E, PAD(N13, 128), PAD(H // 16, 4), dtype=torch.float8_e4m3fn)
+    g = torch.ones(E, dtype=torch.float32)
+    one = torch.ones(1, dtype=torch.float32)
+    indptr = torch.arange(E + 1, dtype=torch.int32)
+    with pytest.raises(ValueError, match=f"on {a_q.device}"):
+        fc1m.cute_dsl_sm12x_fc1_act_q1_nvfp4(
+            a_q, a_scale, b_q, b_scale, indptr, g, one, one,
+            tile=(32, 128, 128), tune=False,
+            csf=csf.CSF_LAUNCH, blob=blob, desc=desc,
+        )
+
+    q = torch.zeros(T, I // 2, dtype=torch.uint8)
+    src_token = torch.arange(T, dtype=torch.int32)
+    pair_scales = torch.ones(T, dtype=torch.float32)
+    with pytest.raises(ValueError, match=f"on {a_q.device}"):
+        fc2m.cute_dsl_sm12x_fc2_finalize_nvfp4(
+            q, a_scale[:, : I // 16].contiguous(), torch.zeros(E, H, I // 2, dtype=torch.uint8),
+            torch.zeros(E, PAD(H, 128), PAD(I // 16, 4), dtype=torch.float8_e4m3fn),
+            indptr, src_token, pair_scales, g, one, T,
+            tile=(32, 128, 128), tune=False, out=torch.zeros(T, H, dtype=torch.bfloat16),
+            csf=csf.CSF_LAUNCH, blob=blob, desc=desc,
+        )
+
+    # The validator itself, spelled directly: same-device bindings pass, any
+    # split across devices does not reach the launch.
+    fc1m._validate_container(
+        scales.blob, scales.desc, E, "FC1", scales.blob.device
+    )
+    with pytest.raises(ValueError, match="on cuda"):
+        fc1m._validate_container(
+            scales.blob, scales.desc.to("meta"), E, "FC1", torch.device("cuda")
+        )
+
+
+def test_a_packed_launch_skips_the_autotuner(monkeypatch):
+    """Packed calls decide by the deterministic heuristic and the staging's support
+    rule; the stock tuner ranks against prepared-scale views a packed dispatch never
+    reads. With MOE_AUTOTUNE faked on, a packed call must never consult it -- and it
+    still reaches the compiler with the container bound. Stock behavior (no
+    container) is untouched, which is what the unpatched arm below checks."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import cuda.bindings.driver as cuda_drv
+
+    _pin_sm120a(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: SimpleNamespace(multi_processor_count=188, major=12, minor=0),
+    )
+    fc1m, kfc1m = _fc1_modules()
+    fc2m, kfc2m = _fc2_modules()
+    monkeypatch.setattr(fc1m, "_validate_inputs", lambda *a, **k: None)
+    monkeypatch.setattr(fc2m, "_validate_inputs", lambda *a, **k: None)
+    # The entry builds its op through the module-global lru-cached _op; under the
+    # mocked sm_120a target that cache would keep an entry the production target
+    # never chose (and a later real call would answer from it). Bypass the cache,
+    # not the constructor: the wrapped callable is the same real op factory, and
+    # the production cache is left exactly as this process found it.
+    monkeypatch.setattr(fc1m, "_op", fc1m._op.__wrapped__)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("the autotuner was consulted by a packed launch")
+
+    class Boomer:
+        @staticmethod
+        def get():
+            raise AssertionError("the autotuner was consulted by a packed launch")
+
+    for module in (fc1m, fc2m):
+        monkeypatch.setattr(module, "MOE_AUTOTUNE_ENABLED", lambda: True)
+        monkeypatch.setattr(module, "AutoTuner", Boomer)
+        monkeypatch.setattr(module, "autotune", boom)
+    monkeypatch.setattr(kfc1m, "_stream", lambda dev: cuda_drv.CUstream(0))
+    monkeypatch.setattr(kfc2m, "_stream", lambda dev: cuda_drv.CUstream(0))
+    scales, _, _ = prepared_scales()
+    seen = []
+    monkeypatch.setattr(
+        fc1m, "compiled_kernel",
+        lambda args, *, op, grid_x, sm_version: seen.append(op) or (lambda *a: None),
+    )
+    monkeypatch.setattr(
+        fc2m, "compiled_kernel",
+        lambda args, *, op, grid_x, sm_version: seen.append(op) or (lambda *a: None),
+    )
+
+    rows = 2048  # m_per_expert = 1024: the heuristic lands on the (128,128) tile
+    a_q = torch.zeros(rows, H // 2, dtype=torch.uint8)
+    a_scale = torch.zeros(PAD(rows + E, 128), H // 16, dtype=torch.uint8)
+    b_q = torch.zeros(E, N13, H // 2, dtype=torch.uint8)
+    b_scale = torch.zeros(E, PAD(N13, 128), PAD(H // 16, 4), dtype=torch.float8_e4m3fn)
+    g = torch.ones(E, dtype=torch.float32)
+    one = torch.ones(1, dtype=torch.float32)
+    indptr = torch.arange(E + 1, dtype=torch.int32)
+    q = torch.zeros(rows, I // 2, dtype=torch.uint8)
+    sf = torch.zeros(fc1m.out_sf_shape(rows, I, E), dtype=torch.uint8)
+    fc1m.cute_dsl_sm12x_fc1_act_q1_nvfp4(
+        a_q, a_scale, b_q, b_scale, indptr, g, one, one,
+        out_q=q, out_sf=sf, csf=csf.CSF_LAUNCH,
+        blob=scales.blob, desc=scales.desc,
+    )
+    fc2m.cute_dsl_sm12x_fc2_finalize_nvfp4(
+        q, torch.zeros(PAD(rows + E, 128), I // 16, dtype=torch.uint8),
+        torch.zeros(E, H, I // 2, dtype=torch.uint8),
+        torch.zeros(E, PAD(H, 128), PAD(I // 16, 4), dtype=torch.float8_e4m3fn),
+        indptr, torch.arange(rows, dtype=torch.int32), torch.ones(rows, dtype=torch.float32),
+        g, one, T, out=torch.zeros(T, H, dtype=torch.bfloat16),
+        csf=csf.CSF_LAUNCH, blob=scales.blob, desc=scales.desc,
+    )
+    assert [op.csf for op in seen] == [True, True], seen
+    assert [op.tile for op in seen] == [(128, 128, 128), (128, 128, 128)], seen

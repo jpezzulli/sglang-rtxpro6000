@@ -34,7 +34,7 @@ import pytest
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 REPO = Path(__file__).resolve().parents[4]
 MANIFEST = REPO / "scripts" / "pennyroyal" / "flashinfer" / "accepted-sources.json"
@@ -42,6 +42,15 @@ CSF_PATCH = "patches/sm12x-csf-source.patch"
 DONOR_MOE = "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py"
 DONOR_DESC = "b91b043293176c7cb1e8833c1a86a0197f2d81416071fcbbb34b6b019812127f"
 DIGEST = re.compile(r"\A[0-9a-f]{64}\Z")
+
+#: the modular-prefill producers added by the mailbox's second message
+MODULAR_SOURCES = [
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/sm12x_blockscaled_layout.py",
+]
 
 RUNTIME_IMPORT_ERROR = None
 try:
@@ -516,6 +525,7 @@ def test_the_packed_scale_staging_is_a_declared_part_of_the_flashinfer_identity(
     assert [spec["path"] for spec in entry["files"]] == [
         DONOR_MOE,
         "flashinfer/fused_moe/runners.py",
+        *MODULAR_SOURCES,
     ]
     assert entry["files"][0]["stock_sha256"] == DONOR_MOE_SHA
     for spec in entry["files"]:
@@ -530,8 +540,9 @@ def test_the_packed_scale_staging_is_a_declared_part_of_the_flashinfer_identity(
     )
     for commit in entry["commits"]:
         assert mailbox.count(f"From {commit} ") == 1, commit
-    # Both and only the two documented files move, and no other backend is touched.
-    assert mailbox.count("diff --git") == 2, mailbox
+    # The accepted sources of both messages, and only those: one diff per file per
+    # message that touches it (runners.py moves in both), and no other backend here.
+    assert mailbox.count("diff --git") == 8, mailbox
     assert "fused_moe/cute_dsl/blackwell_sm12x" in mailbox
     assert "trtllm" not in mailbox and "cutlass_fused_moe" not in mailbox
 
@@ -1068,3 +1079,165 @@ def test_an_export_of_a_packed_model_is_refused_before_it_writes_or_sends(monkey
     )
     exporter.save_sharded_model("/tmp/nope")
     assert wrote == ["written"], "the guard reached a model it has nothing to say about"
+
+
+# --- the modular prefill staging (CPU mirror of the packaged producers) ----------------
+#
+# The kernel-side staging is the same codec the expander verifies above, re-expressed as
+# the address arithmetic the two producer warps run: one lane, one 32-byte group, the
+# stage tile as the scale TMA would have filled it. The functions below transcribe that
+# arithmetic from ``csf_dw``/``csf_group`` and ``copy_b_sfb_gate_csf``/``copy_b_sfb_csf``
+# in the packaged tree (second message of the CSF mailbox) and run it over a container
+# built at the maintained Flash-Next TP1 geometry -- hidden 2560 (FC1 K, 40 blocks per
+# row tile, 20 K stages), intermediate 640 (FC2 K, 10 blocks per row tile, 5 K stages)
+# -- with both gate/up parity halves walked, anchor and group-start boundaries crossed,
+# and one gate/up and one down matrix deliberately stored raw. This is a CPU check of
+# the mapping; that the compiled kernels execute it is a device check (the staged-byte
+# dump and the served-launch screen on the RTX PRO 6000).
+
+GEOM_PROD = (
+    csf.ScaleGeometry(experts=3, hidden_size=2560, intermediate_size=640)
+    if csf is not None
+    else None
+)
+
+
+def _group_np(blob_words, blob, dw, gb):
+    """The 32 decoded bytes of group ``gb``, mirroring ``csf_group``."""
+    fmt = (dw[4] >> 8) & 0xF
+    if fmt == csf.FMT_RAW:
+        # bytes, physical order, this matrix's own stored length
+        at = int(dw[0]) + gb * csf.GROUP
+        return blob[at : at + csf.GROUP]
+    anchor = (int(blob_words[(dw[2] >> 2) + (gb >> 4)]) >> ((gb >> 3) & 1) * 16) & 0xFFFF
+    ptr = int(dw[1]) + anchor + int(blob[dw[3] + gb])
+    base = int(dw[4]) & 0xFF
+    out = np.empty(csf.GROUP, np.uint8)
+    at = int(dw[0]) >> 2
+    for q in range(4):
+        cd = int(blob_words[at + gb * 4 + q])
+        for half in (0, 1):
+            v = 0
+            for j in (0, 1):
+                cb = (cd >> (8 * (half * 2 + j))) & 0xFF
+                for k, c in enumerate((cb & 0xF, cb >> 4)):
+                    b = base + c
+                    if c == csf.ESC:
+                        b = int(blob[ptr])
+                        ptr += 1
+                    v |= (b & 0xFF) << (8 * (j * 2 + k))
+            out[q * 8 + half * 4 : q * 8 + half * 4 + 4] = np.frombuffer(
+                (int(v) & 0xFFFFFFFF).to_bytes(4, "little"), np.uint8
+            )
+    return out
+
+
+def _stage_np(scales, blob, blob_words, desc, expert, kind, n_block, kt, k_blocks):
+    """One producer stage, mirroring the fused ``..._csf`` copy loops lane by lane.
+
+    Returns the 1024-byte staging tile (the stage's two 4-column blocks, in K
+    order) exactly as the shared scale tile holds it after the decode.
+    """
+    stage = np.zeros(2 * csf.PHYS, np.uint8)
+    dw = [int(w) for w in desc[(expert * 3 + kind) * csf.DESC_WORDS :][: csf.DESC_WORDS]]
+    fmt = (dw[4] >> 8) & 0xF
+    for ln in range(32):
+        j = (ln >> 4) & 1
+        u = ln & 15
+        # 16 encoded groups per 512-byte swizzle block (the packer's own
+        # GROUPS_PER_BLOCK counts anchor blocks of 256 scales)
+        gb = (n_block * k_blocks + j) * (csf.PHYS // csf.GROUP) + u + 2 * kt * 16
+        group = _group_np(blob_words, blob, dw, gb)
+        if fmt == csf.FMT_CSFT:  # consuming-N-tile order: halves, runs, segments
+            for q in range(4):
+                at = j * csf.PHYS + (u & 7) * 64 + q * 16 + (u >> 3) * 8
+                stage[at : at + 8] = group[q * 8 : q * 8 + 8]
+        else:  # physical address order (and the raw matrices, same placement)
+            at = j * csf.PHYS + u * csf.GROUP
+            stage[at : at + csf.GROUP] = group
+    return stage
+
+
+@needs_runtime
+def test_the_modular_staging_mirrors_the_prepared_bytes_at_the_serving_geometry():
+    """Every FC1/FC2 producer stage, decoded from the container, is the prepared tile.
+
+    Covers both orderings, the literal-group and anchor boundaries, mixed raw and
+    encoded matrices, both gate/up parity halves and every K stage of the maintained
+    geometry's N128/K128 tiles -- the mapping the modular dispatch relies on when the
+    runner skips ``csf.expand`` for it.
+    """
+    geom = GEOM_PROD
+    rng = np.random.default_rng(20261207)
+    raw = ((0, csf.KIND_UP), (2, csf.KIND_DOWN))
+    w13, w2 = prepared(rng, raw=raw, escape=0.05, shape=geom)
+    with csf.scale_scratch_owner(_Runner()):
+        scales = csf.Sm12xCompressedScales.pack(
+            geom=geom,
+            w13_sf=w13.view(torch.uint8),
+            w2_sf=w2.view(torch.uint8),
+            device=torch.device("cpu"),
+        )
+    assert scales is not None, "the serving geometry must be worth packing"
+    assert scales.dispatch_check() is None
+    blob = scales.blob.numpy()
+    blob_words = blob.view(np.uint32)
+    desc = scales.desc.numpy().astype(np.int64)
+    host13 = w13.view(torch.uint8).numpy().reshape(geom.experts, 2 * geom.n13)
+    host2 = w2.view(torch.uint8).numpy().reshape(geom.experts, geom.n2)
+
+    # Tile geometry the staging's block arithmetic assumes, checked against the shape.
+    assert geom.hidden_size % 128 == 0 and geom.intermediate_size % 128 == 0
+    fc1_blocks, fc1_stages = geom.hidden_size // 64, geom.hidden_size // 128
+    fc2_blocks, fc2_stages = geom.intermediate_size // 64, geom.intermediate_size // 128
+    assert fc1_stages == 20 and fc2_stages == 5  # the maintained 2560/640 layers
+
+    for expert in range(geom.experts):
+        for kind, matrix, rows, blocks, stages in (
+            (csf.KIND_GATE, host13[expert, : geom.n13], geom.intermediate_size, fc1_blocks, fc1_stages),
+            (csf.KIND_UP, host13[expert, geom.n13 :], geom.intermediate_size, fc1_blocks, fc1_stages),
+            (csf.KIND_DOWN, host2[expert], geom.hidden_size, fc2_blocks, fc2_stages),
+        ):
+            for n_block in range(rows // 128):
+                for kt in range(stages):
+                    stage = _stage_np(
+                        scales, blob, blob_words, desc, expert, kind, n_block, kt, blocks
+                    )
+                    want = np.concatenate(
+                        [
+                            matrix[b * csf.PHYS : (b + 1) * csf.PHYS]
+                            for b in (
+                                n_block * blocks + 2 * kt,
+                                n_block * blocks + 2 * kt + 1,
+                            )
+                        ]
+                    )
+                    assert np.array_equal(
+                        stage, want
+                    ), f"expert {expert} kind {kind} tile ({n_block}, {kt})"
+
+
+@needs_runtime
+def test_the_modular_staging_group_order_matches_the_packer_permutation():
+    """A tile-ordered group decodes to the same swizzled bytes the packer permuted.
+
+    The consuming-N-tile stream is the physical block rewritten as its two parity
+    halves (q = 256*parity + 8*run + b from p = 16*run + 8*parity + b); the staging
+    walks it lane-by-lane, so one group's answer must equal the physical bytes at the
+    corresponding half-run positions, independent of the stage code above.
+    """
+    rng = np.random.default_rng(20261208)
+    matrix = rng.integers(0, 240, size=csf.PHYS, dtype=np.uint8)
+    order = csf.torder_bytes(matrix)
+    blocks = np.arange(csf.PHYS, dtype=np.int64)
+    parity, run, byte = (blocks // 256), (blocks % 256) // 8, blocks % 8
+    physical = (run * 16 + parity * 8 + byte).reshape(-1)
+    assert np.array_equal(order, matrix[physical])
+    # A lane's group (parity, h) holds four aligned segments, one per run of its
+    # quarter of the half; that is exactly the staging's write footprint.
+    for h in range(csf.BLOCK // csf.GROUP // 2):
+        for q in range(4):
+            seg = order[h * csf.GROUP : h * csf.GROUP + csf.GROUP][q * 8 : q * 8 + 8]
+            assert np.array_equal(
+                seg, matrix[(h * 4 + q) * 16 : (h * 4 + q) * 16 + 8]
+            ), (h, q)

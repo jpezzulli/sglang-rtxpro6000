@@ -83,10 +83,11 @@
       "root": "..",
       "author": "Penny <Pennyroyal@agentmail.to>",
       "commits": [
-        "5b43debbe2819b80851f1ba308ddb27d41e292a4"
+        "5b43debbe2819b80851f1ba308ddb27d41e292a4",
+        "506ca00550b2cc06f6ae99d5ff60efa44b6aa573"
       ],
-      "attribution": "Penny <Pennyroyal@agentmail.to>, written for this packaging step; the staging it carries was qualified on one RTX PRO 6000 as config 28 of the SM12x experiment in scripts/pennyroyal/flashinfer/sm12x_csf (bundle HEAD 19ec240100aba8b94c27df7e6f0604ceca740cc0), not an upstream FlashInfer change.",
-      "scope": "SM12x CuTe-DSL NVFP4 W4A4 MoE only: both grouped GEMMs may stage the B-side (expert) block scales from the 4-bit range-plus-literal container instead of the prepared swizzled tensor, with the fused SwiGLU gate/up pair readable in consuming-N-tile order, and run_moe_w4a4 keeps the donor's signature with the container, the capture flag and the launched parts as keyword-only additions (csf=0 is the stock call, and its raw-control container, descriptor and capture buffer are made once per device instead of allocated per launch). A matrix the packer flagged raw is copied from its own prepared bytes inside the container at the offset its descriptor names, with the block index taken inside that matrix, because the serving integration releases the layer's prepared scale parameters once the container exists; that needs an intermediate size that is a multiple of 128 and an even split of the prepared w13 grid, which the packer refuses otherwise. No MMA, TMA, epilogue, atomic or routing body moves, and no other backend reads a word of this file.",
+      "attribution": "Penny <Pennyroyal@agentmail.to>, written for this packaging step; the staging it carries was qualified on one RTX PRO 6000 as config 28 of the SM12x experiment in scripts/pennyroyal/flashinfer/sm12x_csf (bundle HEAD 19ec240100aba8b94c27df7e6f0604ceca740cc0), not an upstream FlashInfer change. The second message (modular-prefill producer staging) is Penny's, written on top of that accepted staging for the TP1 exploratory prefill; it keeps this entry's container, descriptor and raw-copy rules and adds no new format.",
+      "scope": "SM12x CuTe-DSL NVFP4 W4A4 MoE only: both grouped GEMMs may stage the B-side (expert) block scales from the 4-bit range-plus-literal container instead of the prepared swizzled tensor, with the fused SwiGLU gate/up pair readable in consuming-N-tile order, and run_moe_w4a4 keeps the donor's signature with the container, the capture flag and the launched parts as keyword-only additions (csf=0 is the stock call, and its raw-control container, descriptor and capture buffer are made once per device instead of allocated per launch). A matrix the packer flagged raw is copied from its own prepared bytes inside the container at the offset its descriptor names, with the block index taken inside that matrix, because the serving integration releases the layer's prepared scale parameters once the container exists; that needs an intermediate size that is a multiple of 128 and an even split of the prepared w13 grid, which the packer refuses otherwise. No MMA, TMA, epilogue, atomic or routing body moves, and no other backend reads a word of this file. The modular chain reaches the same bytes through its own producers now: the standard-grid FC1/act/Q1 fused gate/up producer and the standard-grid FC2/finalize down producer stage the current work tile's scales from the container into the swizzled shared scale tile their scale TMA used to fill (per (expert, matrix) at runtime, either stored order, raw matrices copied from their own container bytes), the packed dispatch expects only the weight transaction bytes on the existing single-arrival b_full phase and releases each stage with one warp-reconverged CTA-scope arrive, and the runner expands the layer first only for a dispatch the staging does not cover (a swap-AB tile on either arm) or an ungated FC1; the monolithic launch and every uncompressed layer are untouched. A container-bound launch validates its bindings on the entry: the container and descriptor must be contiguous on the launching device, and the packed FC2 additionally requires the K extent to be a multiple of the 128-element K tile (the staging decodes both 512-byte blocks of every K stage; the swap-AB tile is refused and the stock 64-aligned K stays on the scale TMA), while a packed call skips the autotuner so the deterministic tile heuristic and the staging's own support rule decide.",
       "reason": "the packed SM12x expert block scales a startup-selected Flash-Next TP1 candidate serves with",
       "files": [
         {
@@ -97,7 +98,32 @@
         {
           "path": "flashinfer/fused_moe/runners.py",
           "stock_sha256": "1f665f986162651be33284451c5a24c6d3103a106637cc02979f5d950d705ea8",
-          "accepted_sha256": "eaeb75e6d1cbf1673b524295267b5b0b1fd0f7fbcfc5f6dfc574702a5402bb8b"
+          "accepted_sha256": "28708509318a794bb57d84b2efb07dd80c81abba486a4457260158cac03781ce"
+        },
+        {
+          "path": "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py",
+          "stock_sha256": "edbd49d5cb6451671a9d622893da03d0f1ecdcc9f30cba82bb1ff37afa38eeae",
+          "accepted_sha256": "e20ad709f8da1aa9f8bd5470ca64ffa85df945d8b4fad849a4284b8b89d54fb9"
+        },
+        {
+          "path": "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py",
+          "stock_sha256": "babe49a83f3d18fba3e7810307d2d383d1778a00c01f853c438e72bcd1b65135",
+          "accepted_sha256": "f3d33c4e377a073a67a361ec3cad467399b9850aed6aa2250d06f7fb450d8f07"
+        },
+        {
+          "path": "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py",
+          "stock_sha256": "734562c60e4363da5e6385cfab081ef7e2acd86363a4e4242c1520693746960c",
+          "accepted_sha256": "a6cf47de7e8ed05370e6d3670359e15e9428e614c5ca922ed1805c903abfb355"
+        },
+        {
+          "path": "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py",
+          "stock_sha256": "d8bafa86f09fc375bd9f0e1eaf8de08549a2b33537b6ea6dbcd787a4ea17d467",
+          "accepted_sha256": "c823f3959bf1d4a01583ddb1b052363a24eced4d584a17115c92ec4f6fdd53a6"
+        },
+        {
+          "path": "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/sm12x_blockscaled_layout.py",
+          "stock_sha256": "8871de6f04d92f88c259edb1f570e1f3751f35320c1f417d712aa5cb7a4b3eea",
+          "accepted_sha256": "b372a3d4ef45d73d59ffa75bc30cb26707849c14a7d79f6179549786a7f163c2"
         }
       ],
       "rebase": "Applies clean to flashinfer-python 0.7.5.post1 (upstream 61f84d72101563f78f51598dc4d9d82c24197055): the two files are the wheel's own, and the only carried precondition is the moe-source.patch C++ prologue, which this Python staging does not touch."

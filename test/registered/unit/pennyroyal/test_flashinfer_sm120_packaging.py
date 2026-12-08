@@ -66,13 +66,20 @@ COMPAT_ACCEPTED_SHA256 = (
     "a8c8945ed2c8a5ede9026127f5f923a27bb206ca532c12bed48c22e3df0f1ae8"
 )
 COMPAT_COMMIT = "c84ae2ff261d08bb212f5d72867185876d9d71e7"
-# The packed SM12x expert block scales (config 28 of the sm12x_csf experiment).
+# The packed SM12x expert block scales (config 28 of the sm12x_csf experiment),
+# and the modular-prefill producer staging that decodes the same container (message 2).
 CSF = "patches/sm12x-csf-source.patch"
 CSF_COMMIT = "5b43debbe2819b80851f1ba308ddb27d41e292a4"
+CSF_MODULAR_COMMIT = "506ca00550b2cc06f6ae99d5ff60efa44b6aa573"
 CSF_REVISION = "19ec240100aba8b94c27df7e6f0604ceca740cc0"
 CSF_PATHS = (
     "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py",
     "flashinfer/fused_moe/runners.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/sm12x_blockscaled_layout.py",
 )
 CSF_STOCK_MOE_SHA = "b91b043293176c7cb1e8833c1a86a0197f2d81416071fcbbb34b6b019812127f"
 
@@ -266,7 +273,7 @@ def test_carried_mailboxes_are_the_accepted_source():
             "lineage": ["not an upstream FlashInfer change"],
         },
         CSF: {
-            "commits": [CSF_COMMIT],
+            "commits": [CSF_COMMIT, CSF_MODULAR_COMMIT],
             "paths": list(CSF_PATHS),
             "author": "Penny <Pennyroyal@agentmail.to>",
             "root": "..",
