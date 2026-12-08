@@ -632,21 +632,27 @@ def test_an_incompatible_request_is_refused_before_anything_is_built_or_mutated(
 
 
 @needs_runtime
-def test_the_flag_names_a_backend_and_refuses_another_one(monkeypatch):
-    """On a launch that resolved to another runner, the switch is refused, not ignored."""
+def test_the_opt_in_leaves_a_layer_that_resolved_elsewhere_alone(monkeypatch):
+    """The maintained launch's draft keeps CUTLASS: the switch is the target's answer.
+
+    ``_speculative_moe_runner_default`` resolves an SM12x launch's draft to
+    flashinfer_cutlass because the packing backend has no weights for it, and a target
+    that resolved to any other backend is already refused by the preflight (pinned by
+    :func:`test_the_target_preflight_refuses_another_target_and_lets_the_draft_alone`),
+    so a layer built on the draft's own choice has to construct and pack nothing instead
+    of refusing the boot -- which is the failure the Flash-Next recipe took.
+    """
     import sglang.srt.layers.moe.utils as mu
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
+    from sglang.srt.runtime_context import get_flags
 
     monkeypatch.setenv("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES", "1")
+    # The resolved value the recipe's overrides record produce for the draft, installed the
+    # way a draft worker installs it rather than by faking the accessor.
     monkeypatch.setattr(
-        mu,
-        "get_moe_runner_backend",
-        lambda: SimpleNamespace(
-            is_auto=lambda: False,
-            is_flashinfer_sm12x_nvfp4=lambda: False,
-            is_flashinfer_cutedsl=lambda: False,
-            is_flashinfer_cutlass=lambda: False,
-            value="flashinfer_trtllm",
-        ),
+        get_flags().moe,
+        "speculative_runner_backend",
+        MoeRunnerBackend.FLASHINFER_CUTLASS,
     )
     method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
     config = SimpleNamespace(
@@ -655,29 +661,19 @@ def test_the_flag_names_a_backend_and_refuses_another_one(monkeypatch):
         swiglu_limit=None,
         gemm1_alpha=None,
         top_k=2,
+        activation="silu",
     )
-    with pytest.raises(ValueError, match="flashinfer_sm12x_nvfp4"):
-        method.create_moe_runner(
-            SimpleNamespace(
-                moe_tp_size=1,
-                moe_ep_size=1,
-                hidden_size=512,
-                intermediate_size_per_partition=128,
-            ),
-            config,
-        )
-    # And with the flag off, the same resolution is the unchanged incumbent.
-    monkeypatch.delenv("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES")
-    method.create_moe_runner(
-        SimpleNamespace(
-            moe_tp_size=1,
-            moe_ep_size=1,
-            hidden_size=512,
-            intermediate_size_per_partition=128,
-        ),
-        config,
+    layer = SimpleNamespace(
+        moe_tp_size=1,
+        moe_ep_size=1,
+        hidden_size=512,
+        intermediate_size_per_partition=128,
     )
-    assert method._moe_runner_backend.value == "flashinfer_trtllm"
+    with mu.speculative_moe_backend_context():
+        method.create_moe_runner(layer, config)
+    assert method._moe_runner_backend.value == "flashinfer_cutlass"
+    assert method.runner.runner_backend.value == "flashinfer_cutlass"
+    assert not method.enable_flashinfer_sm12x_nvfp4_moe, "a CUTLASS layer would pack"
 
 
 @needs_runtime

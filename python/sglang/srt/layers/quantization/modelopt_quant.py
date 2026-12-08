@@ -3104,22 +3104,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         self._moe_runner_backend = moe_runner_backend
 
-        if (
-            envs.SGLANG_SM12X_COMPRESSED_EXPERT_SCALES.get()
-            and not moe_runner_backend.is_flashinfer_sm12x_nvfp4()
-        ):
-            # The switch names a backend as well as a representation. Left alone here it
-            # would be accepted, remembered and never used -- a stock memory profile with
-            # an operator's expectation already attached to it -- so it is refused at the
-            # point where the backend was chosen, before any weight of this layer is
-            # loaded onto a path that cannot pack it.
-            raise ValueError(
-                "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES=1 needs "
-                "--moe-runner-backend flashinfer_sm12x_nvfp4; this layer resolved to "
-                f"{moe_runner_backend.value}. Unset the flag to run this "
-                "combination, or select the backend it packs for."
-            )
-
+        # The opt-in is not re-checked here.  A launch whose *target* resolved to another
+        # backend is refused by ModelRunner._reject_unservable_compressed_scales, the one
+        # place that knows which runner is the target and that the maintained FR-Spec draft
+        # is exempt; packing below reads this attribute, so a draft that resolved to
+        # CUTLASS takes the incumbent path and packs nothing, which is what that launch wants.
         if moe_runner_backend.is_flashinfer_cutedsl():
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl  # noqa: F401 – triggers @register_fused_func
 
