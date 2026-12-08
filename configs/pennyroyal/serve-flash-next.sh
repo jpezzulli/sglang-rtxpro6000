@@ -80,6 +80,18 @@ PAGE_SIZE=64
 # TP1 is the qualified default; TP_SIZE=2 opts into the two-GPU experimental
 # path (the NIXL namespace hashes tp_size, so the two topologies can never
 # share one cache root).
+# This launcher runs the alternate (Fast Startup) CUTLASS target and names no MoE runner,
+# so it has no expert-scale selection to carry: packed scales belong to the FR-Spec
+# launchers and their SM12x target. A packed request is refused here rather than walked
+# past, and an ordinary launch of this profile is the launch it has always been.
+case "${PENNY_MOE_RUNNER_BACKEND:-}" in
+  flashinfer_sm12x_nvfp4_penny)
+    echo "PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny asks this launcher to pack" >&2
+    echo "expert block scales, and it runs no SM12x target to pack: it resolves the CUTLASS" >&2
+    echo "runner. Use the FR-Spec launcher (serve-flash-next-frspec.sh, or its mounted" >&2
+    echo "start-flash-next-frspec.sh) to pack expert block scales." >&2
+    exit 1 ;;
+esac
 TP_SIZE="${TP_SIZE:-1}"
 if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
   echo "TP_SIZE must be a positive integer" >&2

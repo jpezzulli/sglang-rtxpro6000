@@ -55,7 +55,7 @@ def _packed_scale_rejection(model: Any, op: str) -> Optional[str]:
     """Reject every hot mutation a packed-derivation layer cannot survive.
 
     A layer that packed its expert block scales at load time
-    (:envvar:`SGLANG_SM12X_COMPRESSED_EXPERT_SCALES`) holds placeholders where the
+    (``--moe-runner-backend flashinfer_sm12x_nvfp4_penny``) holds placeholders where the
     parameters used to be, so *no* update path can be replayed onto it -- not a filtered
     reload, not a full one, not a tensor, broadcast or IPC write.  The answer is reached
     before any allocation, before any collective, before ``model_config.model_path``

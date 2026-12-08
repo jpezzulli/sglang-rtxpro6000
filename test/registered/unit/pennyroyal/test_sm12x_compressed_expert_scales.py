@@ -1,9 +1,9 @@
 """CPU-only checks for the startup-selected SM12x packed expert block scales.
 
-The mode (``SGLANG_SM12X_COMPRESSED_EXPERT_SCALES=1``) replaces a Flash-Next TP1
-layer's resident block scales with a 4-bit range-plus-literal container, and what holds
-it together is not one behaviour but four invariants, all of them checkable without a
-device:
+The selector (``--moe-runner-backend flashinfer_sm12x_nvfp4_penny``) replaces a
+Flash-Next TP1 layer's resident block scales with a 4-bit range-plus-literal container,
+and what holds it together is not one behaviour but four invariants, all of them checkable
+without a device:
 
 * the *format*: a packed layer expands back to the bytes it was packed from, bit for
   bit, through the same operations the prefill path runs -- including a layer whose
@@ -15,8 +15,9 @@ device:
 * the *dispatch*: a container is never handed to a launch mask that would cp.async the
   bytes it meant to decode, and the gate refuses the topologies whose concurrency the
   single scratch cannot survive;
-* the *stock path*: with the flag off nothing is packed, nothing is released, and the
-  layer's registered parameters stay the kernel's view, exactly as before.
+* the *stock path*: under the prepared selector nothing is packed, nothing is released,
+  and the layer's registered parameters stay the kernel's view, exactly as before -- and a
+  stale copy of the retired private flag cannot move that line.
 
 Kernel numerics, graph capture and the served token rate are qualified on the RTX PRO
 6000; nothing here claims them.  What is claimed is that the bytes are right, that the
@@ -24,6 +25,7 @@ memory accounting is honest, and that the launch that reads them is handed a con
 can decode.
 """
 
+import contextlib
 import os
 import re
 from pathlib import Path
@@ -59,6 +61,7 @@ try:
     from sglang.srt.environ import envs
     from sglang.srt.layers.moe.moe_runner import flashinfer_sm12x_nvfp4 as sm12x
     from sglang.srt.layers.moe.moe_runner import sm12x_csf as csf
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
     from sglang.srt.layers.quantization.modelopt_quant import (
         ModelOptNvFp4FusedMoEMethod,
     )
@@ -67,7 +70,8 @@ try:
         WeightUpdater,
     )
 except Exception as error:  # pragma: no cover - an incomplete dev environment
-    envs = sm12x = csf = ModelOptNvFp4FusedMoEMethod = WeightUpdater = None
+    envs = sm12x = csf = MoeRunnerBackend = None
+    ModelOptNvFp4FusedMoEMethod = WeightUpdater = None
     RUNTIME_IMPORT_ERROR = error
 
 needs_runtime = pytest.mark.skipif(
@@ -125,6 +129,74 @@ def pack(w13, w2, device="cpu", owner=None):
             w2_sf=w2.view(torch.uint8),
             device=torch.device(device),
         )
+
+
+def target_request(**over):
+    """One target preflight call: the maintained FR-Spec launch, overridden field by field."""
+    base = dict(
+        moe_runner_backend=csf.PACKED_SCALE_SELECTOR if csf is not None else None,
+        quantization="modelopt_fp4",
+        is_draft_worker=False,
+        tp_size=1,
+        a2a_backend="none",
+        concurrent_streams=False,
+        batch_overlap=False,
+        weight_cache=False,
+        cpu_offload=False,
+        speculative_algorithm="NEXTN",
+        draft_quantization=None,
+    )
+    base.update(over)
+    return csf.TargetRequest(**base)
+
+
+def _launch_refusals(target=None, draft=None, tp=1):
+    """What a launch carrying these selections is told, through ``ServerArgs``.
+
+    Only a draft asked to pack is refused where arguments resolve. Everything else the
+    packed selector asks is answered where the answer is known: the launcher and the runner
+    preflight see the topology before a checkpoint is read, the loader preflight sees the
+    quantization the model actually has, the layer sees its geometry. The rename added no
+    validation matrix of its own to argument resolution.
+    """
+    from sglang.srt.server_args import ServerArgs
+
+    fields = {"model_path": "dummy", "tp_size": tp}
+    if target:
+        fields["moe_runner_backend"] = target
+    if draft:
+        fields["speculative_moe_runner_backend"] = draft
+    try:
+        ServerArgs(**fields).resolve_once()
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+@contextlib.contextmanager
+def _retired_flag_set(value="1"):
+    """The private packing flag, present in the environment for one assertion."""
+    backup = os.environ.get(csf.RETIRED_PACKED_FLAG)
+    os.environ[csf.RETIRED_PACKED_FLAG] = value
+    try:
+        yield
+    finally:
+        if backup is None:
+            os.environ.pop(csf.RETIRED_PACKED_FLAG, None)
+        else:
+            os.environ[csf.RETIRED_PACKED_FLAG] = backup
+
+
+def select(monkeypatch, backend):
+    """Put a resolved startup selection in front of the loader.
+
+    Packing is answered by re-reading the selection the launch publishes, not by whatever a
+    config object remembers, so a check drives the same flag production consults. Monkeypatch
+    takes it back at teardown.
+    """
+    from sglang.srt.runtime_context import get_flags
+
+    monkeypatch.setattr(get_flags().moe, "runner_backend", backend)
 
 
 def request(**over):
@@ -439,8 +511,9 @@ def test_the_stand_in_licence_needs_the_pairing_check_and_the_release():
 
 # --- the stock path and the refusal of hot mutation ----------------------------------
 @needs_runtime
-def test_launch_refusal_is_early_and_names_the_startup_only_mode():
-    """Every update path asks the packed layer before it touches anything."""
+def test_launch_refusal_is_early_and_names_the_startup_only_selection():
+    """Every update path asks the packed layer before it touches anything, and names
+    the selector that made the layer packed rather than the flag that used to."""
     method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
     layer = SimpleNamespace(_sm12x_nvfp4_scales_packed=True, quant_method=method)
     for op in (
@@ -451,7 +524,10 @@ def test_launch_refusal_is_early_and_names_the_startup_only_mode():
     ):
         reason = method.rejects_weight_update(layer, op)
         assert reason and op in reason, (op, reason)
-        assert "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES" in reason
+        assert csf.PACKED_SCALE_SELECTOR in reason
+        assert (
+            csf.RETIRED_PACKED_FLAG not in reason
+        ), "the refusal still blames the flag"
     assert (
         method.rejects_weight_update(SimpleNamespace(), "update_weights_from_disk")
         is None
@@ -460,7 +536,7 @@ def test_launch_refusal_is_early_and_names_the_startup_only_mode():
     asked = []
 
     class Model:
-        """One packed MoE layer: the flag lives on the layer, as it does in the model."""
+        """One packed MoE layer: the answer lives on the layer, as it does in the model."""
 
         def named_modules(self):
             yield "model.layers.0.mlp.experts", layer
@@ -498,9 +574,16 @@ def test_launch_refusal_is_early_and_names_the_startup_only_mode():
 
 @needs_runtime
 def test_stock_launch_is_unchanged_and_packs_nothing(monkeypatch):
-    """The flag off is the incumbent behaviour, decided without touching a container."""
-    assert envs.SGLANG_SM12X_COMPRESSED_EXPERT_SCALES.get() is False
+    """The prepared selector is the incumbent behaviour, and the retired flag is inert.
+
+    The name of the selector decides the representation; the private flag that used to
+    decide it is read by nothing in the runtime, so a stale copy in an operator's shell
+    leaves this launch exactly the launch it would otherwise have been.
+    """
+    assert not hasattr(envs, csf.RETIRED_PACKED_FLAG), "the flag came back as a setting"
     method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    method._moe_runner_backend = MoeRunnerBackend.FLASHINFER_SM12X_NVFP4
+    select(monkeypatch, MoeRunnerBackend.FLASHINFER_SM12X_NVFP4)
     layer = SimpleNamespace(
         num_local_experts=GEOM.experts,
         moe_tp_size=1,
@@ -511,17 +594,15 @@ def test_stock_launch_is_unchanged_and_packs_nothing(monkeypatch):
         is_gated=True, gemm1_clamp_limit=None, swiglu_limit=None, gemm1_alpha=None
     )
     monkeypatch.setenv("SGLANG_DISABLE_CUDNN_CHECK", "1")
-    compress, refusal = method._sm12x_compression_requested(
+    monkeypatch.setenv(csf.RETIRED_PACKED_FLAG, "1")
+    assert method._sm12x_compression_requested(
         layer, config, GEOM.hidden_size, GEOM.intermediate_size
-    )
-    assert (compress, refusal) == (False, None)
+    ) == (
+        False,
+        None,
+    ), "a stale flag moved the scale format under the prepared selector"
     experts = sm12x.Sm12xNvfp4Experts(runner=object(), max_num_tokens=8)
-    assert experts.scales is None
-    with monkeypatch.context() as late:
-        late.setenv("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES", "1")
-        assert envs.SGLANG_SM12X_COMPRESSED_EXPERT_SCALES.get() is True
-        # An expert object that never packed keeps the incumbent publish path.
-        assert experts.scales is None
+    assert experts.scales is None, "an expert object that never packed grew scales"
 
 
 @needs_runtime
@@ -595,7 +676,7 @@ DONOR_MOE_SHA = DONOR_DESC
 def test_an_incompatible_request_is_refused_before_anything_is_built_or_mutated(
     monkeypatch,
 ):
-    """A profitable layer, an explicit flag, a TP2 launch: nothing may happen at all.
+    """A profitable layer, the packed selector, a TP2 launch: nothing may happen at all.
 
     The distinction this check exists for is the one between *incompatible* (refuse) and
     *not worth it* (log and stay stock): the same input tensors, with the same encoder,
@@ -643,12 +724,11 @@ def test_an_incompatible_request_is_refused_before_anything_is_built_or_mutated(
         w2_input_scale_quant=torch.ones(1, dtype=torch.float32),
     )
     before = (layer.w13_weight.data_ptr(), layer.w13_weight_scale.data_ptr())
-    monkeypatch.setenv("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES", "1")
-    monkeypatch.setattr(csf, "get_server_args_for_test", None, raising=False)
     method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
-    method._moe_runner_backend = SimpleNamespace(
-        is_flashinfer_sm12x_nvfp4=lambda: True, value="flashinfer_sm12x_nvfp4"
-    )
+    # The refusal is the selector's answer, so the layer is built on the Penny name and no
+    # environment variable is set at all.
+    method._moe_runner_backend = MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY
+    select(monkeypatch, MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY)
     import sglang.srt.runtime_context as rc
 
     monkeypatch.setattr(
@@ -672,7 +752,7 @@ def test_an_incompatible_request_is_refused_before_anything_is_built_or_mutated(
     monkeypatch.setattr(
         mu, "get_moe_a2a_backend", lambda: SimpleNamespace(value="none")
     )
-    with pytest.raises(ValueError, match="SGLANG_SM12X_COMPRESSED_EXPERT_SCALES"):
+    with pytest.raises(ValueError, match="flashinfer_sm12x_nvfp4_penny"):
         method._prepare_sm12x_nvfp4_experts(layer)
     assert built == [], "the runner was built before the launch was found incompatible"
     assert (layer.w13_weight.data_ptr(), layer.w13_weight_scale.data_ptr()) == before
@@ -697,7 +777,8 @@ def test_the_opt_in_leaves_a_layer_that_resolved_elsewhere_alone(monkeypatch):
     from sglang.srt.layers.moe.utils import MoeRunnerBackend
     from sglang.srt.runtime_context import get_flags
 
-    monkeypatch.setenv("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES", "1")
+    # The target's own selection, packed: the switch is on for this launch.
+    select(monkeypatch, MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY)
     # The resolved value the recipe's overrides record produce for the draft, installed the
     # way a draft worker installs it rather than by faking the accessor.
     monkeypatch.setattr(
@@ -805,7 +886,7 @@ def test_a_packed_target_refuses_the_update_before_the_draft_is_written(monkeypa
     ):
         out = getattr(manager, name)(req)
         assert out.success is False, name
-        assert "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES" in out.message, name
+        assert csf.PACKED_SCALE_SELECTOR in out.message, name
         assert calls == [], f"{name} reached a worker: {calls}"
 
     # A stock launch keeps every one of those paths open.
@@ -974,6 +1055,48 @@ def test_the_scratch_owner_scope_is_what_returns_the_allocation():
         kept.views[True].view(torch.uint8), w13.view(torch.uint8)
     ), "the incumbent path still publishes the bytes it was verified against"
 
+    # A packed selection is what makes the scope answer the question at all: the same
+    # scope, entered by a draft or by a launch that kept its prepared scales, says nothing,
+    # and one entered by the packed selector that found no eligible expert layer refuses the
+    # load rather than booting a model that packed nothing.
+    asked = _Runner()
+    with pytest.raises(ValueError, match="packed no layer"):
+        with csf.scale_scratch_owner(asked, required=True):
+            pass
+    quiet = _Runner()
+    with csf.scale_scratch_owner(quiet):
+        pass
+
+    # Cleanup and error order, which is the whole of why the question is asked past the
+    # `finally`: a load that failed after a layer gave its scratch back still hands the bytes
+    # back, and is reported with the failure it hit rather than with this check's opinion
+    # about packing.
+    broken = _Runner()
+    with pytest.raises(RuntimeError, match="the checkpoint blew up"):
+        with csf.scale_scratch_owner(broken, required=True):
+            scales = csf.Sm12xCompressedScales.pack(
+                geom=GEOM,
+                w13_sf=w13.view(torch.uint8),
+                w2_sf=w2.view(torch.uint8),
+                device=torch.device("cpu"),
+            )
+            scales.release_scratch()
+            raise RuntimeError("the checkpoint blew up")
+    assert not hasattr(broken, csf.SCALE_SCRATCH_ATTR), "a failed load kept the scratch"
+
+    # A load that claimed a scratch and came back is silent about it: the claim it made, and
+    # the release of it, are the answer -- which is why no flag about this load is remembered.
+    packed_load = _Runner()
+    with csf.scale_scratch_owner(packed_load, required=True):
+        scales = csf.Sm12xCompressedScales.pack(
+            geom=GEOM,
+            w13_sf=w13.view(torch.uint8),
+            w2_sf=w2.view(torch.uint8),
+            device=torch.device("cpu"),
+        )
+        scales.release_scratch()
+    assert not hasattr(packed_load, csf.SCALE_SCRATCH_ATTR)
+
     # And the scope is the one the real load enters, so the release is inside the weight
     # load -- before the scheduler gets to init_memory_pools, which is the boundary the
     # whole 212.6 MiB has to be back by.
@@ -981,7 +1104,10 @@ def test_the_scratch_owner_scope_is_what_returns_the_allocation():
         REPO / "python/sglang/srt/model_executor/model_runner.py"
     ).read_text()
     loaded = runner_source[runner_source.index("def load_model(") :]
-    scope = loaded.index("scale_scratch_owner(self)")
+    scope = loaded.index("scale_scratch_owner(")
+    assert (
+        "required=" in loaded[scope : scope + 400]
+    ), "the packed selection is not asked of the load that has to serve it"
     assert scope < loaded.index("load_model_with_memory_saver(")
     assert loaded[:scope].count("def ") == 1, "the scope is inside load_model itself"
     scheduler = Path(REPO / "python/sglang/srt/managers/scheduler.py").read_text()
@@ -1039,7 +1165,6 @@ def test_the_pack_time_gate_asks_the_installed_package_first(monkeypatch):
         "build",
         staticmethod(lambda **kwargs: built.append(kwargs) or object()),
     )
-    monkeypatch.setenv("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES", "1")
     import sglang.srt.layers.moe.utils as mu
     import sglang.srt.runtime_context as rc
 
@@ -1063,6 +1188,8 @@ def test_the_pack_time_gate_asks_the_installed_package_first(monkeypatch):
         ),
     )
     method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    method._moe_runner_backend = MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY
+    select(monkeypatch, MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY)
     with pytest.raises(ValueError, match="w_scale_csf"):
         method._prepare_sm12x_nvfp4_experts(layer)
     assert built == [], "the runner was built against a package that cannot serve it"
@@ -1070,12 +1197,14 @@ def test_the_pack_time_gate_asks_the_installed_package_first(monkeypatch):
     assert layer.w13_weight_scale.numel() == w13.numel()
 
 
+@needs_runtime
 def test_the_container_launcher_forwards_the_opt_in(tmp_path):
-    """``run.sh`` passes the flag through and only when the caller exported it.
+    """``run.sh`` passes the selector through, and only when the caller exported it.
 
-    The startup file's own ``${SGLANG_SM12X_COMPRESSED_EXPERT_SCALES:-0}`` is the answer
-    for a launch that did not ask for anything, so the default container run has to stay
-    exactly the command it was.
+    The startup file's helper is the answer for a launch that asked for nothing, so the
+    default container run stays exactly the command it was. The retired flag is not
+    forwarded either: it is a name with nothing behind it, and shipping it would advertise
+    the second switch this release does without.
     """
     import subprocess
 
@@ -1096,20 +1225,155 @@ def test_the_container_launcher_forwards_the_opt_in(tmp_path):
         HOST_NIXL_STORAGE_BASE=str(tmp_path),
         PENNYROYAL_STARTUP=str(launch.parent / "config/start-flash-next-frspec.sh"),
     )
-    env.pop("SGLANG_SM12X_COMPRESSED_EXPERT_SCALES", None)
+    env.pop(csf.RETIRED_PACKED_FLAG, None)
+    env.pop("PENNY_MOE_RUNNER_BACKEND", None)
     subprocess.run([str(launch), "--no-nixl"], env=env, check=True, capture_output=True)
     assert (
-        "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES" not in record.read_text()
-    ), "an ordinary container launch gained an argument it did not ask for"
+        "PENNY_MOE_RUNNER_BACKEND" not in record.read_text()
+    ), "an ordinary container launch gained a selector it did not ask for"
     subprocess.run(
         [str(launch), "--no-nixl"],
-        env={**env, "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES": "1"},
+        env={**env, csf.RETIRED_PACKED_FLAG: "1"},
+        check=True,
+        capture_output=True,
+    )
+    assert (
+        csf.RETIRED_PACKED_FLAG not in record.read_text()
+    ), "the retired flag is still forwarded to the container"
+    subprocess.run(
+        [str(launch), "--no-nixl"],
+        env={**env, "PENNY_MOE_RUNNER_BACKEND": csf.PACKED_SCALE_SELECTOR},
         check=True,
         capture_output=True,
     )
     lines = record.read_text().split("\n")
-    pair = lines[lines.index("-e") + 1] if "-e" in lines else ""
-    assert pair == "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES=1", lines
+    assert lines[lines.index("-e") + 1] == (
+        f"PENNY_MOE_RUNNER_BACKEND={csf.PACKED_SCALE_SELECTOR}"
+    ), lines
+    helper = (
+        Path(__file__).resolve().parents[4] / "configs/pennyroyal/qfn-execution.sh"
+    ).read_text()
+    assert csf.PACKED_SCALE_SELECTOR in helper
+
+
+@needs_runtime
+def test_a_launch_assembled_from_arguments_is_answered_the_same_way():
+    """A launch built in Python gets the command line's answer, and no other.
+
+    The one thing argument resolution refuses is a draft asked to pack -- there is no
+    downstream code that would ever ask a draft that question, so the request would quietly
+    select another runner. Where a name arrived makes no difference: argparse and kwargs are
+    offered the same list, and the check is asked of the value the caller gave. Shapes that
+    were always launchable stay launchable, including the ones the platform rules have
+    always picked for a launch that named no runner, and a packed target above one device
+    reaches resolution intact because the topology answer is the launcher's and the
+    loader preflight's, made with the checkpoint and the device count in hand.
+    """
+    from sglang.srt.server_args import ServerArgs
+
+    def resolve(**fields):
+        args = ServerArgs(model_path="dummy", **fields)
+        args.resolve_once()
+        return args.resolved_dict()
+
+    for fields in (
+        dict(moe_runner_backend=csf.PACKED_SCALE_SELECTOR),
+        dict(moe_runner_backend=csf.PREPARED_SCALE_SELECTOR, tp_size=2),
+        dict(moe_runner_backend="flashinfer_cutlass", tp_size=4),
+        dict(speculative_moe_runner_backend="cutlass"),
+        dict(speculative_moe_runner_backend=csf.PREPARED_SCALE_SELECTOR),
+        dict(),
+    ):
+        try:
+            resolve(**fields)
+        except ValueError as exc:
+            raise AssertionError(
+                f"refused an admissible launch {fields}: {exc}"
+            ) from None
+    for kwargs in (
+        dict(speculative_moe_runner_backend=csf.PACKED_SCALE_SELECTOR),
+        dict(
+            moe_runner_backend=csf.PACKED_SCALE_SELECTOR,
+            speculative_moe_runner_backend=csf.PACKED_SCALE_SELECTOR,
+        ),
+    ):
+        with pytest.raises(ValueError, match=re.escape(csf.PACKED_SCALE_SELECTOR)):
+            resolve(**kwargs)
+    assert resolve()["moe_runner_backend"] == "auto"
+    assert (
+        resolve(moe_runner_backend=csf.PACKED_SCALE_SELECTOR)["moe_runner_backend"]
+        == csf.PACKED_SCALE_SELECTOR
+    ), "the packed name must resolve to the name it was given"
+    assert (
+        resolve(moe_runner_backend=csf.PREPARED_SCALE_SELECTOR)["moe_runner_backend"]
+        == csf.PREPARED_SCALE_SELECTOR
+    ), "the prepared name must too"
+
+
+@needs_runtime
+def test_the_retired_flag_is_read_by_nothing_in_the_supported_flow():
+    """A name can be retired only if nothing on the path still looks at it.
+
+    The flag is the spelling this selector replaces, and the release does not carry both:
+    no server-side field, no launcher case, no Compose or configurator forwarding, no
+    migration message. An operator who still exports it gets the launch that variable would
+    always have produced on its own -- nothing -- rather than a second answer invented for
+    the sake of the old name. The one thing that is *not* inert is an explicit packed
+    request on an image that cannot carry it, and that is refused by name.
+    """
+    root = Path(__file__).resolve().parents[4]
+    assert not hasattr(
+        envs, csf.RETIRED_PACKED_FLAG
+    ), "the flag is still a server setting"
+    assert not hasattr(csf, "legacy_packed_request"), "the flag still selects something"
+    carried = [
+        relative
+        for relative in (
+            "configs/pennyroyal/qfn-execution.sh",
+            "configs/pennyroyal/serve-flash-next-frspec.sh",
+            "configs/pennyroyal/serve-flash-next.sh",
+            "configs/pennyroyal/pennyroyal.env.example",
+            "docker/pennyroyal/compose.yaml",
+            "docker/pennyroyal/.env.example",
+            "docker/pennyroyal/entrypoint.sh",
+            "docker/pennyroyal/launch/run.sh",
+            "docker/pennyroyal/launch/config/start-flash-next-frspec.sh",
+            "docker/pennyroyal/launch/config/start-flash-next.sh",
+            "scripts/pennyroyal/penny_config.py",
+        )
+        if csf.RETIRED_PACKED_FLAG in (root / relative).read_text()
+    ]
+    assert carried == [], f"the retired flag is still forwarded by {carried}"
+    with _retired_flag_set("1"):
+        assert (
+            _launch_refusals(target=csf.PREPARED_SCALE_SELECTOR) is None
+        ), "a stale flag must not refuse a launch that selected the prepared scales"
+
+
+@needs_runtime
+def test_the_only_scale_refusal_argument_resolution_makes_is_the_draft():
+    """One rule at resolution; the rest of the answers stay where they were already given.
+
+    The rename added no quantization matrix and no topology table of its own: a checkpoint
+    the kernels cannot read and a TP the packed representation cannot serve are refused by
+    the loader preflight, which knows the model this load has, and by the launcher, which
+    knows TP before a server exists. What argument resolution has to refuse is a *draft*
+    asked to pack -- nothing downstream would ever ask a draft that question, so the
+    request would silently select a different runner.
+    """
+    assert csf.draft_selector_rejection(csf.PACKED_SCALE_SELECTOR)
+    for admissible in (None, "", "auto", "cutlass", csf.PREPARED_SCALE_SELECTOR):
+        assert csf.draft_selector_rejection(admissible) is None, admissible
+    assert csf.PACKED_SCALE_SELECTOR in _launch_refusals(
+        draft=csf.PACKED_SCALE_SELECTOR
+    )
+    import sglang.srt.arg_groups.overrides as overrides
+
+    assert not hasattr(overrides, "_packed_scale_selector_value"), (
+        "the mxfp8 rule grew a selector case of its own again: it should keep the "
+        "warning-and-override it had before this selector existed"
+    )
+    assert MoeRunnerBackend("triton").is_flashinfer_sm12x_nvfp4_penny() is False
 
 
 @needs_runtime
@@ -1117,27 +1381,13 @@ def test_the_target_preflight_refuses_another_target_and_lets_the_draft_alone():
     """The switch is answered where the target was chosen, not only by the ModelOpt method.
 
     ``ModelOptNvFp4FusedMoEMethod.create_moe_runner`` is reached only when the target already
-    *is* ModelOpt NVFP4; an FP8 launch with the flag saved in the environment would otherwise
-    load, never pack, and present the memory profile the operator asked to avoid.  And the
+    *is* ModelOpt NVFP4; an FP8 launch that named the packed selector would otherwise load,
+    never pack, and present the memory profile the operator asked to avoid.  And the
     maintained launch's draft is unquantized: refusing it for that would refuse the launch.
     """
 
     def ask(**over):
-        args = dict(
-            moe_runner_backend="flashinfer_sm12x_nvfp4",
-            quantization="modelopt_fp4",
-            is_draft_worker=False,
-            tp_size=1,
-            a2a_backend="none",
-            concurrent_streams=False,
-            batch_overlap=False,
-            weight_cache=False,
-            cpu_offload=False,
-            speculative_algorithm="NEXTN",
-            draft_quantization=None,
-        )
-        args.update(over)
-        return csf.target_rejection_reason(csf.TargetRequest(**args))
+        return csf.target_rejection_reason(target_request(**over))
 
     assert ask() is None
     assert "quantization" in ask(
@@ -1145,6 +1395,10 @@ def test_the_target_preflight_refuses_another_target_and_lets_the_draft_alone():
     ), "an FP8 target must not accept the flag"
     assert "quantization" in ask(quantization=None)
     assert "backend" in ask(moe_runner_backend="flashinfer_cutlass")
+    # The family's other name is the prepared representation: asking the preflight why
+    # that launch packs nothing answers with the selector that does.
+    prepared = ask(moe_runner_backend=csf.PREPARED_SCALE_SELECTOR)
+    assert prepared and csf.PACKED_SCALE_SELECTOR in prepared, prepared
     assert "tensor parallelism" in ask(tp_size=2)
     assert "all-to-all" in ask(a2a_backend="deepep")
     assert "pdmux" in ask(concurrent_streams=True)
@@ -1158,6 +1412,133 @@ def test_the_target_preflight_refuses_another_target_and_lets_the_draft_alone():
     ), "the normal NEXTN draft must stay admissible"
     assert "draft" in ask(is_draft_worker=True, draft_quantization="modelopt_fp4")
     assert "draft" in ask(draft_quantization="modelopt_fp4")
+
+
+@needs_runtime
+def test_the_runner_preflight_refuses_tp_above_one_before_the_model_exists(monkeypatch):
+    """``--moe-runner-backend flashinfer_sm12x_nvfp4_penny --tp 2`` cannot load anything.
+
+    The refusal comes from the runner that picked the model, not from the layer that would
+    have packed: a TP shard of the qualified TP1 bytes is not the shard this launch loaded,
+    and one canonical scratch per process is the mode's whole memory story.  The prepared
+    selector is asked no rule here at any topology its own geometry rules allow -- including
+    the two-device route an operator can take today -- and a draft is exempt, because the
+    maintained launch's draft is unquantized and its runner is not the target's.
+    """
+    model_runner = pytest.importorskip(
+        "sglang.srt.model_executor.model_runner", reason="the runner needs uvicorn"
+    )
+    import sglang.srt.layers.moe as moe_api
+    import sglang.srt.layers.moe.utils as mu
+
+    server_args = SimpleNamespace(
+        enable_pdmux=False,
+        enable_two_batch_overlap=False,
+        enable_single_batch_overlap=False,
+        weight_cache_mode="off",
+        cpu_offload_gb=0,
+        offload_group_size=0,
+        speculative_algorithm="NEXTN",
+        speculative_draft_model_quantization=None,
+    )
+
+    def ask(backend, tp_size=1, draft=False, quantization="modelopt_fp4"):
+        runner = model_runner.ModelRunner.__new__(model_runner.ModelRunner)
+        runner.server_args = server_args
+        runner.model_config = SimpleNamespace(quantization=quantization)
+        runner.ps = SimpleNamespace(tp_size=tp_size)
+        runner.is_draft_worker = draft
+        monkeypatch.setattr(moe_api, "get_moe_runner_backend", lambda: backend)
+        monkeypatch.setattr(mu, "get_moe_runner_backend", lambda: backend)
+        monkeypatch.setattr(
+            mu, "get_moe_a2a_backend", lambda: SimpleNamespace(value="none")
+        )
+        return runner._reject_unservable_compressed_scales()
+
+    penny = MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY
+    prepared = MoeRunnerBackend.FLASHINFER_SM12X_NVFP4
+    assert ask(penny) is None, "the qualified shape must reach the loader"
+    with pytest.raises(ValueError, match="tensor parallelism is 2"):
+        ask(penny, tp_size=2)
+    with pytest.raises(ValueError, match="quantization"):
+        ask(penny, quantization="fp8")
+    assert (
+        ask(prepared) is None
+    ), "the prepared launch answers no rule of the packed one"
+    assert ask(prepared, tp_size=2) is None, "the prepared route kept its topology"
+    assert ask(penny, draft=True) is None, "a draft has nothing of its own to pack"
+    with _retired_flag_set("1"):
+        assert ask(penny) is None
+        assert ask(prepared) is None, "a stale flag is not a conflict; it is nothing"
+
+    # And the call is where the target was chosen: inside the load, before the model is
+    # built, from one method that reads the selection this runner resolved.
+    source = Path(REPO / "python/sglang/srt/model_executor/model_runner.py").read_text()
+    body = source[source.index("def load_model(") :]
+    body = body[: body.index("def _reject_unservable_compressed_scales")]
+    preflight = body.index("_reject_unservable_compressed_scales()")
+    assert preflight < body.index("self.model = "), "answered after the model existed"
+    asked = source[source.index("def _reject_unservable_compressed_scales") :]
+    asked = asked[: asked.index("    def _load_format_scope")]
+    for seam in ("is_flashinfer_sm12x_nvfp4_penny", "target_rejection_reason"):
+        assert seam in asked, f"the preflight no longer asks {seam}"
+    assert csf.RETIRED_PACKED_FLAG not in asked, "the preflight reads the flag again"
+
+
+@needs_runtime
+def test_the_packed_selector_packs_and_the_prepared_selector_does_not(monkeypatch):
+    """The one difference between the two names, at the layer built on each.
+
+    Same geometry, same TP1 topology, same installed package: the prepared layer is told
+    not to pack and the Penny layer is told to, and neither answer comes from the
+    environment. This is the whole of what the new selector does, so it is checked apart
+    from the codec that goes on afterwards.
+    """
+    import sglang.srt.layers.moe.utils as mu
+    import sglang.srt.runtime_context as rc
+
+    monkeypatch.setattr(csf, "packaging_rejection_reason", lambda: None)
+    monkeypatch.setattr(
+        mu, "get_moe_a2a_backend", lambda: SimpleNamespace(value="none")
+    )
+    monkeypatch.setattr(
+        rc,
+        "get_server_args",
+        lambda: SimpleNamespace(
+            tp_size=1,
+            enable_pdmux=False,
+            enable_two_batch_overlap=False,
+            enable_single_batch_overlap=False,
+            weight_cache_mode="off",
+            cpu_offload_gb=0,
+            offload_group_size=0,
+            speculative_algorithm="NEXTN",
+            speculative_draft_model_quantization=None,
+        ),
+    )
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    layer = SimpleNamespace(
+        num_local_experts=GEOM.experts,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        hidden_size=GEOM.hidden_size,
+    )
+    config = SimpleNamespace(
+        is_gated=True, gemm1_clamp_limit=None, swiglu_limit=None, gemm1_alpha=None
+    )
+    for backend, expected in (
+        (MoeRunnerBackend.FLASHINFER_SM12X_NVFP4, False),
+        (MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY, True),
+    ):
+        method._moe_runner_backend = backend
+        select(monkeypatch, backend)
+        got = method._sm12x_compression_requested(
+            layer, config, GEOM.hidden_size, GEOM.intermediate_size
+        )
+        assert got == (expected, None), backend
+        # Both names are the same kernel: no other branch may tell them apart.
+        assert method.enable_flashinfer_sm12x_nvfp4_moe is True
+        assert method.enable_flashinfer_sm12x_nvfp4_penny_moe is expected
 
 
 @needs_runtime
@@ -1214,7 +1595,7 @@ def test_an_export_of_a_packed_model_is_refused_before_it_writes_or_sends(monkey
         lambda **k: wrote.append("barrier"),
     )
     ok, message = exporter.send_weights_to_remote_instance("127.0.0.1", ["1234"], "g")
-    assert ok is False and "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES" in message, message
+    assert ok is False and csf.PACKED_SCALE_SELECTOR in message, message
     assert wrote == [], f"the send reached the network: {wrote}"
 
     import sglang.srt.model_loader.loader as loader
@@ -1228,9 +1609,9 @@ def test_an_export_of_a_packed_model_is_refused_before_it_writes_or_sends(monkey
     monkeypatch.setattr(
         loader.RemoteModelLoader, "save_model", staticmethod(save_model)
     )
-    with pytest.raises(RuntimeError, match="SGLANG_SM12X_COMPRESSED_EXPERT_SCALES"):
+    with pytest.raises(RuntimeError, match=csf.PACKED_SCALE_SELECTOR):
         exporter.save_sharded_model("/tmp/nope")
-    with pytest.raises(RuntimeError, match="SGLANG_SM12X_COMPRESSED_EXPERT_SCALES"):
+    with pytest.raises(RuntimeError, match=csf.PACKED_SCALE_SELECTOR):
         exporter.save_remote_model("http://127.0.0.1:1")
     assert wrote == [], f"a packed export wrote files: {wrote}"
 

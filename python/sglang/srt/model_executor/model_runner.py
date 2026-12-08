@@ -1183,11 +1183,23 @@ class ModelRunner:
         # scratch its layers claim: the allocation is stored on this object, so every packed
         # layer of this model shares one buffer, a second runner cannot acquire it, and
         # tearing the runner down is what releases it.
-        from sglang.srt.layers.moe.moe_runner.sm12x_csf import scale_scratch_owner
+        from sglang.srt.layers.moe import get_moe_runner_backend
+        from sglang.srt.layers.moe.moe_runner.sm12x_csf import (
+            scale_scratch_owner,
+            selector_packs_scales,
+        )
 
         with (
             self._load_format_scope(draft_load_format),
-            scale_scratch_owner(self),
+            # A packed selection that found no expert layer to pack is not served, and the
+            # load is the one place that can say so: asked of the load's own packing
+            # indication, so no new guess about model architecture is involved, and a
+            # draft is exempt because the maintained launch's draft does not pack.
+            scale_scratch_owner(
+                self,
+                required=selector_packs_scales(get_moe_runner_backend())
+                and not self.is_draft_worker,
+            ),
         ):
             loaded = load_model_with_memory_saver(
                 server_args=self.server_args,
@@ -1382,21 +1394,30 @@ class ModelRunner:
         return self.effective_max_total_num_tokens
 
     def _reject_unservable_compressed_scales(self: ModelRunner) -> None:
-        """Refuse an opt-in this selected target cannot serve, before anything is loaded."""
-        from sglang.srt.environ import envs
+        """Refuse a packed selection this target cannot serve, before anything is loaded.
+
+        The selection is the whole question -- ``flashinfer_sm12x_nvfp4_penny`` asks these
+        kernels to pack and every other selection leaves the prepared scales where they were
+        -- so the answer comes from what this runner resolved and from the checkpoint it is
+        about to load, not from a variable that could disagree with either.  A *draft* is
+        exempt from the target rules: the maintained FR-Spec launch drafts unquantized, and
+        its runner is not the target's and has nothing of its own to pack.
+        """
         from sglang.srt.layers.moe import get_moe_runner_backend
         from sglang.srt.layers.moe.moe_runner.sm12x_csf import (
+            PACKED_SCALE_SELECTOR,
             TargetRequest,
             target_rejection_reason,
         )
         from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
-        if not envs.SGLANG_SM12X_COMPRESSED_EXPERT_SCALES.get():
+        backend = get_moe_runner_backend()
+        if not backend.is_flashinfer_sm12x_nvfp4_penny() or self.is_draft_worker:
             return
         server_args = self.server_args
         reason = target_rejection_reason(
             TargetRequest(
-                moe_runner_backend=get_moe_runner_backend().value,
+                moe_runner_backend=backend.value,
                 quantization=self.model_config.quantization,
                 is_draft_worker=self.is_draft_worker,
                 tp_size=self.ps.tp_size,
@@ -1415,7 +1436,7 @@ class ModelRunner:
         )
         if reason is not None:
             raise ValueError(
-                "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES cannot serve this launch: "
+                f"--moe-runner-backend {PACKED_SCALE_SELECTOR} cannot serve this launch: "
                 + reason
             )
 

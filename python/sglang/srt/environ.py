@@ -976,12 +976,6 @@ class Envs:
     SGLANG_TRTLLM_MOE_PDL_MAX_TOKENS = EnvInt(8192)
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(True)
-    # Startup-only opt-in to the SM12x NVFP4 MoE backend's packed expert block scales
-    # (4-bit range-plus-literal, tile-ordered gate/up): see
-    # srt/layers/moe/moe_runner/sm12x_csf.py.  Off keeps every layer's prepared scales
-    # registered exactly as before; on refuses the topologies the single canonical scale
-    # scratch cannot serve.
-    SGLANG_SM12X_COMPRESSED_EXPERT_SCALES = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
     # fine-grained opt switch reads False, keeping non-experimental paths byte-identical.
     SGLANG_EXPERIMENTAL_LORA_OPTI = EnvBool(False)

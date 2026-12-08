@@ -5,13 +5,15 @@ The production form of the codec qualified on the RTX PRO 6000 in
 ``19ec240100aba8b94c27df7e6f0604ceca740cc0``, harness config 28): the 4-bit
 range-plus-literal E4M3 expert-scale container whose gate/up streams are in
 *consuming-N-tile* order and whose down stream is in physical address order, decoded by the
-``csf`` staging of the packaged FlashInfer ``moe_nvfp4_w4a4`` kernel.  One flag selects it,
-:envvar:`SGLANG_SM12X_COMPRESSED_EXPERT_SCALES` (default off, read once at startup), and
+``csf`` staging of the packaged FlashInfer ``moe_nvfp4_w4a4`` kernel.  One startup selector
+picks it, ``--moe-runner-backend flashinfer_sm12x_nvfp4_penny`` (read once, at launch), and
 :meth:`Sm12xNvfp4Experts.prepare` compresses a layer once from the bytes its donor
 ``prepare_weights`` produced and then releases the layer's registered scale parameters -- so
 the container is that layer's only resident copy of its block scales.  Packing peaks at one
 layer of prepared scales plus one container, and the release happens inside weight
-postprocessing, before the KV pool is sized.
+postprocessing, before the KV pool is sized.  ``flashinfer_sm12x_nvfp4`` -- the same kernels,
+the same runner and the same weight view -- is the selector that leaves each layer's prepared
+scales registered exactly as they were.
 
 Two launch shapes, one container:
 
@@ -95,6 +97,8 @@ from typing import Optional
 
 import numpy as np
 import torch
+
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
 
 logger = logging.getLogger(__name__)
 
@@ -556,9 +560,64 @@ class TargetRequest:
         self.draft_quantization = draft_quantization
 
 
+#: The private packing flag this selector replaces, named so that retiring it is one string
+#: to check rather than a search. Nothing reads it: it is not a field on ``environ``, not a
+#: case in the launcher, not forwarded by Compose or the configurator, so an operator who
+#: still exports it gets the launch that variable would always have produced on its own,
+#: which is nothing. The one migration this release performs is in the message that refuses
+#: a packed request an image published before the selector dropped.
+RETIRED_PACKED_FLAG = "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES"
+
 #: The quantization the container reads: ModelOpt's NVFP4 checkpoint, whose MoE block scales
 #: are what the donor's ``prepare_weights`` swizzles and this mode then packs.
 SUPPORTED_TARGET_QUANTIZATIONS = ("modelopt_fp4", "nvfp4")
+
+#: The two public selectors of the SM12x NVFP4 kernel family, one representation each:
+#: the donor's prepared block scales, and the packed container.  Both run the same kernels;
+#: only the Penny name packs, and it is the whole of what that name asks for.  Derived from
+#: the enum so the id an operator types, the id the pool dispatches on and the id these
+#: messages name cannot drift apart.
+PREPARED_SCALE_SELECTOR = MoeRunnerBackend.FLASHINFER_SM12X_NVFP4.value
+PACKED_SCALE_SELECTOR = MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY.value
+
+
+def draft_selector_rejection(speculative_moe_runner_backend) -> Optional[str]:
+    """Why a *draft* cannot be asked to pack, for CLI and programmatic arguments alike.
+
+    Packed expert block scales are the target model's NVFP4 experts; a draft's MoE is
+    quantized by its own checkpoint, and the maintained FR-Spec launch drafts unquantized on
+    CUTLASS.  This is the one guard, asked of server-arg resolution, so the CLI and a launch
+    assembled from kwargs are refused in the same sentence: both MoE backend arguments share
+    one choice list -- the name is a real runner backend, and it is the draft that cannot be
+    asked to pack it -- and the draft keeps every runner it could be given before.  A packed
+    draft that was not refused would fall through to the Triton runner with a
+    packed-looking config.
+    """
+    value = getattr(
+        speculative_moe_runner_backend, "value", speculative_moe_runner_backend
+    )
+    if value != PACKED_SCALE_SELECTOR:
+        return None
+    return (
+        f"--speculative-moe-runner-backend {PACKED_SCALE_SELECTOR} asks a draft to pack; "
+        f"packed expert block scales are the target model's selection alone. Draft on "
+        f"{PREPARED_SCALE_SELECTOR}, on cutlass, or leave the draft selector unset and the "
+        f"launch will pick the unquantized draft runner"
+    )
+
+
+def selector_packs_scales(moe_runner_backend) -> bool:
+    """Whether this selection asks the SM12x kernels to pack a model's expert scales.
+
+    One question in one place: packing is the entire difference between the two names of
+    the family, and the sites that have to know it -- the loader, the launch's own
+    validation, and the load that must say whether it served what it was given -- ask this
+    rather than comparing ids at each of them.
+    """
+    return (
+        getattr(moe_runner_backend, "value", moe_runner_backend)
+        == PACKED_SCALE_SELECTOR
+    )
 
 
 def target_rejection_reason(request: TargetRequest) -> Optional[str]:
@@ -581,10 +640,11 @@ def target_rejection_reason(request: TargetRequest) -> Optional[str]:
                 "want its own canonical scratch, which this mode does not keep"
             )
         return None
-    if request.moe_runner_backend != "flashinfer_sm12x_nvfp4":
+    if request.moe_runner_backend != PACKED_SCALE_SELECTOR:
         return (
             f"the selected MoE runner backend is {request.moe_runner_backend}; packed expert "
-            "scales are staged by the flashinfer_sm12x_nvfp4 kernels alone"
+            f"scales are staged by the {PACKED_SCALE_SELECTOR} kernels alone "
+            f"({PREPARED_SCALE_SELECTOR} is the same kernel with the prepared scales)"
         )
     if (request.quantization or "").lower() not in SUPPORTED_TARGET_QUANTIZATIONS:
         return (
@@ -1335,8 +1395,16 @@ _CLAIMING_OWNER: contextvars.ContextVar = contextvars.ContextVar(
 
 
 @contextlib.contextmanager
-def scale_scratch_owner(owner):
+def scale_scratch_owner(owner, required: bool = False):
     """Scope canonical-scale claims to ``owner`` for the duration of its weight load.
+
+    ``required`` is the packed selector's question to this load, put by the runner that
+    selected it: a load that claimed no scale scratch packed no layer, so the selection was
+    not served, and that belongs in the same breath as the load rather than in a memory
+    profile the operator reads as the mode not working.  It is answered from the scratch
+    this load already carries -- an allocation released during the load proves one was
+    claimed -- and it is asked only after the body returned, so an error the load raised
+    first is what propagates.
 
     ``ModelRunner.load_model`` enters this with itself, so the allocation is *owned* by the
     runner that will launch against it: every compressed layer of that model gets a view of the
@@ -1355,7 +1423,17 @@ def scale_scratch_owner(owner):
         yield owner
     finally:
         _CLAIMING_OWNER.reset(token)
-        release_scale_scratch(owner)
+        released = release_scale_scratch(owner)
+    # Past the `finally` only when the body gave no error of its own, and the cleanup
+    # above ran whatever happened: the scratch is back either way, and a load that failed
+    # for another reason is answered by the reason it failed for.
+    if required and not (released or hasattr(owner, SCALE_SCRATCH_ATTR)):
+        raise ValueError(
+            f"--moe-runner-backend {PACKED_SCALE_SELECTOR} packed no layer of this model: "
+            "no ModelOpt NVFP4 expert block reached these kernels, so the selection was "
+            f"not served. Select {PREPARED_SCALE_SELECTOR}, or launch a model whose "
+            "experts are NVFP4"
+        )
 
 
 def release_scale_scratch(owner) -> bool:
@@ -1400,9 +1478,10 @@ def scale_scratch(geom: ScaleGeometry, device: torch.device) -> ScaleScratch:
     owner = _CLAIMING_OWNER.get()
     if owner is None:
         raise RuntimeError(
-            "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES packs a layer outside any model runner's "
-            "weight load: the canonical scale scratch has no owner to keep it alive. Load the "
-            "model through ModelRunner.load_model (which claims it) or run without the flag."
+            f"--moe-runner-backend {PACKED_SCALE_SELECTOR} packs a layer outside any model "
+            "runner's weight load: the canonical scale scratch has no owner to keep it "
+            "alive. Load the model through ModelRunner.load_model (which claims it) or "
+            "select the prepared scales."
         )
     key = torch.device(device)
     held = getattr(owner, SCALE_SCRATCH_ATTR, None)
@@ -1411,9 +1490,10 @@ def scale_scratch(geom: ScaleGeometry, device: torch.device) -> ScaleScratch:
         logger.info("SM12x compressed expert scales: %s", held.report())
     elif held.geom != geom:
         raise ValueError(
-            "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES keeps one canonical scale scratch per model, "
-            f"built for {held.geom}; this layer needs {geom}. Only the first compressed geometry "
-            "of a model may claim it: run the other without the flag."
+            f"--moe-runner-backend {PACKED_SCALE_SELECTOR} keeps one canonical scale scratch "
+            f"per model, built for {held.geom}; this layer needs {geom}. Only the first "
+            "compressed geometry of a model may claim it: run the other with the prepared "
+            f"scales ({PREPARED_SCALE_SELECTOR})."
         )
     elif torch.device(held.device) != key:
         raise ValueError(

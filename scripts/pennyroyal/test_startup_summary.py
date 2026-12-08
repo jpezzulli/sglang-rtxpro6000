@@ -36,6 +36,31 @@ class StartupSummaryTest(unittest.TestCase):
             text=True,
         )
 
+    def test_the_expert_scale_selector_is_reported_as_the_name_the_server_gets(self):
+        # One startup selection decides whether a Flash-Next layer's FP8 expert block
+        # scales stay prepared or are packed, so the report has to name it: an operator
+        # should read the representation off this line rather than off the recipe.
+        base = [
+            "serve",
+            "--model-path",
+            "/models/Flash Next",
+            "--speculative-algorithm",
+            "NEXTN",
+        ]
+        prepared = self.summary(*base, "--moe-runner-backend", "flashinfer_sm12x_nvfp4")
+        self.assertIn(
+            "MoE expert scales: prepared FP8 (flashinfer_sm12x_nvfp4)", prepared
+        )
+        packed = self.summary(
+            *base, "--moe-runner-backend", "flashinfer_sm12x_nvfp4_penny"
+        )
+        self.assertIn(
+            "MoE expert scales: packed FP8 (flashinfer_sm12x_nvfp4_penny)", packed
+        )
+        # A launch on another kernel says so instead of claiming a format it has no.
+        other = self.summary(*base, "--moe-runner-backend", "flashinfer_cutlass")
+        self.assertIn("not the SM12x kernel", other)
+
     def test_the_width_policy_is_reported_with_the_width_it_launches(self):
         # One setting selects the policy file and the launch width, and the
         # startup report has to say both, so an operator can see which policy a
@@ -382,6 +407,7 @@ class StartupSummaryTest(unittest.TestCase):
             value = updated[positions[0] + 1]
             assert value in {
                 "flashinfer_sm12x_nvfp4",
+                "flashinfer_sm12x_nvfp4_penny",
                 "flashinfer_cutlass",
             }, f"unexpected target runner {value!r}"
             del updated[positions[0] : positions[0] + 2]

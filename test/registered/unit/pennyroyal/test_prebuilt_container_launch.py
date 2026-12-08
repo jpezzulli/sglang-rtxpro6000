@@ -9,6 +9,7 @@ stub and the server binary is a capturing script that records its argv.
 """
 
 import csv
+import itertools
 import json
 import os
 import shlex
@@ -57,6 +58,11 @@ CONTROLLED = (
     "SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR",
     "FLASHINFER_GDN_FP16_ACCUM_MMA",
     "PENNY_MTP_POLICY",
+    # The target MoE selector, and the retired packing flag next to it: both must never
+    # come in from a developer's shell, because the checks below say what the topology
+    # selects when nobody chooses and what a stale flag does to a launch, which is nothing.
+    "PENNY_MOE_RUNNER_BACKEND",
+    "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES",
     "SERVED_MODEL_NAME",
     "QWEN_J_WIDE_FP8LIN",
     "QWEN_EP_HC_WIDE",
@@ -279,6 +285,450 @@ def _runner_values(argv: list[str]) -> list[str]:
     return [
         argv[i + 1] for i, value in enumerate(argv) if value == "--moe-runner-backend"
     ]
+
+
+def test_frspec_routes_carry_the_packed_scale_selector_to_the_server_argv(tmp_path):
+    # The packed expert-scale format is one startup selection, and every maintained
+    # FR-Spec route -- the native recipe, the image's built-in profile and the
+    # operator's mounted startup file -- must carry it to the server command line under
+    # its own name. The retired flag has to arrive as the same selector rather than as a
+    # second switch the loader reads on the side, so the launch line is still the whole
+    # answer to "what format is this serving"; a flag that contradicts an explicit
+    # selector, and the packed selector above TP1, refuse before any model is loaded.
+    routes = (
+        ("native", RECIPES / "serve-flash-next-frspec.sh", False, {}),
+        ("built-in", None, True, {"profile": "next"}),
+        ("mounted", None, True, {}),
+    )
+    for label, startup, via_entrypoint, profile in routes:
+        mounted = prepared_config(tmp_path, "start-flash-next-frspec.sh", tp="1")
+        script = (
+            mounted / "start-flash-next-frspec.sh" if label == "mounted" else startup
+        )
+        result, argv, _, _ = launch(
+            tmp_path,
+            script,
+            through_entrypoint=via_entrypoint,
+            env=qualified_env(
+                tmp_path,
+                PENNY_MOE_RUNNER_BACKEND="flashinfer_sm12x_nvfp4_penny",
+            ),
+            **profile,
+        )
+        assert result.returncode == 0, (label, result.stderr)
+        assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4_penny"], (label, argv)
+        # A stale copy of the retired flag is not a second answer: it selects nothing, in
+        # either truthiness, and the launch is the one that variable always produced.
+        for retired in ("1", ""):
+            result, argv, server_env, _ = launch(
+                tmp_path,
+                script,
+                through_entrypoint=via_entrypoint,
+                env=qualified_env(
+                    tmp_path, SGLANG_SM12X_COMPRESSED_EXPERT_SCALES=retired
+                ),
+                **profile,
+            )
+            assert result.returncode == 0, (label, retired, result.stderr)
+            assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4"], (
+                label,
+                retired,
+                argv,
+            )
+            assert "retired" not in result.stderr, (label, retired, result.stderr)
+            # Left where the caller put it: the launcher neither honours it nor consumes it,
+            # because the release does not carry a second spelling of this decision.
+            assert server_env["expert_scales"] == (retired or "unset"), (
+                label,
+                retired,
+                server_env,
+            )
+            assert "--moe-runner-backend" in argv, (label, argv)
+    # A stale flag beside an explicit selector is not a conflict either, because the flag
+    # is not a request any more: the name the operator typed is what the server is given.
+    result, argv, _, _ = launch(
+        tmp_path,
+        RECIPES / "serve-flash-next-frspec.sh",
+        through_entrypoint=False,
+        env=qualified_env(
+            tmp_path,
+            SGLANG_SM12X_COMPRESSED_EXPERT_SCALES="1",
+            PENNY_MOE_RUNNER_BACKEND="flashinfer_sm12x_nvfp4",
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4"], argv
+    # A packed selector named above TP1 is a refusal, not a silent CUTLASS swap, while the
+    # family's prepared name -- the route an operator can take today -- is passed through.
+    result, argv, _, _ = launch(
+        tmp_path,
+        RECIPES / "serve-flash-next-frspec.sh",
+        through_entrypoint=False,
+        env=qualified_env(
+            tmp_path,
+            TP_SIZE="2",
+            PENNY_MOE_RUNNER_BACKEND="flashinfer_sm12x_nvfp4_penny",
+        ),
+    )
+    assert result.returncode != 0, argv
+    assert "TP_SIZE=1" in result.stderr
+    result, argv, _, _ = launch(
+        tmp_path,
+        RECIPES / "serve-flash-next-frspec.sh",
+        through_entrypoint=False,
+        env=qualified_env(
+            tmp_path,
+            TP_SIZE="2",
+            PENNY_MOE_RUNNER_BACKEND=csf_packed_selector.replace("_penny", ""),
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4"], argv
+
+
+#: The release the compose file's own default names, and the one a retained pin keeps. It
+#: carries no expert-scale selector anywhere: no runtime reader of the retired flag, and a
+#: launch helper that resolves the runner from the topology alone.
+RELEASE_TAG = "pennyroyal-v3.2.0"
+
+
+def published_release_file(*parts: str) -> str:
+    """What one path holds in the published release, byte for byte."""
+    shown = subprocess.run(
+        ["git", "show", f"{RELEASE_TAG}:{'/'.join(parts)}"],
+        cwd=REPO,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert csf_packed_selector not in shown or parts[-1] == "startup-summary.sh", parts
+    return shown
+
+
+csf_packed_selector = "flashinfer_sm12x_nvfp4_penny"
+
+
+def image_root_at_the_published_release(tmp_path: Path) -> tuple[Path, Path]:
+    """The stand-in image taken whole to ``pennyroyal-v3.2.0``, entry point included.
+
+    A bare ``docker compose up`` of the default tag runs the release's own entry point,
+    running the release's own recipe, through the release's own helper -- so that is the
+    fixture, rather than a newer file standing in for an older one. Returns the image root
+    and the release's entry point, ready to be given the command Docker would hand it.
+    """
+    root = image_root_without(tmp_path)
+    for parts in (
+        ("configs", "pennyroyal", "qfn-execution.sh"),
+        ("configs", "pennyroyal", "serve-flash-next-frspec.sh"),
+    ):
+        target = root.joinpath(*parts)
+        # The stand-in image reaches this tree through symlinks, and the older file has to
+        # be a real one: writing through the link would rewrite the checkout's own copy.
+        target.unlink()
+        target.write_text(published_release_file(*parts))
+        target.chmod(0o755)
+    entrypoint = root / "pennyroyal-release-entrypoint.sh"
+    entrypoint.write_text(
+        published_release_file("docker", "pennyroyal", "entrypoint.sh")
+    )
+    entrypoint.chmod(0o755)
+    return root, entrypoint
+
+
+def test_the_published_release_route_refuses_a_selector_it_cannot_carry(tmp_path):
+    """An image that predates the selector is told so, in both of its own languages.
+
+    The release's entry point, recipe and helper have no expert-scale selector to honour --
+    and no reader of the retired flag either, whatever the launch scripts of that tag say.
+    The launch therefore refuses the request rather than booting the prepared scales under
+    it: the mounted and generated routes by naming the image, and the bare image route (what
+    a Compose start runs) on the capability marker its command carries, which the release's
+    existing unexpected-argument rule rejects. A launch that names nothing is the same
+    command that image has always run.
+    """
+    root, release_entrypoint = image_root_at_the_published_release(tmp_path)
+    mounted = (
+        prepared_config(tmp_path, "start-flash-next-frspec.sh")
+        / "start-flash-next-frspec.sh"
+    )
+    ordinary_routes = (
+        ("image route", None, {"profile": "next"}),
+        ("mounted route", mounted, {}),
+    )
+
+    # An ordinary launch of the older image: unchanged command, unchanged runner.
+    for label, startup, kwargs in ordinary_routes:
+        result, argv, _, _ = launch(
+            tmp_path, startup, env=qualified_env(tmp_path), **kwargs
+        )
+        assert result.returncode == 0, (label, result.stderr)
+        assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4"], (label, argv)
+
+    # The image route as a bare Compose start runs it: the release's own entry point, given
+    # the marker the compose file adds for an explicit selector. It has no case for one, and
+    # refuses on the rule it already had for arguments it does not take.
+    result, argv, _, _ = launch(
+        tmp_path,
+        None,
+        profile=("next", "--moe-scale-selector"),
+        entrypoint=release_entrypoint,
+        env=qualified_env(tmp_path),
+    )
+    assert result.returncode != 0 and argv is None, result.stderr
+    assert (
+        "environment" in result.stderr or "Unknown profile" in result.stderr
+    ), result.stderr
+    # Without the marker -- no selector named -- the release route above is the only answer,
+    # and it did not need one: nothing was asked of it.
+    result, argv, _, _ = launch(
+        tmp_path,
+        None,
+        profile="next",
+        entrypoint=release_entrypoint,
+        env=qualified_env(tmp_path),
+    )
+    assert result.returncode == 0, result.stderr
+    assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4"], argv
+
+    # A newer startup file mounted into (or generated against) that same image: the packed
+    # request is refused and the message names the image as the thing to change. The
+    # release reads no older spelling of the request, so the flag is not a way through --
+    # and not a refusal either, because nothing asked for packing.
+    result, argv, _, _ = launch(
+        tmp_path,
+        mounted,
+        env=qualified_env(tmp_path, SGLANG_SM12X_COMPRESSED_EXPERT_SCALES="TRUE"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4"], argv
+    result, argv, _, _ = launch(
+        tmp_path,
+        mounted,
+        env=qualified_env(tmp_path, PENNY_MOE_RUNNER_BACKEND=csf_packed_selector),
+    )
+    assert result.returncode != 0 and argv is None, result.stderr
+    assert csf_packed_selector in result.stderr, result.stderr
+    assert "flashinfer_sm12x_nvfp4" in result.stderr, result.stderr
+    # The prepared name of the family is that image's own answer already: naming it there
+    # is a launch it serves, not a request it has to refuse.
+    result, argv, _, _ = launch(
+        tmp_path,
+        mounted,
+        env=qualified_env(tmp_path, PENNY_MOE_RUNNER_BACKEND="flashinfer_sm12x_nvfp4"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4"], argv
+    assert root.is_dir()
+
+
+def test_the_saved_expert_scale_selection_is_the_one_the_container_gets(tmp_path):
+    """One value per key, from the configurator's saved-over-ambient contract.
+
+    A generated launch writes the settings the operator saved into its docker arguments and
+    forwards the caller's shell for the rest, so a key emitted twice would take the shell
+    over the saved file -- the precedence every other setting uses, and the one an operator
+    who packed a saved launch would not expect to lose to whatever their shell happened to
+    export. A saved blank is the same contract read the other way: it is a decision to say
+    nothing, and it suppresses the inherited value instead of being mistaken for an absence.
+    """
+    sys.path.insert(0, str(REPO / "scripts" / "pennyroyal"))
+    import penny_config as pc  # noqa: E402
+
+    models, cache, nixl = host_dirs(tmp_path)
+    make_checkpoint(models / "penny-model", "generated")
+    selector = "PENNY_MOE_RUNNER_BACKEND"
+
+    calls = itertools.count()
+
+    def generated_arguments(*, saved: str | None, exported: str | None) -> list[str]:
+        folder = tmp_path / f"generated-{next(calls)}"
+        saved_settings = {
+            "HOST_MODELS_ROOT": str(models),
+            "HOST_CACHE_BASE": str(cache),
+            "HOST_NIXL_STORAGE_BASE": str(nixl),
+            "LAUNCH_DIR": str(folder),
+            "TARGET_MODEL": "/models/penny-model",
+        }
+        if saved is not None:
+            saved_settings[selector] = saved
+        env_file = tmp_path / f"container-{folder.name}.env"
+        env_file.write_text(
+            pc.serialize_env(
+                [("", sorted(saved_settings.items()))],
+                header=(f"{pc.PROFILE_KEY}=next",),
+            )
+        )
+        plan = pc.build_plan(
+            "container",
+            pc.load_config("container", env_file, {}, REPO),
+            {} if exported is None else {selector: exported},
+            repo_root=REPO,
+        )
+        assert [issue.message for issue in plan.errors] == []
+        pc.write_container_files(plan)
+        directory, capture = fake_docker(tmp_path)
+        run = subprocess.run(
+            ["bash", str(plan.launch_dir / "run.sh")],
+            env=clean_env(
+                PATH=f"{directory}:{os.environ['PATH']}",
+                DOCKER_CAPTURE=str(capture),
+                HOME=str(tmp_path / "home"),
+                **({} if exported is None else {selector: exported}),
+            ),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert run.returncode == 0, run.stderr + run.stdout
+        return capture.read_text().splitlines()
+
+    def forwardings(argv: list[str]) -> list[str]:
+        return [value for value in argv if value.startswith(f"{selector}=")]
+
+    # Saved packed, shell prepared: the save is the answer, and it is said once.
+    argv = generated_arguments(
+        saved="flashinfer_sm12x_nvfp4_penny", exported="flashinfer_sm12x_nvfp4"
+    )
+    assert forwardings(argv) == [
+        "PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny"
+    ], argv
+    # Saved blank with the shell packed: the blank is the decision, so nothing is selected
+    # and the inherited value never reaches the container.
+    argv = generated_arguments(saved="", exported="flashinfer_sm12x_nvfp4_penny")
+    assert forwardings(argv) == ["PENNY_MOE_RUNNER_BACKEND="], argv
+    # A key the file never mentions, with the shell packed: the caller's export is
+    # forwarded raw and once, which is how a manual launch has always carried it.
+    argv = generated_arguments(saved=None, exported="flashinfer_sm12x_nvfp4_penny")
+    assert forwardings(argv) == [
+        "PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny"
+    ], argv
+    # And the same key, saved blank, with a shell that says nothing: one empty pair.
+    argv = generated_arguments(saved="", exported=None)
+    assert forwardings(argv) == ["PENNY_MOE_RUNNER_BACKEND="], argv
+
+
+def test_the_entry_point_takes_the_capability_marker_and_nothing_else(tmp_path):
+    """The marker is an argument with a meaning, not a slot for the launcher's own flags.
+
+    A launch that asked the image to prove it carries the expert-scale selector is answered
+    by the helper the image ships, and the recipe still takes its settings from the
+    environment alone: one accepted argument, and every other one refused by name, so this
+    cannot become the place a startup script grows an interface.
+    """
+    for profile in ("next", "next-plain"):
+        result, argv, _, _ = launch(
+            tmp_path,
+            None,
+            profile=(profile, "--moe-scale-selector"),
+            env=qualified_env(tmp_path),
+        )
+        assert result.returncode == 0, (profile, result.stderr)
+        assert "--moe-scale-selector" not in argv, (profile, argv)
+    for profile, extra in (("next", "--moe-runner-backend"), ("next", "--tp")):
+        result, argv, _, _ = launch(
+            tmp_path,
+            None,
+            profile=(profile, extra),
+            env=qualified_env(tmp_path),
+        )
+        assert result.returncode != 0 and argv is None, extra
+        assert extra in result.stderr, result.stderr
+
+
+def test_the_alternate_cutlass_launch_refuses_a_packed_request_it_does_not_make(
+    tmp_path,
+):
+    """The plain Next launcher names no runner, so it cannot carry the selection either.
+
+    Packing is the FR-Spec launchers' SM12x target's; this route resolves the CUTLASS kernel
+    and would boot -- unpacked -- on a launch line that read as if it had been asked. So it
+    refuses both spellings of the request, keeps its ordinary launch (with the legacy
+    variable consumed rather than left to be diagnosed), and touches no other profile.
+    """
+    for label, startup, kwargs in (
+        ("native", RECIPES / "serve-flash-next.sh", {"through_entrypoint": False}),
+        ("mounted", None, {}),
+        ("image route", None, {"profile": "next-plain"}),
+    ):
+        script = startup
+        if label == "mounted":
+            script = (
+                prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh"
+            )
+        for request in ({"PENNY_MOE_RUNNER_BACKEND": csf_packed_selector},):
+            result, argv, _, _ = launch(
+                tmp_path, script, env=qualified_env(tmp_path, **request), **kwargs
+            )
+            assert result.returncode != 0 and argv is None, (
+                label,
+                request,
+                result.stderr,
+            )
+            assert "FR-Spec" in result.stderr, (label, request, result.stderr)
+        # An ordinary launch of this profile is the launch it was.
+        result, argv, server_env, _ = launch(
+            tmp_path, script, env=qualified_env(tmp_path), **kwargs
+        )
+        assert result.returncode == 0, (label, result.stderr)
+        assert "--moe-runner-backend" not in argv, (label, argv)
+        assert server_env["expert_scales"] == "unset", (label, server_env)
+    # And the retired name asks for nothing here either, in either truthiness: this
+    # launcher never had an SM12x target to pack, and still has nothing to say about a
+    # variable it does not read.
+    script = prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh"
+    for retired in ("1", "0", ""):
+        result, argv, server_env, _ = launch(
+            tmp_path,
+            script,
+            env=qualified_env(tmp_path, SGLANG_SM12X_COMPRESSED_EXPERT_SCALES=retired),
+        )
+        assert result.returncode == 0, (retired, result.stderr)
+        assert "--moe-runner-backend" not in argv, (retired, argv)
+        assert server_env["expert_scales"] == (retired or "unset"), server_env
+    # The deprecated profiles are not this rule's business.
+    for name in ("start-flash-next-dflash2.sh", "start-27b-dflash2.sh"):
+        result, argv, _, _ = launch(
+            tmp_path,
+            prepared_config(tmp_path, name) / name,
+            env=qualified_env(tmp_path, PENNY_MOE_RUNNER_BACKEND=csf_packed_selector),
+        )
+        assert result.returncode == 0, (name, result.stderr)
+
+
+def test_a_value_that_mentions_a_key_does_not_stand_in_for_it(tmp_path):
+    """Saved-key precedence is read from argv items, not from the joined command line.
+
+    The forwarding rule has to know whether the configurator already resolved a key, and one
+    argument's *value* can contain another key's name -- a serving alias is free to --
+    without being that key. Read item by item, the selector is still forwarded; read across
+    the flattened list, an unrelated alias would swallow it.
+    """
+    models, cache, nixl = host_dirs(tmp_path)
+    result, argv = run_launcher(
+        tmp_path,
+        "--no-nixl",
+        "--startup",
+        str(
+            prepared_config(tmp_path, "start-flash-next-frspec.sh")
+            / "start-flash-next-frspec.sh"
+        ),
+        "--models",
+        str(models),
+        "--cache",
+        str(cache),
+        "--image",
+        "pennyroyal:test",
+        env={
+            "SERVED_MODEL_NAME": "hello PENNY_MOE_RUNNER_BACKEND=world",
+            "PENNY_MOE_RUNNER_BACKEND": csf_packed_selector,
+        },
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    # One item, one value: the alias keeps its own text (including the words that name the
+    # other key), and the selector is forwarded beside it rather than being mistaken for a
+    # key the configurator had already resolved.
+    assert "SERVED_MODEL_NAME=hello PENNY_MOE_RUNNER_BACKEND=world" in argv, argv
+    assert f"PENNY_MOE_RUNNER_BACKEND={csf_packed_selector}" in argv, argv
 
 
 def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
@@ -647,6 +1097,10 @@ def image_root(tmp_path: Path) -> tuple[Path, Path, Path]:
         'printf "ple_backend=%s\\n" "${PENNY_PLE_BACKEND:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "nccl_p2p_disable=%s\\n" "${NCCL_P2P_DISABLE:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "gdn_fp16_accum_mma=%s\\n" "${FLASHINFER_GDN_FP16_ACCUM_MMA:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
+        # The expert-scale selection as the server process receives it: the selector is an
+        # argument, and the retired flag is a name nothing reads, so the capture shows the
+        # choice arriving and the stale variable left exactly where the caller put it.
+        'printf "expert_scales=%s\\n" "${SGLANG_SM12X_COMPRESSED_EXPERT_SCALES:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "wide_fp8lin=%s\\n" "${QWEN_J_WIDE_FP8LIN:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "hc_wide=%s\\n" "${QWEN_EP_HC_WIDE:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "wide_lmhead=%s\\n" "${QWEN_I_WIDE_LMHEAD:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
@@ -787,7 +1241,8 @@ def launch(
     keep_nixl_root: bool = False,
     nixl_root: Path | None = None,
     env: dict | None = None,
-    profile: str | None = None,
+    profile: str | tuple[str, ...] | None = None,
+    entrypoint: Path | None = None,
 ):
     root, capture, env_capture = image_root(tmp_path)
     capture.unlink(missing_ok=True)
@@ -800,8 +1255,11 @@ def launch(
         nixl = nixl_root
     if profile is not None:
         # The built-in profile route: the entry point plus a container command,
-        # which is exactly what a bare 'docker run' of the image starts with.
-        command = ["bash", str(ENTRYPOINT), profile]
+        # which is exactly what a bare 'docker run' of the image starts with. The
+        # entry point is a parameter because one check runs the command a published
+        # image's own entry point received, and a newer file cannot speak for it.
+        profiles = [profile] if isinstance(profile, str) else list(profile)
+        command = ["bash", str(entrypoint or ENTRYPOINT), *profiles]
     elif through_entrypoint:
         command = ["bash", str(ENTRYPOINT), "exec", "bash", str(startup)]
     else:

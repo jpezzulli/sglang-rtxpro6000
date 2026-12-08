@@ -15,7 +15,8 @@ export PENNY_PLE_PLUGIN_DIR="$REPO_ROOT/.ple-nvme"
 # must behave exactly like an unset variable (qualified defaults, untouched
 # NCCL env), so normalize them away before the recipes read them.
 for optional in PENNY_REASONING_EFFORT TP_SIZE NCCL_P2P_DISABLE PENNY_MTP_POLICY \
-    PENNY_MM_PREPROCESS_CACHE_DIR PENNY_MM_PREPROCESS_CACHE_SIZE_MB SERVED_MODEL_NAME; do
+    PENNY_MM_PREPROCESS_CACHE_DIR PENNY_MM_PREPROCESS_CACHE_SIZE_MB SERVED_MODEL_NAME \
+    PENNY_MOE_RUNNER_BACKEND; do
   if [[ -z ${!optional:-} ]]; then unset "$optional"; fi
 done
 
@@ -71,7 +72,34 @@ case "$profile" in
   27b) recipe=serve-qwen38-27b-dflash2.sh ;;
   *) echo "Unknown profile: $profile (use --help)" >&2; exit 2 ;;
 esac
-(( $# == 0 )) || { echo 'Configure the recipes through environment variables; see --help.' >&2; exit 2; }
+# One argument is not a recipe setting: `--moe-scale-selector` is the marker a launcher
+# adds when it was handed an explicit expert-scale selector, so the image is asked to
+# prove it can carry one instead of resolving the topology default over the request. An
+# image published before the selector has no case for it and fails above, on the rule it
+# already had for arguments it does not take; an image that has it is checked here against
+# its own helper, so the promise is about behaviour and not about a version string.
+moe_scale_selector_required=""
+for argument in "$@"; do
+  case "$argument" in
+    --moe-scale-selector)
+      if [[ -n "$moe_scale_selector_required" ]]; then
+        echo '--moe-scale-selector given twice' >&2; exit 2
+      fi
+      moe_scale_selector_required=1 ;;
+    *)
+      echo "Unexpected argument: $argument (recipes take settings from the environment;" >&2
+      echo ' see --help).' >&2; exit 2 ;;
+  esac
+done
+if [[ -n "$moe_scale_selector_required" ]]; then
+  grep -q 'flashinfer_sm12x_nvfp4_penny' "$REPO_ROOT/configs/pennyroyal/qfn-execution.sh" 2>/dev/null || {
+    echo 'This image was asked to carry an MoE expert-scale selector and cannot: its' >&2
+    echo 'launch helper does not read PENNY_MOE_RUNNER_BACKEND, so it would resolve the' >&2
+    echo 'runner from the topology alone. Run an image built from a source that carries' >&2
+    echo 'the selector, or unset PENNY_MOE_RUNNER_BACKEND to accept that default.' >&2
+    exit 1
+  }
+fi
 for directory in "$CACHE_BASE" "$NIXL_STORAGE_BASE"; do
   if [[ ! -d "$directory" || ! -w "$directory" ]]; then
     echo "Mount a writable directory at $directory for container UID $(id -u)." >&2

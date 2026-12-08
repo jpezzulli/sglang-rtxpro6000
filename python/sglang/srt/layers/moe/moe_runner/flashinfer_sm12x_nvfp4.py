@@ -5,8 +5,16 @@ SM120/SM121 (GeForce Blackwell), and the Flash-Next recipe selects it by name:
 ``configs/pennyroyal/serve-flash-next-frspec.sh`` passes
 ``--moe-runner-backend flashinfer_sm12x_nvfp4``, while
 ``--moe-runner-backend flashinfer_cutlass`` stays available for the matched
-same-version control.  Generic ``auto`` resolution is unchanged.  FlashInfer ships it as the
-``sm12x_nvfp4`` backend of its unified MoE API
+same-version control.  Generic ``auto`` resolution is unchanged.
+
+Two startup selectors reach this one runner, and they differ in exactly one
+representation: ``flashinfer_sm12x_nvfp4`` serves the donor's *prepared* FP8
+expert block scales, and ``flashinfer_sm12x_nvfp4_penny`` serves the same numbers
+from the lossless packed container (:mod:`.sm12x_csf`).  Both names land here --
+one class, one fused func, one FlashInfer key -- and packing is the only thing
+the Penny name does differently.
+
+FlashInfer ships it as the ``sm12x_nvfp4`` backend of its unified MoE API
 (:class:`flashinfer.fused_moe.SM12xNvfp4Config` plus
 ``fused_moe.runners.SM12xNvfp4Runner``); the trtllm-gen NVFP4 MoE kernels that
 every other Blackwell path uses are SM100-only and cannot run here.
@@ -534,7 +542,9 @@ class Sm12xNvfp4Experts:
             )
         reason = scales.dispatch_check(CSF_LAUNCH)
         if reason is not None:
-            raise ValueError(f"flashinfer_sm12x_nvfp4 cannot pack this layer: {reason}")
+            raise ValueError(
+                f"flashinfer_sm12x_nvfp4_penny cannot pack this layer: {reason}"
+            )
         # Prove the container, while the bytes it was made from are still resident: a
         # packed layer that did not round-trip here would otherwise serve a different
         # model than the one that was loaded, silently.
@@ -549,7 +559,7 @@ class Sm12xNvfp4Experts:
             scales.release_scratch()
         self.scales = scales
         logger.info(
-            "flashinfer_sm12x_nvfp4 packed this layer's expert block scales: %s",
+            "flashinfer_sm12x_nvfp4_penny packed this layer's expert block scales: %s",
             scales.report(),
         )
         return None
@@ -684,6 +694,9 @@ class FlashInferSm12xNvfp4MoeQuantInfo(MoeQuantInfo):
     experts: Sm12xNvfp4Experts
 
 
+# One implementation behind both selectors: the pool is keyed on the name the
+# launch chose, so the family registers itself twice and dispatches identically.
+@register_fused_func("none", "flashinfer_sm12x_nvfp4_penny")
 @register_fused_func("none", "flashinfer_sm12x_nvfp4")
 def fused_experts_none_to_flashinfer_sm12x_nvfp4(
     dispatch_output: StandardDispatchOutput,

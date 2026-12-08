@@ -22,10 +22,13 @@ case "$SGLANG_MM_PREPROCESS_DEVICE" in
   cuda:*) IMAGE_PROCESSOR_BACKEND=torchvision ;;
   *) echo "Choose SGLANG_MM_PREPROCESS_DEVICE=cpu or cuda:N" >&2; exit 1 ;;
 esac
-# Packed expert block scales: off (the qualified default) or 1. With 1 the SM12x NVFP4
-# target MoE keeps each Flash-Next layer's E4M3 expert block scales in a 4-bit
-# range-plus-literal container -- tile-ordered gate and up beside a physically ordered
-# down -- which the decode kernel decodes in place, so no layer holds its scales twice.
+# Expert block scales of the SM12x NVFP4 target MoE: prepared (the qualified default)
+# or packed. The choice is the runner name, one selection at startup:
+# --moe-runner-backend flashinfer_sm12x_nvfp4 keeps each Flash-Next layer's E4M3 block
+# scales exactly as the donor prepared them, and --moe-runner-backend
+# flashinfer_sm12x_nvfp4_penny keeps them in a 4-bit range-plus-literal container --
+# tile-ordered gate and up beside a physically ordered down -- which the decode kernel
+# decodes in place, so no layer holds its scales twice.
 # The modular prefill chain reads prepared scales only where its own producers cannot stage
 # the container, and every launch of the qualified TP1 policy stages it in the kernel: the
 # canonical scratch the packed bytes are verified against is therefore sized and reported
@@ -34,12 +37,15 @@ esac
 # that expands, and keeps that scratch resident instead.
 # The representation changes; the numbers do not: a packed layer's staged scale tiles and
 # expanded bytes are the incumbent bytes, so the cache namespace names nothing new.
-# Startup-only: a launch that cannot keep one scratch consistent (TP above 1, a quantized
-# draft, pdmux or batch overlap, the CUDA-IPC weight cache, CPU offload) is refused rather
-# than left quietly uncompressed, and every hot weight update is refused. The unquantized
-# FR-Spec draft and every other profile are unaffected. See
+# Startup-only, and a packed launch that cannot keep one scratch consistent (TP above 1, a
+# quantized draft, pdmux or batch overlap, the CUDA-IPC weight cache, CPU offload) is
+# refused rather than left quietly uncompressed; every hot weight update is refused too.
+# The unquantized FR-Spec draft and every other profile are unaffected. See
 # python/sglang/srt/layers/moe/moe_runner/sm12x_csf.py.
-export SGLANG_SM12X_COMPRESSED_EXPERT_SCALES="${SGLANG_SM12X_COMPRESSED_EXPERT_SCALES:-0}"
+# The helper below resolves the selector, so the recipe and its mounted copy cannot drift.
+# Export PENNY_MOE_RUNNER_BACKEND before the helper below runs to choose by name; an image
+# built before the selector has no case for the packed name, and the check below says so
+# rather than booting the prepared scales and calling that the opt-in.
 
 # Accepted FlashInfer GDN fix: run the patched SM12x delta-rule prefill kernels
 # in FP16-accumulate MMA mode. This is the qualified default of the Flash-Next
@@ -113,7 +119,26 @@ fi
 # Select the qualified Flash-Next execution paths (TP-aware; see the helper).
 source "$SCRIPT_DIR/qfn-execution.sh"
 pennyroyal_select_wide_verify "$TP_SIZE"
+# An image only carries the launch code it was built with, and the helper here is the
+# image's. An image published before the expert-scale selector resolves that selection
+# itself, to the topology default, and has no case for the packed name at all: mounted onto
+# one (or run through the generated launch, or through the image's own profile) this file
+# would boot the prepared scales under an operator who asked for packed ones, which is the
+# same silent ignore the selector exists to close. So ask, once the helper has had its turn,
+# whether this image carried the name it was given, and refuse a request it dropped. An
+# ordinary launch, and one that names the prepared scales, are the launch this image ran
+# before and after.
+penny_moe_runner_requested="${PENNY_MOE_RUNNER_BACKEND:-}"
 pennyroyal_frspec_moe_runner "$TP_SIZE"
+if [[ "$penny_moe_runner_requested" == flashinfer_sm12x_nvfp4_penny &&
+      "${PENNY_MOE_RUNNER_BACKEND:-}" != flashinfer_sm12x_nvfp4_penny ]]; then
+  echo "This image cannot serve PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny: its" >&2
+  echo "launch helper selected '${PENNY_MOE_RUNNER_BACKEND:-nothing}' instead and has no case" >&2
+  echo "for the name at all. Run an image built from this source -- build it, or point" >&2
+  echo "PENNYROYAL_IMAGE at one and rebuild the generated launch -- and select the packed" >&2
+  echo "scales there. Prepared scales are unaffected on any image." >&2
+  exit 1
+fi
 COMPUTE_DTYPE=bfloat16
 KV_DTYPE=fp8_e4m3
 MAMBA_SSM_DTYPE=bfloat16

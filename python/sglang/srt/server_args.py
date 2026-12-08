@@ -287,6 +287,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_mxfp4",
     "flashinfer_cutedsl",
     "flashinfer_sm12x_nvfp4",
+    "flashinfer_sm12x_nvfp4_penny",
     "cutlass",
     "aiter",
     "marlin",
@@ -2309,7 +2310,10 @@ class ServerArgs:
     speculative_moe_runner_backend: A[
         Optional[str],
         Arg(
-            help="Choose the runner backend for MoE in speculative decoding.",
+            help="Choose the runner backend for MoE in speculative decoding. The packed "
+            "expert-scale selector flashinfer_sm12x_nvfp4_penny is accepted here and "
+            "refused when the launch resolves: packing is the target model's selection, "
+            "and a draft asked to pack it would fall through to another runner.",
             choices=MOE_RUNNER_BACKEND_CHOICES,
             resolvable=True,
         ),
@@ -3905,6 +3909,7 @@ class ServerArgs:
         # Reject an explicitly enabled but incompatible hardware runtime before
         # model path resolution, downloads, or the dummy-model short circuit.
         self._handle_hardware_runtime_validation()
+        self._reject_draft_selection_that_cannot_pack()
         if cfg.model_path.lower() in ["none", "dummy"]:
             return
 
@@ -7386,6 +7391,28 @@ class ServerArgs:
 
         run_post_process_pass(self, _tp_lm_head_all_to_all_default)
         run_post_process_pass(self, _dp_lm_head_validation)
+
+    def _reject_draft_selection_that_cannot_pack(self) -> None:
+        """Refuse a draft asked to pack, whichever way the name arrived.
+
+        Packed expert block scales are the target model's NVFP4 experts, so a packed
+        ``--speculative-moe-runner-backend`` would pass the target's own rules, find no
+        packed weights, and fall through to another runner with a packed-looking config.
+        The one scale rule argument resolution makes, asked of the value the caller gave --
+        argparse and kwargs are offered the same choice list -- and asked before the
+        model-dependent part of the pipeline, so a launch built from arguments is answered
+        like one typed at a shell, and before the draft's own default is derived below.
+        Everything else the packed selector asks (a TP1 target, an NVFP4 checkpoint, one
+        canonical scratch that no second holder is waiting for) belongs to the loader
+        preflight, which knows the checkpoint and the topology the model actually has.
+        """
+        from sglang.srt.layers.moe.moe_runner.sm12x_csf import draft_selector_rejection
+
+        cfg = resolving_view(self)
+        if (
+            rejection := draft_selector_rejection(cfg.speculative_moe_runner_backend)
+        ) is not None:
+            raise ValueError(rejection)
 
     def _handle_moe_kernel_config(self):
         # The quantization-driven runner resolutions moved to the pipeline

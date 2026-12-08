@@ -2226,47 +2226,77 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         return get_moe_runner_backend().is_flashinfer_cutedsl()
 
     @property
-    def enable_flashinfer_sm12x_nvfp4_moe(self) -> bool:
-        """Whether *this* layer was built on the SM12x NVFP4 runner.
+    def _resolved_moe_runner_backend(self):
+        """The backend ``create_moe_runner`` resolved for *this* layer.
 
-        Read from the backend ``create_moe_runner`` resolved for this layer, not
-        from the ambient selection. Adaptive NEXTN registers extra target graph
+        Not the ambient selection: adaptive NEXTN registers extra target graph
         states inside the draft MoE backend context (eagle_worker_v2's
         init_cuda_graphs -> adaptive_controller.init_states), and those states
-        capture *target* forwards: there the ambient backend is the draft's BF16
-        choice while this layer's weights, scales and runner are the target's.
-        Routing on the ambient value would hand the CUTLASS branch weights it was
-        never repacked into and a w13_blockscale_swizzled this path leaves unset.
+        capture *target* forwards -- there the ambient backend is the draft's
+        BF16 choice while this layer's weights, scales and runner are the
+        target's.  Routing on the ambient value would hand the CUTLASS branch
+        weights it was never repacked into and a w13_blockscale_swizzled this
+        path leaves unset.
         """
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is None:
             from sglang.srt.layers.moe import get_moe_runner_backend
 
             backend = get_moe_runner_backend()
-        return backend.is_flashinfer_sm12x_nvfp4()
+        return backend
+
+    @property
+    def enable_flashinfer_sm12x_nvfp4_moe(self) -> bool:
+        """Whether *this* layer was built on the SM12x NVFP4 runner.
+
+        The whole kernel family: both ``flashinfer_sm12x_nvfp4`` and the Penny
+        selector reach the same repack, the same view and the same runner.
+        """
+        return self._resolved_moe_runner_backend.is_flashinfer_sm12x_nvfp4()
+
+    @property
+    def enable_flashinfer_sm12x_nvfp4_penny_moe(self) -> bool:
+        """Whether this launch selected the packed expert block scales.
+
+        The one behaviour the two selectors of the family split on, and the whole of what
+        ``flashinfer_sm12x_nvfp4_penny`` asks for.  Read from the resolved selection at the
+        moment the layer is processed -- the source every sibling ``enable_*`` property here
+        uses -- rather than from a value remembered on whichever config object happened to
+        be built first, which would make the answer depend on construction order.  The
+        family predicate above keeps reading the backend ``create_moe_runner`` resolved
+        because adaptive NEXTN registers target graph states inside the draft's backend
+        context; that is a capture-time concern, and packing is decided at load time, where
+        the ambient selection is this layer's own.
+
+        What a layer's weights can hold is answered where it was always answered: a mixed
+        checkpoint's FP8 experts are built on a method class without this property, and
+        ``create_moe_runner`` refuses this kernel for a quantization it cannot read.
+        """
+        return get_moe_runner_backend().is_flashinfer_sm12x_nvfp4_penny()
 
     def rejects_weight_update(self, layer: torch.nn.Module, op: str) -> Optional[str]:
         """Why no hot weight mutation may run while this layer's scales are packed.
 
-        :envvar:`SGLANG_SM12X_COMPRESSED_EXPERT_SCALES` is a startup-only mode: the
-        container is built from one checkpoint's prepared bytes, the layer's registered
-        scale parameters are placeholders for it, and the canonical scratch is derived
-        storage.  There is no in-place update that could keep the three consistent --
-        not the disk reload (filtered or not), not the tensor/distributed forms, not the
-        checkpoint-engine IPC path -- so every one of them is refused here, before a
-        tensor is written, a worker is constructed, a collective is issued or
-        ``model_config.model_path`` moves.  A restart with the flag off restores the
-        original reload behaviour.
+        The packed selector is a startup-only choice: the container is built from
+        one checkpoint's prepared bytes, the layer's registered scale parameters
+        are placeholders for it, and the canonical scratch is derived storage.
+        There is no in-place update that could keep the three consistent --
+        not the disk reload (filtered or not), not the tensor/distributed forms,
+        not the checkpoint-engine IPC path -- so every one of them is refused
+        here, before a tensor is written, a worker is constructed, a collective is
+        issued or ``model_config.model_path`` moves.  A restart on the prepared
+        selector restores the original reload behaviour.
         """
         if not getattr(layer, "_sm12x_nvfp4_scales_packed", False):
             return None
         return (
             f"{op} cannot run on a MoE layer whose expert block scales are packed "
-            "(SGLANG_SM12X_COMPRESSED_EXPERT_SCALES=1): the layer's registered "
+            "(moe_runner_backend=flashinfer_sm12x_nvfp4_penny): the layer's registered "
             "w13_weight_scale / w2_weight_scale are placeholders for a container built "
             "at load time, so no update could keep the container, the canonical scale "
-            "scratch and the parameters consistent. Restart with the flag unset (or "
-            "--moe-runner-backend flashinfer_cutlass) to update weights online."
+            "scratch and the parameters consistent. Restart with --moe-runner-backend "
+            "flashinfer_sm12x_nvfp4 (the prepared scales of the same kernel) or "
+            "flashinfer_cutlass to update weights online."
         )
 
     def rejects_filtered_weight_update(
@@ -2917,16 +2947,17 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         hidden_size, intermediate_size = w13.shape[2] * 2, w2.shape[2] * 2
         # Asked first, before the runner is built, before prepare_weights reorders the
         # weights, before the pack allocates anything and before a single scale parameter
-        # is given up: an operator who named the flag on a launch that cannot hold it gets
-        # an exception here rather than a silently stock model. A layer the packer itself
-        # declines as not worth packing is the other answer, and it is a log line.
+        # is given up: an operator who named the packed selector on a launch that cannot
+        # hold it gets an exception here rather than a silently stock model. A layer the
+        # packer itself declines as not worth packing is the other answer, and it is a log
+        # line.
         requested, refusal = self._sm12x_compression_requested(
             layer, config, hidden_size, intermediate_size
         )
         if refusal is not None:
             raise ValueError(
-                "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES cannot serve this layer: "
-                + refusal
+                "moe_runner_backend=flashinfer_sm12x_nvfp4_penny cannot serve this "
+                "layer: " + refusal
             )
         # The view carries one GEMM1 weight global scale, so a checkpoint that
         # really does split the gate and up halves cannot be represented here at
@@ -2983,7 +3014,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             self._release_sm12x_scale_parameters(layer, quant_info.experts.scales)
         elif declined is not None:
             logger.warning(
-                "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES left this layer uncompressed: %s",
+                "flashinfer_sm12x_nvfp4_penny left this layer uncompressed: %s",
                 declined,
             )
 
@@ -2996,13 +3027,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
     ) -> tuple:
         """Whether this layer should pack its expert scales, and why not.
 
-        One default-off environment variable, read once at startup, selects the
-        container for every ModelOpt NVFP4 SM120 layer of a TP1 launch.  The
-        incompatibilities are refused loudly *before* anything is allocated or
-        mutated: an operator who asked for packed scales on a launch that cannot hold
-        them gets an exception at startup rather than a silently stock model -- except
-        for a layer the packer itself declines as not profitable, which stays stock and
-        says so, exactly as the per-matrix raw fallback does one level down.
+        One startup selector -- ``--moe-runner-backend flashinfer_sm12x_nvfp4_penny``, read
+        from the backend this layer resolved to -- selects the container for every ModelOpt
+        NVFP4 SM120 layer of a TP1 launch.  The incompatibilities are refused loudly
+        *before* anything is allocated or mutated: an operator who asked for packed scales on
+        a launch that cannot hold them gets an exception at startup rather than a silently
+        stock model -- except for a layer the packer itself declines as not profitable, which
+        stays stock and says so, exactly as the per-matrix raw fallback does one level down.
         """
         from sglang.srt.layers.moe.moe_runner.sm12x_csf import (
             CompressionRequest,
@@ -3013,7 +3044,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         from sglang.srt.layers.moe.utils import get_moe_a2a_backend
         from sglang.srt.runtime_context import get_server_args
 
-        if not envs.SGLANG_SM12X_COMPRESSED_EXPERT_SCALES.get():
+        if not self.enable_flashinfer_sm12x_nvfp4_penny_moe:
             return False, None
         # The installed package first: the stock runner takes this view key, ignores it and
         # launches against the shared scratch, so a build without the mailbox would serve
@@ -3104,11 +3135,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         self._moe_runner_backend = moe_runner_backend
 
-        # The opt-in is not re-checked here.  A launch whose *target* resolved to another
-        # backend is refused by ModelRunner._reject_unservable_compressed_scales, the one
-        # place that knows which runner is the target and that the maintained FR-Spec draft
-        # is exempt; packing below reads this attribute, so a draft that resolved to
-        # CUTLASS takes the incumbent path and packs nothing, which is what that launch wants.
+        # The scale format is not re-checked here.  A launch whose *target* resolved to
+        # another backend is refused by ModelRunner._reject_unservable_compressed_scales,
+        # the one place that knows which runner is the target and that the maintained
+        # FR-Spec draft is exempt; packing below reads this attribute, so a draft that
+        # resolved to CUTLASS takes the incumbent path and packs nothing, which is what
+        # that launch wants -- and the packed target's own answer travels with the selector
+        # it resolved to, not with a process-wide variable.
         if moe_runner_backend.is_flashinfer_cutedsl():
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl  # noqa: F401 – triggers @register_fused_func
 
@@ -3142,7 +3175,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
             if reason is not None:
                 raise ValueError(
-                    f"moe_runner_backend=flashinfer_sm12x_nvfp4 cannot run this "
+                    f"moe_runner_backend={moe_runner_backend.value} cannot run this "
                     f"layer: {reason}. Use --moe-runner-backend flashinfer_cutlass."
                 )
 

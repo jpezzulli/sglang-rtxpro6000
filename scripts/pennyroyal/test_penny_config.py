@@ -20,6 +20,8 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+
+import yaml
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1944,6 +1946,49 @@ class ContainerPlanTests(FixtureMixin):
         # next-dflash2 profile's draft; the 27b command above still overrides
         # everything it saves.
         self.assertIn("/models/incoai-Qwen3.8-Flash-Next-DFlash2", run.stdout)
+
+    def test_compose_asks_an_image_to_prove_it_carries_the_selector(self):
+        # An image only runs the launch code it was built with, so a bare `docker compose
+        # up` that names an expert-scale selector has no newer file in a position to
+        # object: the request has to travel on the command itself. The marker is what an
+        # image without the selector refuses and an image with it consumes, and a launch
+        # that named no selector gets the command line it always got.
+        compose = compose_command()
+        if compose is None:
+            self.skipTest("docker compose CLI not installed on this host")
+
+        def rendered(**extra):
+            run = subprocess.run(
+                compose + ["-f", str(ROOT / pc.COMPOSE_RELPATH), "config"],
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=str(ROOT),
+                env={
+                    **{
+                        key: value
+                        for key, value in os.environ.items()
+                        if key not in LAUNCH_ENV_KEYS
+                    },
+                    "HOST_MODELS_ROOT": str(self.host_root),
+                    "HOST_CACHE_BASE": str(self.host_root),
+                    "HOST_NIXL_STORAGE_BASE": str(self.host_root),
+                    "TARGET_MODEL": "/models/penny-model",
+                    **extra,
+                },
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return yaml.safe_load(run.stdout)["services"]["pennyroyal"]["command"]
+
+        self.assertEqual(rendered(), ["next"])
+        # The documented default of the passthrough line: an empty value is no selection.
+        self.assertEqual(rendered(PENNY_MOE_RUNNER_BACKEND=""), ["next"])
+        self.assertEqual(rendered(PENNYROYAL_PROFILE="next-plain"), ["next-plain"])
+        for selector in ("flashinfer_sm12x_nvfp4", "flashinfer_sm12x_nvfp4_penny"):
+            self.assertEqual(
+                rendered(PENNY_MOE_RUNNER_BACKEND=selector),
+                ["next", "--moe-scale-selector"],
+            )
 
     def test_models_root_needs_readability_not_writability(self):
         readonly_root = self.base / "readonly models"

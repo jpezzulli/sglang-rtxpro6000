@@ -23,6 +23,18 @@ TARGET_MODEL="/models/RadixArk-Qwen3.8-Flash-Next-NVFP4"
 # Host-RAM HiCache tier in decimal GB (SGLang sizes the pool at GB * 1e9).
 HICACHE_SIZE_GB=32
 # TP1 is the qualified topology; TP_SIZE=2 also needs run.sh --gpu 0,1.
+# This launcher runs the alternate (Fast Startup) CUTLASS target and names no MoE runner,
+# so it has no expert-scale selection to carry: packed scales belong to the FR-Spec
+# launchers and their SM12x target. A packed request is refused here rather than walked
+# past, and an ordinary launch of this profile is the launch it has always been.
+case "${PENNY_MOE_RUNNER_BACKEND:-}" in
+  flashinfer_sm12x_nvfp4_penny)
+    echo "PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny asks this launcher to pack" >&2
+    echo "expert block scales, and it runs no SM12x target to pack: it resolves the CUTLASS" >&2
+    echo "runner. Use the FR-Spec launcher (serve-flash-next-frspec.sh, or its mounted" >&2
+    echo "start-flash-next-frspec.sh) to pack expert block scales." >&2
+    exit 1 ;;
+esac
 TP_SIZE=1
 # RAM keeps the original checkpoint and PLE path; nvme needs the prepared
 # snapshot plus run.sh --nvme-ple (see tools/ple_nvme/README.md).

@@ -167,14 +167,26 @@ if [[ -n "${SERVED_MODEL_NAME:-}" ]]; then
   docker_args+=(-e "SERVED_MODEL_NAME=$SERVED_MODEL_NAME")
 fi
 
-# Forward the packed-scale opt-in the same way, and only when the caller exported it: the
-# startup script's own ${SGLANG_SM12X_COMPRESSED_EXPERT_SCALES:-0} stays the answer for an
-# ordinary launch, so the default image run is unchanged, and an exported 1 (or a saved one
-# in docker/pennyroyal/.env.example, which compose reads) reaches the container. Later -e
-# pairs win in docker, so a value set here still overrides the startup file's default --
-# which is the precedence the allocator handoff above relies on.
-if [[ -n "${SGLANG_SM12X_COMPRESSED_EXPERT_SCALES:-}" ]]; then
-  docker_args+=(-e "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES=$SGLANG_SM12X_COMPRESSED_EXPERT_SCALES")
+# Forward the expert-scale selector, and only when the caller exported it: an ordinary
+# launch stays exactly the command it was. The generated launch already carries the keys the
+# configurator resolved -- the saved file over the caller's shell, a saved blank included,
+# which is a decision to say nothing -- and docker keeps the last -e, so a second copy from
+# this shell would outrank the saved configuration it is subordinate to. What the argument
+# list does not already name is forwarded raw, which is how a manual run.sh (no configurator,
+# no saved file) still carries the export.
+penny_scale_resolved=""
+# Item by item, not across the joined list: one argument's *value* can mention a key -- a
+# serving alias like SERVED_MODEL_NAME='hello PENNY_MOE_RUNNER_BACKEND=world' is one -- and
+# it must not be mistaken for the configurator having resolved that key, which would drop
+# the selector out of the launch.
+for penny_scale_argument in ${docker_args[@]+"${docker_args[@]}"}; do
+  if [[ "$penny_scale_argument" == PENNY_MOE_RUNNER_BACKEND=* ]]; then
+    penny_scale_resolved=1
+    break
+  fi
+done
+if [[ -n "${PENNY_MOE_RUNNER_BACKEND:-}" && -z "$penny_scale_resolved" ]]; then
+  docker_args+=(-e "PENNY_MOE_RUNNER_BACKEND=$PENNY_MOE_RUNNER_BACKEND")
 fi
 
 # Mount the script's directory, not the file, and keep every custom location
