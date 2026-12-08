@@ -170,7 +170,10 @@ fi
 export SGLANG_NUMA_BIND_V2=false SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
 export SGLANG_MAMBA_CONV_DTYPE="$MAMBA_CONV_DTYPE"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
-export TOKENIZERS_PARALLELISM=false
+# Unset keeps the qualified false; an explicit TOKENIZERS_PARALLELISM=true opts
+# into tokenizers' rayon pool, which is what SGLANG_PARALLEL_PROMPT_ENCODE needs
+# to encode a long chat prompt in parallel instead of serially.
+export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
 
 # TP selects a topology, it never grants GPUs: refuse to launch when the
 # requested ranks (plus a dedicated cuda:N preprocessor) exceed what is

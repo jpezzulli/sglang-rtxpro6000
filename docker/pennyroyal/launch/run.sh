@@ -38,8 +38,8 @@
 #
 # Optional recipe knobs (PENNY_HICACHE_SIZE_GB, TP_SIZE, PENNY_PLE_BACKEND,
 # PENNY_REASONING_EFFORT, MAX_TOTAL_TOKENS, ...) are read by the startup script
-# from the container environment. This example forwards only PYTORCH_CUDA_ALLOC_CONF
-# and SERVED_MODEL_NAME below (and only when the caller exports them), the first
+# from the container environment. This example forwards only PYTORCH_CUDA_ALLOC_CONF,
+# SERVED_MODEL_NAME and TOKENIZERS_PARALLELISM below (and only when the caller exports them), the first
 # under a private handoff name so it
 # cannot leak into other container profiles; a WSL2 or any host can request
 # expandable_segments:False without editing the startup file, and an unset or empty
@@ -165,6 +165,15 @@ fi
 # the default launch is byte-for-byte the unchanged pennyroyal name.
 if [[ -n "${SERVED_MODEL_NAME:-}" ]]; then
   docker_args+=(-e "SERVED_MODEL_NAME=$SERVED_MODEL_NAME")
+fi
+
+# Forward an explicit tokenizer-parallelism opt-in the same way: one -e pair, and
+# only when the caller exported it, so an ordinary launch is unchanged and an
+# unset value keeps the startup files' qualified false. This is the knob the
+# long-chat parallel prompt encoder needs (tokenizers' rayon pool), and the host
+# boundary is where a container operator sets it without editing the mounted file.
+if [[ -n "${TOKENIZERS_PARALLELISM:-}" ]]; then
+  docker_args+=(-e "TOKENIZERS_PARALLELISM=$TOKENIZERS_PARALLELISM")
 fi
 
 # Mount the script's directory, not the file, and keep every custom location

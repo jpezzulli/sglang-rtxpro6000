@@ -17,6 +17,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import yaml
+
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
@@ -56,6 +58,7 @@ CONTROLLED = (
     "PENNY_MM_PREPROCESS_CACHE_SIZE_MB",
     "SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR",
     "FLASHINFER_GDN_FP16_ACCUM_MMA",
+    "TOKENIZERS_PARALLELISM",
     "PENNY_MTP_POLICY",
     "SERVED_MODEL_NAME",
     "QWEN_J_WIDE_FP8LIN",
@@ -273,6 +276,99 @@ def test_next_profiles_default_the_accepted_gdn_mode(tmp_path):
         )
         assert result.returncode == 0, (startup, result.stderr)
         assert opted_out["namespace"] == server_env["namespace"], startup
+
+
+def test_tokenizer_parallelism_stays_off_unless_the_operator_asks(tmp_path):
+    # The maintained Flash-Next FR-Spec recipe keeps the qualified false, so every
+    # qualified launch stays exactly what it was, and an operator's explicit choice
+    # reaches the server process on every route that decides it for itself: the
+    # native recipe, the operator's mounted startup file and the image's built-in
+    # profile. An explicit false survives (the parallel encoder stays off) and so
+    # does an explicit true, which is what lets the existing long-chat encoder
+    # actually run on the rayon pool.
+    config = prepared_config(tmp_path, "start-flash-next-frspec.sh")
+    for setting, expected in (
+        (None, "false"),  # unset: the qualified default
+        ("false", "false"),
+        ("true", "true"),
+    ):
+        env = qualified_env(
+            tmp_path,
+            **({} if setting is None else {"TOKENIZERS_PARALLELISM": setting}),
+        )
+        for label, path, kwargs in (
+            (
+                "native",
+                RECIPES / "serve-flash-next-frspec.sh",
+                {"through_entrypoint": False},
+            ),
+            ("mounted", config / "start-flash-next-frspec.sh", {}),
+            ("built-in", None, {"profile": "next"}),
+        ):
+            result, _, server_env, _ = launch(tmp_path, path, env=env, **kwargs)
+            assert result.returncode == 0, (label, setting, result.stderr)
+            assert server_env["tokenizers_parallelism"] == expected, (
+                label,
+                setting,
+                server_env,
+            )
+    # Deprecated profiles take no new tuning: they keep forcing the variable false,
+    # an explicit opt-in included, so their launches are unchanged. 27B is checked
+    # in the launched process's own environment; the rest are read from the files an
+    # operator edits, which is the same guarantee the FR-Spec route gives by launching.
+    for name in ("serve-flash-next.sh", "start-flash-next.sh"):
+        root = RECIPES if name.startswith("serve") else CONFIGS
+        assert (
+            "export TOKENIZERS_PARALLELISM=false\n" in (root / name).read_text()
+        ), name
+    for startup, recipe in (
+        ("start-flash-next-dflash2.sh", RECIPES / "serve-flash-next-dflash2.sh"),
+    ):
+        for path in (prepared_config(tmp_path, startup) / startup, recipe):
+            assert "export TOKENIZERS_PARALLELISM=false\n" in path.read_text(), path
+    result, _, server_env, _ = launch(
+        tmp_path,
+        prepared_config(tmp_path, "start-27b-dflash2.sh") / "start-27b-dflash2.sh",
+        env=qualified_env(tmp_path, TOKENIZERS_PARALLELISM="true"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert server_env["tokenizers_parallelism"] == "false", server_env
+    assert (
+        "export TOKENIZERS_PARALLELISM=false\n"
+        in (RECIPES / "serve-qwen38-27b-dflash2.sh").read_text()
+    )
+
+
+def test_the_host_boundary_forwards_the_tokenizer_opt_in(tmp_path):
+    # The opt-in has to cross the host boundary or a container operator cannot set
+    # it: run.sh carries one -e pair when the caller exports the variable, and adds
+    # nothing when it does not, so an ordinary launch stays byte-for-byte what it
+    # was and the startup file's qualified false stands. Compose maps the same
+    # variable the way its other runtime knobs are mapped, and the documented
+    # default in the example file is false.
+    models, cache, nixl = host_dirs(tmp_path)
+    common = ("--models", str(models), "--cache", str(cache), "--nixl-root", str(nixl))
+
+    def forwarded(**env):
+        result, argv = run_launcher(tmp_path, *common, env=env)
+        assert result.returncode == 0, (env, result.stderr)
+        return [
+            item
+            for item in values_after(argv, "-e")
+            if item.startswith("TOKENIZERS_PARALLELISM")
+        ]
+
+    assert forwarded() == []
+    assert forwarded(TOKENIZERS_PARALLELISM="false") == ["TOKENIZERS_PARALLELISM=false"]
+    assert forwarded(TOKENIZERS_PARALLELISM="true") == ["TOKENIZERS_PARALLELISM=true"]
+
+    container = REPO / "docker" / "pennyroyal"
+    compose = yaml.safe_load((container / "compose.yaml").read_text())
+    environment = compose["services"]["pennyroyal"]["environment"]
+    assert environment["TOKENIZERS_PARALLELISM"] == "${TOKENIZERS_PARALLELISM:-false}"
+    assert (
+        "\n#TOKENIZERS_PARALLELISM=false\n" in (container / ".env.example").read_text()
+    )
 
 
 def _runner_values(argv: list[str]) -> list[str]:
@@ -652,6 +748,7 @@ def image_root(tmp_path: Path) -> tuple[Path, Path, Path]:
         'printf "wide_lmhead=%s\\n" "${QWEN_I_WIDE_LMHEAD:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "mqa_grp=%s\\n" "${QWEN_A_MQA_DEC_GRP:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "alloc_conf=%s\\n" "${PYTORCH_CUDA_ALLOC_CONF:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "tokenizers_parallelism=%s\\n" "${TOKENIZERS_PARALLELISM:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "alloc_alias=%s\\n" "${PYTORCH_ALLOC_CONF:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
     )
     sglang.chmod(0o755)
