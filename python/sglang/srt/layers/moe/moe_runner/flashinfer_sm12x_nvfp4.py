@@ -455,10 +455,11 @@ class Sm12xNvfp4Experts:
                 param.data.view(tensor.shape).copy_(tensor)
                 swizzled[key] = param.data.view(tensor.shape)
         else:
-            # The packed layer publishes the process's canonical scale scratch as its
-            # scale view: the monolithic launch never reads it (the kernel decodes from
-            # the container) and the modular chain reads it after rewriting it, so the
-            # layer itself holds nothing but the container.
+            # The packed layer publishes its scale view: either the process's canonical
+            # scale scratch, which the modular chain rewrites and reads, or the stand-in a
+            # load that needed the scratch only to verify the container gave back.  Either
+            # way the monolithic launch decodes from the container and never reads these
+            # bytes, and the layer itself holds nothing but the container.
             swizzled = {
                 "w1_scale": self.scales.views[True],
                 "w2_scale": self.scales.views[False],
@@ -538,6 +539,14 @@ class Sm12xNvfp4Experts:
         # packed layer that did not round-trip here would otherwise serve a different
         # model than the one that was loaded, silently.
         scales.expand_into(verify_against=(w13_sf, w2_sf))
+        if not _scale_scratch_is_needed(self.runner, geometry):
+            # The covered route: the packed decode launch and both modular staging
+            # producers read the container, and no dispatch this runner can reach lands on
+            # an operator that reads expanded scales, so the byte-exact check above was the
+            # scratch's last reader.  Give it up: the layer publishes a 16-byte stand-in as
+            # its prepared views and the end of the weight load returns the whole
+            # allocation, before the KV pool is sized.
+            scales.release_scratch()
         self.scales = scales
         logger.info(
             "flashinfer_sm12x_nvfp4 packed this layer's expert block scales: %s",
@@ -628,6 +637,25 @@ class Sm12xNvfp4Experts:
         ):
             inputs = self.runner.pack_inputs(act, self.pack)
             return self.runner.forward(inputs, tactic=-1)
+
+
+def _scale_scratch_is_needed(runner, geometry: ScaleGeometry) -> bool:
+    """Whether a launch of ``runner`` could still ask a packed layer to expand its scales.
+
+    The packaged runner answers for its own dispatch policy -- a forced modular chain may
+    land on either swap-AB producer, and an FC1 tile the staging refuses may only be fed by
+    an expansion -- because the tile pair a forward uses is the runner's arithmetic, not this
+    file's.  A package that cannot answer keeps the scratch, which is what the mode did
+    before the question was asked: correct, resident, and one log line short of the release.
+    """
+    always = getattr(runner, "_packed_modular_always", None)
+    if always is None:
+        logger.debug(
+            "the installed FlashInfer cannot answer whether its modular chain always stages "
+            "the container, so this layer keeps the canonical scale scratch resident"
+        )
+        return True
+    return not always(geometry.hidden_size)
 
 
 def _activation_config(api: dict, runner_config: MoeRunnerConfig):

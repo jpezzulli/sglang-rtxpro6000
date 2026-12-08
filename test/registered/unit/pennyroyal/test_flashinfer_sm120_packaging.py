@@ -67,10 +67,12 @@ COMPAT_ACCEPTED_SHA256 = (
 )
 COMPAT_COMMIT = "c84ae2ff261d08bb212f5d72867185876d9d71e7"
 # The packed SM12x expert block scales (config 28 of the sm12x_csf experiment),
-# and the modular-prefill producer staging that decodes the same container (message 2).
+# the modular-prefill producer staging that decodes the same container (message 2), and
+# the stand-in prepared-scale bindings that make the scratch startup-only (message 3).
 CSF = "patches/sm12x-csf-source.patch"
 CSF_COMMIT = "5b43debbe2819b80851f1ba308ddb27d41e292a4"
 CSF_MODULAR_COMMIT = "506ca00550b2cc06f6ae99d5ff60efa44b6aa573"
+CSF_STAND_IN_COMMIT = "11edf86706bcffe9923abc8414993d23d5c4885a"
 CSF_REVISION = "19ec240100aba8b94c27df7e6f0604ceca740cc0"
 CSF_PATHS = (
     "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py",
@@ -273,7 +275,7 @@ def test_carried_mailboxes_are_the_accepted_source():
             "lineage": ["not an upstream FlashInfer change"],
         },
         CSF: {
-            "commits": [CSF_COMMIT, CSF_MODULAR_COMMIT],
+            "commits": [CSF_COMMIT, CSF_MODULAR_COMMIT, CSF_STAND_IN_COMMIT],
             "paths": list(CSF_PATHS),
             "author": "Penny <Pennyroyal@agentmail.to>",
             "root": "..",
@@ -320,8 +322,26 @@ def test_carried_mailboxes_are_the_accepted_source():
     assert (
         csf_mailbox.count("+def donor_controls(") == 1
     ), "the entry's helper must ship"
-    assert csf_mailbox.count("donor_controls(dev, E, blob, desc, capture)") == 1
+    # Counted over the added lines only, because a later hunk shows that one call as
+    # context: the entry point binds its launch controls through the helper exactly once.
+    csf_added = "\n".join(
+        line[1:]
+        for line in csf_mailbox.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    )
+    assert csf_added.count("donor_controls(dev, E, blob, desc, capture)") == 1
     assert "+def _csf_raw(" in csf_mailbox, "the raw/encoded source choice must ship"
+    # The third message's own rules: the coverage test (which cannot be the whole answer),
+    # the licence that stands in for it, and the load-time dispatch question that lets the
+    # scratch go.
+    assert "+def _csf_covers_scales(" in csf_mailbox, "the coverage rule must ship"
+    assert "csf_verified" in csf_added, "the stand-in licence must ship"
+    assert (
+        "+    def _packed_modular_always(" in csf_mailbox
+    ), "the load-time coverage question must ship"
+    assert (
+        csf_mailbox.count("+        if cutlass.const_expr(self.packed):") >= 2
+    ), "both staging producers must skip their scale TMA"
     csf_files = {spec["path"]: spec for spec in csf_entry["files"]}
     assert (
         csf_files[CSF_PATHS[0]]["stock_sha256"] == CSF_STOCK_MOE_SHA

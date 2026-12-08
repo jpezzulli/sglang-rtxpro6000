@@ -26,8 +26,12 @@ esac
 # target MoE keeps each Flash-Next layer's E4M3 expert block scales in a 4-bit
 # range-plus-literal container -- tile-ordered gate and up beside a physically ordered
 # down -- which the decode kernel decodes in place, so no layer holds its scales twice.
-# The modular prefill chain still reads prepared tensors, so one canonical scratch, sized
-# and budgeted before the KV pool is profiled, is rewritten per layer before its launch.
+# The modular prefill chain reads prepared scales only where its own producers cannot stage
+# the container, and every launch of the qualified TP1 policy stages it in the kernel: the
+# canonical scratch the packed bytes are verified against is therefore sized and reported
+# during the weight load and handed back before the KV pool is profiled. A launch that
+# forces the native chain (explicit PDL, or a clamped SwiGLU) could still reach a dispatch
+# that expands, and keeps that scratch resident instead.
 # The representation changes; the numbers do not: a packed layer's staged scale tiles and
 # expanded bytes are the incumbent bytes, so the cache namespace names nothing new.
 # Startup-only: a launch that cannot keep one scratch consistent (TP above 1, a quantized

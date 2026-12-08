@@ -26,7 +26,11 @@ Two launch shapes, one container:
   (:class:`ScaleScratch`).  Scratch and workspace are allocated during weight postprocessing --
   so before automatic KV sizing, with their whole footprint reported -- and the expansion
   allocates nothing and reads no device value, which makes it legal eagerly, under CUDA stream
-  capture, and on graph replay.
+  capture, and on graph replay.  Where the packaged staging producers cover every dispatch the
+  launch can reach (``SM12xNvfp4Runner._packed_modular_always``), nothing after the load reads
+  that scratch, the layer publishes a 16-byte stand-in as its prepared views instead, and the end
+  of the weight load returns the whole allocation -- see
+  :meth:`Sm12xCompressedScales.release_scratch`.
 
 Container, per ``(expert, matrix)`` (``matrix`` = one projection's prepared swizzled scale
 slab, encoded independently; the experiment's README carries the derivations):
@@ -418,8 +422,11 @@ def launch_rejection_reason(request: CompressionRequest) -> Optional[str]:
 
 
 # --- what the installed FlashInfer must be able to do ---------------------------------
-#: The three keyword-only additions the packed launch makes to the donor's entry point.
-PACKED_LAUNCH_KEYWORDS = ("csf", "blob", "desc", "capture", "parts")
+#: The keyword-only additions the packed launch makes to the donor's entry point -- the
+#: container, its descriptor, the mask the container's stored orders were verified against
+#: (which is what licenses a stand-in prepared-scale binding), the staged-byte dump and the
+#: launched parts.
+PACKED_LAUNCH_KEYWORDS = ("csf", "blob", "desc", "csf_verified", "capture", "parts")
 
 #: The container additions the modular prefill entries make, so a packed layer can tell
 #: at load time whether its prefill expands or stages in the kernel.
@@ -690,9 +697,32 @@ class Sm12xCompressedScales:
         self.regions = regions
         self.stats = stats
         self.scratch = scratch
+        #: The launch mask whose stored-order pairing :meth:`dispatch_check` proved, or 0.
+        #: Attached by :meth:`arguments` as the stand-in licence, on the host, per launch.
+        self.verified_launch = 0
         #: The canonical views this layer publishes as its ``w1_scale``/``w2_scale``,
         #: keyed by projection (``True`` is w13) rather than by tuple position.
         self.views = dict(zip((True, False), scratch.views(geom)))
+
+    def release_scratch(self) -> None:
+        """Give up the expansion scratch, which this load needed only at startup.
+
+        Publishing the canonical regions is what makes the scratch outlive the load, so
+        this swaps the two views for :func:`scale_placeholder` -- the 16 bytes a packed
+        launch binds and never reads -- and drops this container's reference.  When every
+        packed layer of a load has done the same, :func:`scale_scratch_owner` returns the
+        whole allocation (canonical region, workspace and table) to the device, before the
+        KV pool is sized.  The layer can no longer serve a modular dispatch that the
+        packaged staging producers do not cover, so the caller has to have asked the runner
+        whether one is reachable (``_packed_modular_always``) and heard no.  The stand-in is
+        licensed to a launch by :meth:`arguments`, which attaches the proof for the mask this
+        container verified its stored orders against and for no other -- so an
+        order-incompatible mask is refused the placeholder rather than reading past it.
+        """
+        scratch, self.scratch = self.scratch, None
+        self.views = dict.fromkeys((True, False), scale_placeholder(self.blob.device))
+        if scratch is not None:
+            scratch.holders -= 1
 
     # -- packing ----------------------------------------------------------------------
     @classmethod
@@ -949,7 +979,9 @@ class Sm12xCompressedScales:
         bytes as if they were scales.  Config 28 stores gate and up in tile order and the down
         projection physically, so every projection this mask enables matches what the packer
         wrote; that pairing is the kernel's own correctness precondition, so it is asserted here,
-        on the host, before any launch.
+        on the host, before any launch -- and a passed check is *remembered* as the mask this
+        container may be launched descriptor-only against (see :meth:`arguments`), because the
+        launch itself cannot look at the descriptor without a device read.
         """
         flags = self.desc.view(self.geom.experts, 3, DESC_WORDS)[:, :, 4].cpu().numpy()
         want = {
@@ -964,12 +996,29 @@ class Sm12xCompressedScales:
                     f"mask {launch} decodes projection {kind} as format {expected} or raw, but "
                     f"the container stores {seen}"
                 )
+        self.verified_launch = launch
         return None
 
     # -- kernel arguments -------------------------------------------------------------
     def arguments(self, launch: int = CSF_LAUNCH) -> tuple:
-        """The ``(mask, blob, descriptor)`` tail of the packaged launch call."""
-        return (launch, self.blob, self.desc)
+        """The ``(mask, blob, descriptor)`` tail of the packaged launch call.
+
+        Three items -- the protocol the packaged runner has always consumed -- for every
+        caller that still holds its prepared scales: the stock launch, a full-slab modular
+        fallback and a partial mask all keep the donor's rule and are handed the real bytes,
+        and any carrier that predates the licence keeps working untouched.
+
+        A layer that released its canonical scale scratch attaches a fourth item, the mask
+        whose stored-order pairing :meth:`dispatch_check` proved, because that is the only
+        route where the prepared entries are a placeholder. The packaged launch takes it as
+        ``csf_verified`` and refuses the placeholder without it, so a mask whose bits happen
+        to cover every projection but decode the order this container did not store -- mask 7
+        against the tile-ordered bytes -- cannot read past 16 bytes it was never allowed to
+        be given.
+        """
+        if self.scratch is not None or self.verified_launch != launch:
+            return (launch, self.blob, self.desc)
+        return (launch, self.blob, self.desc, launch)
 
     # -- prefill expansion ------------------------------------------------------------
     def expand(self, w1_scale: torch.Tensor, w2_scale: torch.Tensor) -> None:
@@ -987,6 +1036,13 @@ class Sm12xCompressedScales:
         Nothing is allocated and no device value is read, so the same enqueue is legal
         eagerly, under CUDA stream capture, and on graph replay.
         """
+        if self.scratch is None:
+            raise ValueError(
+                "this layer gave its canonical scale scratch back at load, so it cannot "
+                "expand: the modular dispatch asking for scales is one the packaged "
+                "staging producers do not cover, which the load that released the scratch "
+                "promised would never be reached"
+            )
         for w13, given in ((True, w1_scale), (False, w2_scale)):
             want = self.views[w13]
             if given.data_ptr() != want.data_ptr() or tuple(given.shape) != tuple(
@@ -1154,6 +1210,11 @@ class ScaleScratch:
     tail is the code-byte table, 121 KiB, derived once.  :meth:`report` prints all three, and the
     peak of an expansion is that workspace rather than a copy of the scales, which is the point of
     chunking it.
+
+    ``holders`` counts the packed layers that still publish this region as their scale view.  A
+    load in which every layer proved that no reachable launch reads an expanded scale gets the
+    whole allocation back when its weight load ends (see :func:`scale_scratch_owner`), which is
+    what makes the footprint startup-only; one layer that kept it keeps all of it.
     """
 
     def __init__(self, geom: ScaleGeometry, device: torch.device):
@@ -1172,6 +1233,8 @@ class ScaleScratch:
         )
         cap = rows * units
         self.lut_bytes = (MAX_BASE + 1) * 256 * 2
+        #: Packed layers publishing this region as their scale view; see ``release_scratch``.
+        self.holders = 0
         self.retained_bytes = (
             self.canonical_bytes + WORKSPACE_BYTES_PER_SCALE * cap + self.lut_bytes
         )
@@ -1231,7 +1294,8 @@ class ScaleScratch:
             f"per chunk ({WORKSPACE_BYTES_PER_SCALE} B per scale byte: one int32 scan plane, one "
             "uint16 table-output plane, one gathered-literal plane, one escape plane), scale "
             f"table {self.lut_bytes} B: {self.retained_bytes} B in one allocation, retained "
-            "while the model that claimed it is loaded, shared by every compressed layer; "
+            "while a packed layer of the load that claimed it still publishes it (see "
+            "``Sm12xCompressedScales.release_scratch``), shared by every compressed layer; "
             f"each chunk's scan additionally borrows ~{w.transient_scan_bytes} B of transient "
             "CUB storage from the caching allocator (out= names the destination, not the "
             "whole footprint)"
@@ -1279,12 +1343,51 @@ def scale_scratch_owner(owner):
     one allocation, the runner's own teardown releases it, and a second runner on the same
     device and geometry -- a draft, a second model, the next load of a reloaded engine -- cannot
     quietly acquire the first one's scratch.  It would get its own, or none.
+
+    The load also ends by asking whether the scratch has to stay.  A layer that proved no launch
+    it can reach reads an expanded scale gave its reference back (see
+    :meth:`Sm12xCompressedScales.release_scratch`), so when the last reference is gone the
+    allocation is returned here -- inside the weight load, before the caller sizes the KV pool --
+    and the mode's whole footprint is startup-only.
     """
     token = _CLAIMING_OWNER.set(owner)
     try:
         yield owner
     finally:
         _CLAIMING_OWNER.reset(token)
+        release_scale_scratch(owner)
+
+
+def release_scale_scratch(owner) -> bool:
+    """Return this load's canonical scale scratch, if no packed layer of it still holds it."""
+    held = getattr(owner, SCALE_SCRATCH_ATTR, None)
+    if held is None or held.holders:
+        return False
+    delattr(owner, SCALE_SCRATCH_ATTR)
+    logger.info(
+        "SM12x compressed expert scales: released the startup-only canonical scale scratch "
+        "(%d B in one allocation); every packed layer of this load was verified against it and "
+        "no reachable dispatch reads an expanded scale",
+        held.retained_bytes,
+    )
+    return True
+
+
+#: The prepared-scale stand-in a released packed layer publishes, one per device.  It has to
+#: survive ``view(torch.uint8).reshape(-1).view(torch.int32)`` and the 16-byte alignment the
+#: launch bindings promise, and no launch reads a value out of it.
+_SCALE_STAND_IN: dict = {}
+
+
+def scale_placeholder(device: torch.device) -> torch.Tensor:
+    """The 16 E4M3 bytes a packed layer publishes in place of its prepared scale slab."""
+    key = torch.device(device)
+    held = _SCALE_STAND_IN.get(key)
+    if held is None:
+        _SCALE_STAND_IN[key] = held = torch.zeros(
+            16, dtype=torch.uint8, device=key
+        ).view(torch.float8_e4m3fn)
+    return held
 
 
 def scale_scratch(geom: ScaleGeometry, device: torch.device) -> ScaleScratch:
@@ -1316,4 +1419,5 @@ def scale_scratch(geom: ScaleGeometry, device: torch.device) -> ScaleScratch:
         raise ValueError(
             f"the canonical scale scratch is on {held.device} and cannot serve {key}"
         )
+    held.holders += 1
     return held

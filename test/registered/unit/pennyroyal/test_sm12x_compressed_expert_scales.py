@@ -395,7 +395,46 @@ def test_container_is_not_handed_to_a_mask_it_cannot_decode():
     )  # tiled gate/up, physical mask
     assert scales.dispatch_check(csf.CSF_GATE_TILE | csf.CSF_UP_TILE) is not None
     assert scales.arguments()[0] == csf.CSF_LAUNCH
-    assert scales.arguments()[1:] == (scales.blob, scales.desc)
+    assert scales.arguments() == (
+        csf.CSF_LAUNCH,
+        scales.blob,
+        scales.desc,
+    ), "a layer that kept its prepared slab speaks the three-item protocol it always spoke"
+
+
+@needs_runtime
+def test_the_stand_in_licence_needs_the_pairing_check_and_the_release():
+    """The licence is earned twice over: a proven order pairing, and a released slab.
+
+    A launch may bind 16 bytes in place of the prepared scales only for a mask whose stored
+    orders the container proved, and the packaged launch cannot work that out for itself --
+    the format nibbles live behind the descriptor on the device, and reading them back per
+    launch is what the mode exists to avoid. So :meth:`arguments` keeps its established three
+    items for every caller that still holds the slab (a carrier that predates the licence
+    cannot even tell the difference), and attaches the proven mask as a fourth only for the
+    route that gave the slab up -- and only for that exact mask, not for one whose bits
+    merely cover every projection.
+    """
+    scales = pack(*prepared(np.random.default_rng(35)))
+    assert scales.dispatch_check(7) is not None  # physical gate/up, tile-ordered bytes
+    assert scales.verified_launch == 0, "a refused check proves nothing"
+    assert len(scales.arguments()) == len(scales.arguments(7)) == 3
+    assert scales.dispatch_check(csf.CSF_LAUNCH) is None
+    assert scales.verified_launch == csf.CSF_LAUNCH
+    assert (
+        len(scales.arguments()) == 3
+    ), "the slab is resident, so there is nothing to licence"
+    scales.release_scratch()
+    assert scales.arguments() == (
+        csf.CSF_LAUNCH,
+        scales.blob,
+        scales.desc,
+        csf.CSF_LAUNCH,
+    )
+    assert len(scales.arguments(7)) == 3, "the licence is for the mask that was checked"
+    assert (
+        len(scales.arguments(csf.CSF_LAUNCH | 1 | 2)) == 3
+    ), "and it is not a subset claim: 31 also decodes everything, and was never checked"
 
 
 # --- the stock path and the refusal of hot mutation ----------------------------------
@@ -540,9 +579,10 @@ def test_the_packed_scale_staging_is_a_declared_part_of_the_flashinfer_identity(
     )
     for commit in entry["commits"]:
         assert mailbox.count(f"From {commit} ") == 1, commit
-    # The accepted sources of both messages, and only those: one diff per file per
-    # message that touches it (runners.py moves in both), and no other backend here.
-    assert mailbox.count("diff --git") == 8, mailbox
+    # The accepted sources of all three messages, and only those: one diff per file per
+    # message that touches it (runners.py moves in all three, and the modular staging and
+    # the stand-in bindings each move the five CuTe-DSL files), and no other backend here.
+    assert mailbox.count("diff --git") == 14, mailbox
     assert "fused_moe/cute_dsl/blackwell_sm12x" in mailbox
     assert "trtllm" not in mailbox and "cutlass_fused_moe" not in mailbox
 
@@ -830,6 +870,127 @@ def test_two_layers_of_one_load_share_the_scratch_and_two_loads_do_not():
 
 
 @needs_runtime
+def test_the_covered_route_gives_the_whole_scratch_back_at_the_end_of_the_load():
+    """The startup-only promise: verify byte-exactly, then hold nothing.
+
+    A layer whose launches all stage from the container publishes the 16-byte stand-in for
+    both prepared views, keeps no reference to the canonical region, and the weight load that
+    claimed the allocation returns it -- the canonical slabs, the expansion workspace and the
+    derived table, all of it, inside ``load_model`` and so before the KV pool is sized.  The
+    claim is the weakref: if the container still aliased a byte of the scratch, or the owner
+    still named it, the storage would survive and the memory profile would look exactly like
+    the one this mode exists to avoid.
+    """
+    import gc
+    import weakref
+
+    owner = _Runner()
+    w13, w2 = prepared(np.random.default_rng(31))
+    scales = pack(w13, w2, owner=owner)
+    scratch = scales.scratch
+    assert scratch.holders == 1, "one packed layer, one reference"
+    assert not csf.release_scale_scratch(owner), "a held scratch does not go"
+
+    scales.release_scratch()
+    assert scales.scratch is None
+    assert scratch.holders == 0
+    for view in scales.views.values():
+        assert view.dtype is torch.float8_e4m3fn and view.numel() == 16
+        assert view.data_ptr() % 16 == 0, "the binding the launches promise"
+    assert (
+        scales.views[True] is scales.views[False]
+    ), "one stand-in per device, not one per layer or projection"
+    assert scales.resident_bytes() == scales.blob.numel() + scales.desc.numel() + sum(
+        t.numel() * 4 for t in scales.meta.values()
+    ), "the container gained nothing by releasing"
+    assert csf.release_scale_scratch(owner) is True
+    assert not hasattr(
+        owner, csf.SCALE_SCRATCH_ATTR
+    ), "the load still owns the allocation"
+
+    storage = weakref.ref(scratch.storage)
+    expand, views = scales.expand, scales.views
+    del scratch, scales
+    gc.collect()
+    assert storage() is None, "something still holds the expansion allocation"
+    with pytest.raises(ValueError, match="released"):
+        expand(views[True], views[False])
+
+
+@needs_runtime
+def test_one_layer_that_keeps_the_expansion_keeps_the_whole_scratch():
+    """The scratch is one allocation, so a partial release keeps all of it resident.
+
+    Two packed layers of one load and one release: the layer that gave its reference back
+    publishes the stand-in, the other still reads the canonical region, and the load ends
+    holding the allocation exactly as it did before the mode could ever be startup-only.
+    """
+    owner = _Runner()
+    a = pack(*prepared(np.random.default_rng(32)), owner=owner)
+    b = pack(*prepared(np.random.default_rng(33)), owner=owner)
+    assert a.scratch is b.scratch and b.scratch.holders == 2
+    a.release_scratch()
+    assert b.scratch.holders == 1
+    assert (
+        csf.release_scale_scratch(owner) is False
+    ), "a layer still publishes the region"
+    assert getattr(owner, csf.SCALE_SCRATCH_ATTR) is b.scratch
+    assert b.views[True].data_ptr() == b.scratch.canonical_view(w13=True).data_ptr()
+    with pytest.raises(ValueError, match="canonical scale scratch"):
+        a.expand(a.views[True], a.views[False])
+
+
+@needs_runtime
+def test_the_scratch_owner_scope_is_what_returns_the_allocation():
+    """The release happens where the load ends, not on a caller's say-so.
+
+    The same ``with`` block ``ModelRunner.load_model`` uses: pack, verify, release, and the
+    exit of the scope is what gives the device its memory back -- so a load that packed a
+    layer and never got to the release still keeps the scratch it published.
+    """
+    owner, retained = _Runner(), _Runner()
+    w13, w2 = prepared(np.random.default_rng(34))
+    with csf.scale_scratch_owner(owner):
+        scales = csf.Sm12xCompressedScales.pack(
+            geom=GEOM,
+            w13_sf=w13.view(torch.uint8),
+            w2_sf=w2.view(torch.uint8),
+            device=torch.device("cpu"),
+        )
+        scales.expand_into(verify_against=(w13.view(torch.uint8), w2.view(torch.uint8)))
+        scales.release_scratch()
+        assert hasattr(owner, csf.SCALE_SCRATCH_ATTR), "released too early"
+    assert not hasattr(owner, csf.SCALE_SCRATCH_ATTR)
+    with csf.scale_scratch_owner(retained):
+        kept = csf.Sm12xCompressedScales.pack(
+            geom=GEOM,
+            w13_sf=w13.view(torch.uint8),
+            w2_sf=w2.view(torch.uint8),
+            device=torch.device("cpu"),
+        )
+        kept.expand_into(verify_against=(w13.view(torch.uint8), w2.view(torch.uint8)))
+    assert getattr(retained, csf.SCALE_SCRATCH_ATTR) is kept.scratch
+    assert torch.equal(
+        kept.views[True].view(torch.uint8), w13.view(torch.uint8)
+    ), "the incumbent path still publishes the bytes it was verified against"
+
+    # And the scope is the one the real load enters, so the release is inside the weight
+    # load -- before the scheduler gets to init_memory_pools, which is the boundary the
+    # whole 212.6 MiB has to be back by.
+    runner_source = Path(
+        REPO / "python/sglang/srt/model_executor/model_runner.py"
+    ).read_text()
+    loaded = runner_source[runner_source.index("def load_model(") :]
+    scope = loaded.index("scale_scratch_owner(self)")
+    assert scope < loaded.index("load_model_with_memory_saver(")
+    assert loaded[:scope].count("def ") == 1, "the scope is inside load_model itself"
+    scheduler = Path(REPO / "python/sglang/srt/managers/scheduler.py").read_text()
+    assert scheduler.index("self.init_tp_model_worker()") < scheduler.index(
+        "self.init_memory_pools()"
+    ), "the pool is sized after the load that released the scratch"
+
+
+@needs_runtime
 def test_the_pack_time_gate_asks_the_installed_package_first(monkeypatch):
     """The stock runner takes ``w_scale_csf`` and ignores it, so the probe is the guard.
 
@@ -1109,7 +1270,9 @@ def _group_np(blob_words, blob, dw, gb):
         # bytes, physical order, this matrix's own stored length
         at = int(dw[0]) + gb * csf.GROUP
         return blob[at : at + csf.GROUP]
-    anchor = (int(blob_words[(dw[2] >> 2) + (gb >> 4)]) >> ((gb >> 3) & 1) * 16) & 0xFFFF
+    anchor = (
+        int(blob_words[(dw[2] >> 2) + (gb >> 4)]) >> ((gb >> 3) & 1) * 16
+    ) & 0xFFFF
     ptr = int(dw[1]) + anchor + int(blob[dw[3] + gb])
     base = int(dw[4]) & 0xFF
     out = np.empty(csf.GROUP, np.uint8)
@@ -1139,7 +1302,9 @@ def _stage_np(scales, blob, blob_words, desc, expert, kind, n_block, kt, k_block
     order) exactly as the shared scale tile holds it after the decode.
     """
     stage = np.zeros(2 * csf.PHYS, np.uint8)
-    dw = [int(w) for w in desc[(expert * 3 + kind) * csf.DESC_WORDS :][: csf.DESC_WORDS]]
+    dw = [
+        int(w) for w in desc[(expert * 3 + kind) * csf.DESC_WORDS :][: csf.DESC_WORDS]
+    ]
     fmt = (dw[4] >> 8) & 0xF
     for ln in range(32):
         j = (ln >> 4) & 1
@@ -1194,14 +1359,34 @@ def test_the_modular_staging_mirrors_the_prepared_bytes_at_the_serving_geometry(
 
     for expert in range(geom.experts):
         for kind, matrix, rows, blocks, stages in (
-            (csf.KIND_GATE, host13[expert, : geom.n13], geom.intermediate_size, fc1_blocks, fc1_stages),
-            (csf.KIND_UP, host13[expert, geom.n13 :], geom.intermediate_size, fc1_blocks, fc1_stages),
+            (
+                csf.KIND_GATE,
+                host13[expert, : geom.n13],
+                geom.intermediate_size,
+                fc1_blocks,
+                fc1_stages,
+            ),
+            (
+                csf.KIND_UP,
+                host13[expert, geom.n13 :],
+                geom.intermediate_size,
+                fc1_blocks,
+                fc1_stages,
+            ),
             (csf.KIND_DOWN, host2[expert], geom.hidden_size, fc2_blocks, fc2_stages),
         ):
             for n_block in range(rows // 128):
                 for kt in range(stages):
                     stage = _stage_np(
-                        scales, blob, blob_words, desc, expert, kind, n_block, kt, blocks
+                        scales,
+                        blob,
+                        blob_words,
+                        desc,
+                        expert,
+                        kind,
+                        n_block,
+                        kt,
+                        blocks,
                     )
                     want = np.concatenate(
                         [
