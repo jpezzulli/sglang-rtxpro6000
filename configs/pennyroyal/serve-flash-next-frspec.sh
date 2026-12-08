@@ -91,10 +91,15 @@ if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
   echo "TP_SIZE must be a positive integer" >&2
   exit 1
 fi
-# Select the qualified Flash-Next execution paths (TP-aware; see the helper).
+# Select the qualified Flash-Next execution paths (TP-aware; see the helper). This
+# call site is the one the two-card report measured, so it names its profile: that
+# is what claims the TP2 SM12x runner, the four wide levers and the 0.94 fraction as
+# one set, and the plain NEXTN wrapper beside it passes nothing and keeps the policy
+# it always had.
 source "$SCRIPT_DIR/qfn-execution.sh"
-pennyroyal_select_wide_verify "$TP_SIZE"
-pennyroyal_frspec_moe_runner "$TP_SIZE"
+pennyroyal_select_wide_verify "$TP_SIZE" frspec
+pennyroyal_frspec_moe_runner "$TP_SIZE" frspec
+pennyroyal_frspec_mem_fraction "$TP_SIZE"
 COMPUTE_DTYPE=bfloat16
 KV_DTYPE=fp8_e4m3
 MAMBA_SSM_DTYPE=bfloat16
@@ -282,7 +287,7 @@ launch_args=(serve \
   --served-model-name "${SERVED_MODEL_NAME:-pennyroyal}" \
   --host 0.0.0.0 --port 8001 --tp "$TP_SIZE" \
   --dtype "$COMPUTE_DTYPE" --quantization modelopt_fp4 --kv-cache-dtype "$KV_DTYPE" \
-  --mem-fraction-static 0.97 \
+  --mem-fraction-static "$PENNY_MEM_FRACTION_STATIC" \
   "${TOKEN_CAP_ARGS[@]}" --warmups=structured_output \
   --context-length "$CONTEXT_LENGTH" --json-model-override-args "$TARGET_OVERRIDES" \
   --page-size "$PAGE_SIZE" --max-running-requests "$MAX_RUNNING_REQUESTS" --sleep-on-idle \
@@ -291,12 +296,13 @@ launch_args=(serve \
   --max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE" --gdn-mtp-cache-mode none \
   --linear-attn-decode-backend flashinfer --linear-attn-prefill-backend flashinfer \
   # The target MoE runner is chosen once from TP_SIZE by the helper above: the
-  # SM12x NVFP4 CuTe-DSL kernel on the single qualified device, and the incumbent
-  # CUTLASS kernel wherever SM12x is not selected (above TP1 by default; at TP2 the
-  # variable takes the flashinfer_cutlass control or the flashinfer_sm12x_nvfp4
-  # candidate and refuses anything else). The unquantized NEXTN draft keeps
-  # flashinfer_cutlass through the runtime's own default. Exactly one
-  # --moe-runner-backend reaches the server.
+  # SM12x NVFP4 CuTe-DSL kernel on the single qualified device and on the two-rank
+  # launch the field report covers, and the incumbent CUTLASS kernel wherever SM12x
+  # is not selected (above TP2, or at TP2 when the variable names the control it was
+  # measured against; anything else there stops the launch). The static fraction
+  # comes from the same helper: 0.94 on the two-rank launch, the recipe's 0.97
+  # everywhere else. The unquantized NEXTN draft keeps flashinfer_cutlass through
+  # the runtime's own default. Exactly one --moe-runner-backend reaches the server.
   --moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND" \
   --mamba-track-interval "$MAMBA_TRACK_INTERVAL" \
   --enable-hierarchical-cache --hicache-size "$HICACHE_SIZE_GB" --hicache-host-memory-mode cache \

@@ -103,11 +103,14 @@ NIXL_TOML_BY_PROFILE = {
 # FLASHINFER_GDN_FP16_ACCUM_MMA is the accepted private GDN override rather
 # than a KeySpec: the wizard never asks for it, and the 27b recipe does not name
 # it at all (Triton GDN), so a saved value there is unused, never refused.
-# The five execution-path opt-ins are the same kind of knob (3.2.0-tp2-test): no
-# wizard question, no startup-script setting line, and both FR-Spec entry points
-# read them at dispatch. A saved blank for one of them is the explicit answer
-# "keep the default" (CUTLASS control, lever off), so the generated launch has to
-# carry the empty pair rather than drop it and let the caller's shell answer.
+# The five execution-path overrides are the same kind of knob (measured on the
+# 3.2.0-tp2-test image, promoted to the FR-Spec TP2 default in 3.2.1): no wizard
+# question, no startup-script setting line, and both FR-Spec entry points read them
+# at dispatch. A saved blank for one of them is the explicit answer "keep the
+# default" (at TP2 on FR-Spec the SM12x runner and the lever on, everywhere the
+# untouched launch), so the generated
+# launch has to carry the empty pair rather than drop it and let the caller's shell
+# answer.
 EXPERIMENTAL_EXEC_KEYS = (
     "PENNY_MOE_RUNNER_BACKEND",
     "QWEN_J_WIDE_FP8LIN",
@@ -2233,7 +2236,7 @@ def _forward_runtime_env(text: str, plan: Plan) -> str:
         key
         for key in CONTAINER_PASSTHROUGH_KEYS
         if (
-            # A saved blank for an experimental opt-in is the explicit default
+            # A saved blank for one of these overrides is the explicit default
             # choice: it travels as `-e NAME=` (which the image entrypoint reads as
             # unset) so run.sh cannot let the caller's shell answer for it. Every
             # other passthrough key keeps forwarding only a nonempty value.

@@ -35,12 +35,16 @@ services:
       # saved explicit false/true propagates unchanged as the private escape
       # hatch. The 27b profile is unaffected (Triton GDN, no Next conversion).
       SGLANG_SM120_ONLINE_MXFP8: ${SGLANG_SM120_ONLINE_MXFP8:-}
-      # 3.2.0-tp2-test execution-path opt-ins, empty by default so this path is the
-      # launch it always was: the startup profile's own defaults decide. The first
-      # is read at TP2 only, where unset/blank and flashinfer_cutlass are the CUTLASS
-      # control and flashinfer_sm12x_nvfp4 the SM12x candidate (any other value stops
-      # the launch); the four QWEN_* wide levers are independent opt-ins at any
-      # topology, and HC MIX2 on TP2 covers its 17..64 verify rows only. Empty is
+      # Execution-path overrides for the two-rank FR-Spec launch, empty by default so
+      # the startup profile's own selection stands: at TP_SIZE=2 the 3.2.1 FR-Spec
+      # launch is the measured stack (the SM12x NVFP4 target runner, the four wide
+      # verify levers on, the 0.94 static fraction), wider than it the incumbent
+      # CUTLASS runner and the untouched levers, and on the plain NEXTN profile or in
+      # an image pinned before 3.2.1 the launch it always was. Naming
+      # flashinfer_cutlass runs the control the two-card report was measured against,
+      # a lever 0 takes that one path off, and any other runner value stops the
+      # launch; HC MIX2 runs on TP2 over its 17..64
+      # verify rows only. Empty is
       # normalized to unset by the entrypoint, exactly like the knobs below, and a
       # mounted startup file that exports a name outranks this line.
       PENNY_MOE_RUNNER_BACKEND: ${PENNY_MOE_RUNNER_BACKEND:-}

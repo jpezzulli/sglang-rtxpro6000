@@ -285,11 +285,11 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
 
     def test_every_frspec_launcher_selects_the_target_runner_by_topology(self):
         # The accepted 3.2 server reports moe_runner_backend=flashinfer_sm12x_nvfp4.
-        # SM12x admits only the unsharded layer and the ordinary two-way MoE TP
-        # shard, so the recipe and its mounted copy must still choose the kernel
-        # once from TP_SIZE through the shared helper: SM12x at TP1, the incumbent
-        # CUTLASS kernel above it unless TP2 names the experimental route (below).
-        # A literal --moe-runner-backend here would launch-break TP3 and wider.
+        # SM12x admits the unsharded layer and the ordinary two-way MoE TP shard and
+        # nothing wider, so the recipe and its mounted copy must still choose the
+        # kernel once from TP_SIZE through the shared helper: SM12x at TP1 and at the
+        # two-rank launch, the incumbent CUTLASS kernel above it. A literal
+        # --moe-runner-backend here would launch-break TP3 and wider.
         helper = self.text(CONFIGS / "qfn-execution.sh")
         self.assertIn("PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4", helper)
         self.assertIn("PENNY_MOE_RUNNER_BACKEND=flashinfer_cutlass", helper)
@@ -303,7 +303,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             self._resolve_execution("1", {})["runner"], "flashinfer_sm12x_nvfp4"
         )
         self.assertEqual(
-            self._resolve_execution("2", {})["runner"], "flashinfer_cutlass"
+            self._resolve_execution("2", {})["runner"], "flashinfer_sm12x_nvfp4"
         )
 
     def test_the_plain_next_launcher_leaves_the_runner_to_auto(self):
@@ -333,28 +333,40 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         "QWEN_A_MQA_DEC_GRP",
     )
 
-    def _execution_script(self, tp: str, preset: dict[str, str]) -> str:
+    def _execution_script(
+        self, tp: str, preset: dict[str, str], profile: str = "frspec"
+    ) -> str:
         helper = CONFIGS / "qfn-execution.sh"
         self.assertTrue(helper.is_file(), f"execution helper missing: {helper}")
         names = " ".join(self.WIDE_FLAGS)
-        controlled = tuple(self.WIDE_FLAGS) + ("PENNY_MOE_RUNNER_BACKEND",)
+        controlled = tuple(self.WIDE_FLAGS) + (
+            "PENNY_MOE_RUNNER_BACKEND",
+            "PENNY_MEM_FRACTION_STATIC",
+        )
         prelude = "; ".join(
             [f"unset {name}" for name in controlled]
             + [f"export {name}={shlex.quote(value)}" for name, value in preset.items()]
         )
         # set -e and separate statements, exactly as both FR-Spec entry points call
         # the helpers, so a refusal is this shell's exit status and not whatever the
-        # reporting printf after it happens to return.
+        # reporting printf after it happens to return. The profile argument is the
+        # caller's claim, and the empty form is the call the plain recipe and a
+        # retained older FR-Spec copy make.
+        claim = f" {profile}" if profile else ""
         return (
             f'set -euo pipefail; {prelude}; source "{helper}"; '
-            f"pennyroyal_select_wide_verify {tp}; "
-            f"pennyroyal_frspec_moe_runner {tp}; "
+            f"pennyroyal_select_wide_verify {tp}{claim}; "
+            f"pennyroyal_frspec_moe_runner {tp}{claim}; "
+            f"pennyroyal_frspec_mem_fraction {tp}; "
             "for name in " + names + '; do printf "%s=%s " "$name" '
             '"${!name-__absent__}"; done; '
-            'printf "runner=%s" "$PENNY_MOE_RUNNER_BACKEND"; echo'
+            'printf "runner=%s " "$PENNY_MOE_RUNNER_BACKEND"; '
+            'printf "fraction=%s" "$PENNY_MEM_FRACTION_STATIC"; echo'
         )
 
-    def _resolve_execution(self, tp: str, preset: dict[str, str]) -> dict[str, str]:
+    def _resolve_execution(
+        self, tp: str, preset: dict[str, str], profile: str = "frspec"
+    ) -> dict[str, str]:
         """Run both selectors and report the flags plus the chosen runner value.
 
         A flag the helper left out of the environment is reported as __absent__ (a
@@ -363,7 +375,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         import subprocess
 
         run = subprocess.run(
-            ["bash", "-c", self._execution_script(tp, preset), "bash"],
+            ["bash", "-c", self._execution_script(tp, preset, profile), "bash"],
             capture_output=True,
             text=True,
             check=False,
@@ -376,7 +388,23 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         result["runner"] = resolved["runner"]
         return result
 
-    def _refused_execution(self, tp: str, value: str) -> str:
+    def _resolve_fraction(
+        self, tp: str, preset: dict[str, str] = {}, profile: str = "frspec"
+    ) -> str:
+        """The static memory fraction one topology selects, and nothing else."""
+        import subprocess
+
+        run = subprocess.run(
+            ["bash", "-c", self._execution_script(tp, preset, profile), "bash"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        resolved = dict(pair.split("=", 1) for pair in run.stdout.split())
+        return resolved["fraction"]
+
+    def _refused_execution(self, tp: str, value: str, profile: str = "frspec") -> str:
         """One TP2 runner value the selector must refuse, and what it says."""
         import subprocess
 
@@ -384,7 +412,9 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             [
                 "bash",
                 "-c",
-                self._execution_script(tp, {"PENNY_MOE_RUNNER_BACKEND": value}),
+                self._execution_script(
+                    tp, {"PENNY_MOE_RUNNER_BACKEND": value}, profile
+                ),
                 "bash",
             ],
             capture_output=True,
@@ -395,7 +425,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         self.assertNotIn("runner=", run.stdout, "the selector printed a choice anyway")
         return run.stderr
 
-    def test_the_wide_verify_paths_are_a_tp1_default_honoring_operator_control(self):
+    def test_the_wide_verify_paths_default_on_where_they_are_measured(self):
         qualified = {name: "1" for name in self.WIDE_FLAGS}
         # Supported single-GPU QFN launch: the qualified paths default on.
         self.assertEqual(
@@ -414,23 +444,43 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             {k: v for k, v in resolved.items() if k != "runner"},
             {**qualified, "QWEN_J_WIDE_FP8LIN": "0"},
         )
-        # TP2 has no 3.2 serving confirmation: no wide flag is exported, so the
-        # runtime keeps its untouched-shape fallback rather than a TP1-only default
-        # landing on an unsupported topology (the runner still resolves, to cutlass).
-        absent = {name: "__absent__" for name in self.WIDE_FLAGS}
+        # The two-rank launch has its own field report, so the same four paths
+        # default on there too, and a single lever is still an opt-out the runtime
+        # honours by name (HC MIX2 runs over its 17..64 rows there, guarded in the
+        # runtime rather than by the launcher).
         self.assertEqual(
             {
                 k: v
                 for k, v in self._resolve_execution("2", {}).items()
                 if k != "runner"
             },
+            qualified,
+        )
+        self.assertEqual(
+            {
+                k: v
+                for k, v in self._resolve_execution(
+                    "2", {"QWEN_EP_HC_WIDE": "0"}
+                ).items()
+                if k != "runner"
+            },
+            {**qualified, "QWEN_EP_HC_WIDE": "0"},
+        )
+        # A topology neither build carried: no wide flag is exported, so the runtime
+        # keeps its untouched-shape fallback rather than a default from a narrower
+        # launch landing on it. A named lever is still read at any topology, and the
+        # runner is the control's either way.
+        absent = {name: "__absent__" for name in self.WIDE_FLAGS}
+        self.assertEqual(
+            {
+                k: v
+                for k, v in self._resolve_execution("4", {}).items()
+                if k != "runner"
+            },
             absent,
         )
-        # The HC wide launcher is the one lever a TP2 launch reads: it is the opt-in
-        # to the 17..64-row MIX2 window there, it is still never defaulted on below
-        # TP1, and the runner the same topology selects is unaffected by it.
         self.assertEqual(
-            self._resolve_execution("2", {"QWEN_EP_HC_WIDE": "1"}),
+            self._resolve_execution("4", {"QWEN_EP_HC_WIDE": "1"}),
             {
                 **absent,
                 "QWEN_EP_HC_WIDE": "1",
@@ -438,25 +488,97 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             },
         )
 
+    def test_the_frspec_static_fraction_follows_the_measured_topology(self):
+        # The retained-MTP recipe carries 0.97, and that is still the answer on the
+        # single qualified device and on every wider launch. The two-rank recipe is
+        # the exception the field report named: the same image at 0.97 died on the
+        # rank with less headroom during a second cold prefill and ran the whole
+        # bench at 0.94, once the SM12x runner and the wide levers became resident
+        # on both. Only that topology moves, and only the FR-Spec launchers read the
+        # selection -- the plain native-MTP recipe keeps its own 0.981.
+        self.assertEqual(self._resolve_fraction("1"), "0.97")
+        self.assertEqual(self._resolve_fraction("2"), "0.94")
+        for tp in ("3", "4", "8"):
+            with self.subTest(tp=tp):
+                self.assertEqual(self._resolve_fraction(tp), "0.97")
+        for launcher in FRSPEC_LAUNCHERS:
+            text = self.text(launcher)
+            with self.subTest(launcher=str(launcher)):
+                self.assertIn('pennyroyal_frspec_mem_fraction "$TP_SIZE"', text)
+                self.assertIn(
+                    '--mem-fraction-static "$PENNY_MEM_FRACTION_STATIC"', text
+                )
+                self.assertNotIn("--mem-fraction-static 0.", text)
+                # The two-rank promotion is claimed by name, at both entry points.
+                self.assertIn('pennyroyal_select_wide_verify "$TP_SIZE" frspec', text)
+                self.assertIn('pennyroyal_frspec_moe_runner "$TP_SIZE" frspec', text)
+        helper = self.text(CONFIGS / "qfn-execution.sh")
+        self.assertIn("profile_fraction=0.94", helper)
+        self.assertIn('="${2:-0.97}"', helper)
+
+    def test_the_two_rank_promotion_is_the_frspec_call_site_not_the_helper(self):
+        # The plain NEXTN wrappers share this helper and share the levers, but they
+        # keep their own 0.981 and were in no two-card report, so they must keep the
+        # 3.2 topology policy: call the helper the way it has been called since 3.2
+        # and TP2 gains nothing -- not the runner, not one lever. That call form is
+        # also what an operator's mounted FR-Spec copy from before the promotion
+        # makes, so updating an image cannot move a launch nobody measured; explicit
+        # names still mean what they meant, and an unlisted one is still refused.
+        for launcher in PLAIN_LAUNCHERS:
+            text = self.text(launcher)
+            with self.subTest(launcher=str(launcher)):
+                self.assertIn('pennyroyal_select_wide_verify "$TP_SIZE"\n', text)
+                self.assertNotIn('"$TP_SIZE" frspec', text)
+        absent = {name: "__absent__" for name in self.WIDE_FLAGS}
+        self.assertEqual(
+            self._resolve_execution("2", {}, profile=""),
+            {**absent, "runner": "flashinfer_cutlass"},
+        )
+        # TP1 needs no claim to get what it was qualified with.
+        self.assertEqual(
+            self._resolve_execution("1", {}, profile=""),
+            {
+                **{name: "1" for name in self.WIDE_FLAGS},
+                "runner": "flashinfer_sm12x_nvfp4",
+            },
+        )
+        # An explicit name is the operator's own at either call site, and a
+        # misspelling is refused at either.
+        for profile in ("", "frspec"):
+            with self.subTest(profile=profile):
+                self.assertEqual(
+                    self._resolve_execution(
+                        "2", {"PENNY_MOE_RUNNER_BACKEND": "flashinfer_cutlass"}, profile
+                    )["runner"],
+                    "flashinfer_cutlass",
+                )
+                self.assertIn(
+                    "flashinfer_trtllm",
+                    self._refused_execution("2", "flashinfer_trtllm", profile),
+                )
+
     def test_the_tp2_target_runner_is_a_narrowly_checked_override(self):
-        # The 3.2.0-tp2-test candidate has to be able to run the SM12x kernel on the
-        # two-rank MoE shard without a preset and without editing the recipe, so TP2
-        # is the one topology that reads PENNY_MOE_RUNNER_BACKEND -- and it reads two
-        # values, one per A/B leg. A misspelling has to stop the launch rather than
-        # quietly serve the control under a name that meant something else: an
-        # invalid value at any other topology would say the candidate refused, when
-        # what ran was CUTLASS. TP1 keeps the qualified SM12x selection however the
-        # environment was seeded, and above TP1 the choice is the control's alone.
+        # The two-rank launch measured on the 3.2.0-tp2-test image is the default
+        # from 3.2.1, so TP2 runs the SM12x kernel with no preset and no second
+        # runner flag -- and TP2 is still the one topology that reads
+        # PENNY_MOE_RUNNER_BACKEND, where two names mean something: the control that
+        # A/B produced the evidence, and the default itself. A misspelling has to
+        # stop the launch rather than quietly serve one of them under a name that
+        # meant something else: an invalid value at any other topology would say the
+        # candidate refused, when what ran was CUTLASS. TP1 keeps the qualified SM12x
+        # selection however the environment was seeded, and above TP1 the choice is
+        # the control's alone.
         sm12x = "flashinfer_sm12x_nvfp4"
         cutlass = "flashinfer_cutlass"
         cases = (
             ("1", {}, sm12x),
             ("1", {"PENNY_MOE_RUNNER_BACKEND": cutlass}, sm12x),
             ("1", {"PENNY_MOE_RUNNER_BACKEND": "triton"}, sm12x),
-            ("2", {}, cutlass),
-            ("2", {"PENNY_MOE_RUNNER_BACKEND": ""}, cutlass),
+            ("2", {}, sm12x),
+            ("2", {"PENNY_MOE_RUNNER_BACKEND": ""}, sm12x),
             ("2", {"PENNY_MOE_RUNNER_BACKEND": cutlass}, cutlass),
             ("2", {"PENNY_MOE_RUNNER_BACKEND": sm12x}, sm12x),
+            ("3", {"PENNY_MOE_RUNNER_BACKEND": cutlass}, cutlass),
             ("3", {"PENNY_MOE_RUNNER_BACKEND": sm12x}, cutlass),
             ("8", {"PENNY_MOE_RUNNER_BACKEND": "triton"}, cutlass),
         )
@@ -750,9 +872,19 @@ class DFlash2RoutedWidthRecipeTest(unittest.TestCase):
                 )
                 self.assertIn('"$ADAPTIVE_CONFIG"', text)
                 self.assertNotIn("adaptive-dflash2.json", text)
-                # The retained native fraction: 0.981 on this revision, and the
-                # measured 0.97 in the retained-MTP configuration update.
-                self.assertRegex(text, r"--mem-fraction-static 0\.(981|97)\b")
+                # The retained native fractions: 0.981 on the plain recipe, and the
+                # measured 0.97 the retained-MTP configuration update left on FR-Spec
+                # for every topology but the two-rank launch, where the field report
+                # moved it (both selections are the shared helper's, above).
+                if launcher in FRSPEC_LAUNCHERS:
+                    # Both FR-Spec copies take the topology selection, and neither
+                    # may re-hardcode a fraction of its own.
+                    self.assertIn(
+                        '--mem-fraction-static "$PENNY_MEM_FRACTION_STATIC" \\', text
+                    )
+                    self.assertNotIn("--mem-fraction-static 0.", text)
+                else:
+                    self.assertIn("--mem-fraction-static 0.981 \\", text)
                 self.assertNotIn("--cuda-graph-bs", text)
         for launcher in self.DFLASH2_LAUNCHERS:
             self.assertIn("--mem-fraction-static 0.95", self.text(launcher))

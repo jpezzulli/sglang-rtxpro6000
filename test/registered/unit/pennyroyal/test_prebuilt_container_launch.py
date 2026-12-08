@@ -63,6 +63,7 @@ CONTROLLED = (
     "QWEN_I_WIDE_LMHEAD",
     "QWEN_A_MQA_DEC_GRP",
     "PENNY_MOE_RUNNER_BACKEND",
+    "PENNY_MEM_FRACTION_STATIC",
     "TILELANG_CACHE_DIR",
     "PYTORCH_CUDA_ALLOC_CONF",
     "PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF",
@@ -284,19 +285,20 @@ def _runner_values(argv: list[str]) -> list[str]:
 
 def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
     # The three FR-Spec routes -- native recipe, the image's built-in profile, and
-    # the operator's mounted startup file -- must reach the same accepted 3.2
-    # execution stack for the topology they are launched on: FastSafetensors loader,
-    # exactly one target MoE runner (SM12x on the single qualified device, the
-    # incumbent CUTLASS kernel above it because SM12x refuses a sharded MoE), and
-    # the four wide/grouped verify levers on at TP1 only, so an unconfirmed TP2
-    # topology keeps the runtime fallback. An operator's own lever value is carried
-    # verbatim. TP2 is field-unverified for serving; this only prevents a launch-time
-    # refusal, it is not a second qualification.
+    # the operator's mounted startup file -- must reach the same accepted execution
+    # stack for the topology they are launched on: FastSafetensors loader, exactly one
+    # target MoE runner (SM12x on the single qualified device and on the two-rank
+    # launch that report covered, the incumbent CUTLASS kernel above it because SM12x
+    # admits no wider MoE shard), the four wide/grouped verify levers on at both of
+    # those topologies, and the static fraction the topology was measured at -- 0.97
+    # as the recipe has carried it, 0.94 exactly where the two-card report ran out of
+    # memory at 0.97. A topology neither build carried keeps the runtime fallback.
+    # The two-card evidence is community, not a Penny qualification.
     flags = ("wide_fp8lin", "hc_wide", "wide_lmhead", "mqa_grp")
     qualified = {name: "1" for name in flags}
 
     def frspec_routes(tp: str):
-        """(label, launch kwargs) for TP1/TP2 across native, built-in, mounted."""
+        """(label, launch kwargs) for TP1/TP2/TP3 across native, built-in, mounted."""
         edit = {"TP_SIZE": tp}  # recipes read TP_SIZE from the environment
         mounted = prepared_config(tmp_path, "start-flash-next-frspec.sh", tp=tp)
         return (
@@ -305,8 +307,13 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
             ("mounted", mounted / "start-flash-next-frspec.sh", True, {}),
         ), edit
 
-    for tp, runner in (("1", "flashinfer_sm12x_nvfp4"), ("2", "flashinfer_cutlass")):
+    for tp, runner, fraction, ranks in (
+        ("1", "flashinfer_sm12x_nvfp4", "0.97", "1"),
+        ("2", "flashinfer_sm12x_nvfp4", "0.94", "2"),
+        ("3", "flashinfer_cutlass", "0.97", "3"),
+    ):
         routes, edit = frspec_routes(tp)
+        edit["FAKE_CUDA_DEVICES"] = ranks
         for label, startup, via_entrypoint, profile in routes:
             result, argv, server_env, _ = launch(
                 tmp_path,
@@ -322,8 +329,13 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
             assert _runner_values(argv) == [runner], (label, tp, _runner_values(argv))
             # The accepted loader, host-staged in the qualified run.
             assert argv_after(argv, "--load-format") == "fastsafetensors", (label, tp)
-            # The wide/grouped verify levers: on at TP1, untouched fallback at TP2.
-            expect = qualified if tp == "1" else {name: "unset" for name in flags}
+            # The fraction this topology was measured at, and nothing else moved.
+            assert argv_after(argv, "--mem-fraction-static") == fraction, (label, tp)
+            # The wide/grouped verify levers: on where they are measured, untouched
+            # fallback everywhere else.
+            expect = (
+                qualified if tp in ("1", "2") else {name: "unset" for name in flags}
+            )
             assert {name: server_env[name] for name in flags} == expect, (label, tp)
 
     # An operator opt-out on one lever is carried verbatim and never re-defaulted,
@@ -339,18 +351,19 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
     assert opted["hc_wide"] == "1" and opted["wide_lmhead"] == "1", opted
 
 
-def test_the_tp2_sm12x_override_reaches_the_server_on_every_route(tmp_path):
-    # 3.2.0-tp2-test: the SM12x kernel admits the ordinary two-way MoE TP shard, so
-    # a tester has to be able to ask for it on TP2 through the same entry points,
-    # by the one existing variable, with no preset and no second runner flag. The
-    # HC wide lever travels on the same launch (the only one of the four the runtime
-    # reads below TP1); the rest of the launch is the CUTLASS control's launch. TP3
-    # cannot ask: the override is narrowed to the shard the kernel can actually run.
+def test_the_tp2_control_and_a_single_lever_opt_out_reach_the_server(tmp_path):
+    # The promoted TP2 default is the measured stack, and both ways back out of it
+    # still travel through the same entry points with no preset and no second runner
+    # flag: the CUTLASS control the A/B was run against, named by name, and a single
+    # wide lever turned off on its own. The fraction is the topology's, so the
+    # control leg is measured at the same memory budget as the default leg. Above
+    # TP2 neither the control override nor the two-rank defaults cross over: the
+    # wider launch keeps the control it always had and the untouched levers.
     sm12x, cutlass = "flashinfer_sm12x_nvfp4", "flashinfer_cutlass"
     override = {
         "TP_SIZE": "2",
-        "PENNY_MOE_RUNNER_BACKEND": sm12x,
-        "QWEN_EP_HC_WIDE": "1",
+        "PENNY_MOE_RUNNER_BACKEND": cutlass,
+        "QWEN_J_WIDE_FP8LIN": "0",
     }
     mounted = prepared_config(tmp_path, "start-flash-next-frspec.sh", tp="2")
     for label, startup, via_entrypoint, profile in (
@@ -368,27 +381,36 @@ def test_the_tp2_sm12x_override_reaches_the_server_on_every_route(tmp_path):
         assert result.returncode == 0, (label, result.stderr)
         assert argv_after(argv, "--tp") == "2", (label, argv)
         # One target runner, and it is the kernel the operator named.
-        assert _runner_values(argv) == [sm12x], (label, _runner_values(argv))
+        assert _runner_values(argv) == [cutlass], (label, _runner_values(argv))
         # The control's launch otherwise: accepted loader, allocator default off at
-        # TP2, and the three levers TP2 has no qualified default for stay unset.
+        # TP2, the fraction the two-rank launch was measured at, and only the lever
+        # that was named turned off.
         assert argv_after(argv, "--load-format") == "fastsafetensors", label
+        assert argv_after(argv, "--mem-fraction-static") == "0.94", label
         assert server_env["alloc_conf"] == "expandable_segments:False", label
-        assert server_env["hc_wide"] == "1", (label, server_env)
-        for name in ("wide_fp8lin", "wide_lmhead", "mqa_grp"):
-            assert server_env[name] == "unset", (label, name, server_env)
+        assert server_env["wide_fp8lin"] == "0", (label, server_env)
+        for name in ("hc_wide", "wide_lmhead", "mqa_grp"):
+            assert server_env[name] == "1", (label, name, server_env)
 
-    # TP3 cannot ask for the experimental route at all.
+    # A wider topology takes neither half of the two-rank promotion.
     wider = prepared_config(tmp_path, "start-flash-next-frspec.sh", tp="3")
-    result, argv, _, _ = launch(
+    result, argv, server_env, _ = launch(
         tmp_path,
         wider / "start-flash-next-frspec.sh",
         env=qualified_env(
-            tmp_path, FAKE_CUDA_DEVICES="3", PENNY_MOE_RUNNER_BACKEND=sm12x
+            tmp_path,
+            FAKE_CUDA_DEVICES="3",
+            PENNY_MOE_RUNNER_BACKEND=sm12x,
+            QWEN_J_WIDE_FP8LIN="0",
         ),
     )
     assert result.returncode == 0, result.stderr
     assert argv_after(argv, "--tp") == "3", argv
     assert _runner_values(argv) == [cutlass], _runner_values(argv)
+    assert argv_after(argv, "--mem-fraction-static") == "0.97", argv
+    assert server_env["wide_fp8lin"] == "0", server_env
+    for name in ("hc_wide", "wide_lmhead", "mqa_grp"):
+        assert server_env[name] == "unset", (name, server_env)
 
 
 def test_an_unlisted_tp2_runner_choice_stops_every_frspec_route(tmp_path):
@@ -421,9 +443,14 @@ def test_an_unlisted_tp2_runner_choice_stops_every_frspec_route(tmp_path):
             assert "flashinfer_cutlass" in result.stderr, (label, value)
             assert "flashinfer_sm12x_nvfp4" in result.stderr, (label, value)
 
-    # An unset or explicitly CUTLASS TP2 launch still boots the control, and the
-    # refusal is TP2's only: TP1 keeps its qualified kernel whatever was exported.
-    for value in ("", "flashinfer_cutlass"):
+    # An unset TP2 launch boots the promoted default and an explicitly named CUTLASS
+    # launch still boots the control, and the refusal is TP2's only: TP1 keeps its
+    # qualified kernel whatever was exported.
+    for value, runner in (
+        ("", "flashinfer_sm12x_nvfp4"),
+        ("flashinfer_sm12x_nvfp4", "flashinfer_sm12x_nvfp4"),
+        ("flashinfer_cutlass", "flashinfer_cutlass"),
+    ):
         result, argv, _, _ = launch(
             tmp_path,
             RECIPES / "serve-flash-next-frspec.sh",
@@ -431,7 +458,7 @@ def test_an_unlisted_tp2_runner_choice_stops_every_frspec_route(tmp_path):
             env=qualified_env(tmp_path, TP_SIZE="2", PENNY_MOE_RUNNER_BACKEND=value),
         )
         assert result.returncode == 0, (value, result.stderr)
-        assert _runner_values(argv) == ["flashinfer_cutlass"], value
+        assert _runner_values(argv) == [runner], value
     result, argv, _, _ = launch(
         tmp_path,
         RECIPES / "serve-flash-next-frspec.sh",
@@ -446,24 +473,121 @@ def test_an_unlisted_tp2_runner_choice_stops_every_frspec_route(tmp_path):
 def test_plain_next_launcher_is_the_alternate_cutlass_path(tmp_path):
     # next-plain is the existing alternate CUTLASS target path: it names no target
     # runner (SM120 auto resolves to flashinfer_cutlass), so it earns no FR-Spec /
-    # SM12x claim, but it shares the accepted loader and the TP1 wide verify levers.
+    # SM12x claim, and it names no profile to the shared helper either. The two-rank
+    # promotion is the FR-Spec launch's alone, so on every route this recipe keeps
+    # the launch it had: the levers default on at TP1 as they always did, stay
+    # untouched at TP2, and its own measured 0.981 never follows the fraction.
     flags = ("wide_fp8lin", "hc_wide", "wide_lmhead", "mqa_grp")
-    for startup, via_entrypoint in (
+    untouched = {name: "unset" for name in flags}
+    for tp in ("1", "2"):
+        mounted = prepared_config(tmp_path, "start-flash-next.sh", tp=tp)
+        for label, startup, via_entrypoint, profile in (
+            ("native", RECIPES / "serve-flash-next.sh", False, {}),
+            ("built-in", None, True, {"profile": "next-plain"}),
+            ("mounted", mounted / "start-flash-next.sh", True, {}),
+        ):
+            result, argv, server_env, _ = launch(
+                tmp_path,
+                startup,
+                through_entrypoint=via_entrypoint,
+                env=qualified_env(tmp_path, TP_SIZE=tp, FAKE_CUDA_DEVICES=tp),
+                **profile,
+            )
+            assert result.returncode == 0, (label, tp, result.stderr)
+            assert argv_after(argv, "--tp") == tp, (label, tp)
+            assert _runner_values(argv) == [], (label, tp)  # auto, no target runner
+            assert argv_after(argv, "--load-format") == "fastsafetensors", (label, tp)
+            assert argv_after(argv, "--mem-fraction-static") == "0.981", (label, tp)
+            expect = untouched if tp == "2" else {name: "1" for name in flags}
+            assert {name: server_env[name] for name in flags} == expect, (label, tp)
+
+
+# The helper exactly as the published v3.2.0 image carries it: no profile argument,
+# no fraction selector, and no reading of PENNY_MOE_RUNNER_BACKEND at all. An
+# operator who kept that image's pin and picked up this startup file is a real
+# launch, so the fixture is pinned here rather than read out of history.
+PUBLISHED_V320_HELPER = """\
+pennyroyal_select_wide_verify() {
+  local tp_size="${1:-1}"
+  if [[ "$tp_size" == 1 ]]; then
+    export QWEN_J_WIDE_FP8LIN="${QWEN_J_WIDE_FP8LIN:-1}"
+    export QWEN_EP_HC_WIDE="${QWEN_EP_HC_WIDE:-1}"
+    export QWEN_I_WIDE_LMHEAD="${QWEN_I_WIDE_LMHEAD:-1}"
+    export QWEN_A_MQA_DEC_GRP="${QWEN_A_MQA_DEC_GRP:-1}"
+  fi
+}
+
+pennyroyal_frspec_moe_runner() {
+  local tp_size="${1:-1}"
+  if [[ "$tp_size" == 1 ]]; then
+    PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4
+  else
+    PENNY_MOE_RUNNER_BACKEND=flashinfer_cutlass
+  fi
+  export PENNY_MOE_RUNNER_BACKEND
+}
+"""
+
+
+def _as_pre_promotion_frspec_copy(text: str) -> str:
+    """This startup file with the promotion's three edits taken back out."""
+    for updated, older in (
         (
-            prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh",
-            True,
+            'pennyroyal_select_wide_verify "$TP_SIZE" frspec',
+            'pennyroyal_select_wide_verify "$TP_SIZE"',
         ),
-        (RECIPES / "serve-flash-next.sh", False),
+        (
+            'pennyroyal_frspec_moe_runner "$TP_SIZE" frspec',
+            'pennyroyal_frspec_moe_runner "$TP_SIZE"',
+        ),
+        (
+            '--mem-fraction-static "$PENNY_MEM_FRACTION_STATIC"',
+            "--mem-fraction-static 0.97",
+        ),
     ):
-        result, argv, server_env, _ = launch(
-            tmp_path, startup, through_entrypoint=via_entrypoint
-        )
-        assert result.returncode == 0, (startup, result.stderr)
-        assert _runner_values(argv) == [], startup  # auto, no explicit target runner
-        assert argv_after(argv, "--load-format") == "fastsafetensors", startup
-        assert {name: server_env[name] for name in flags} == {
-            name: "1" for name in flags
-        }
+        assert updated in text, updated
+        text = text.replace(updated, older)
+    guard = "if declare -F pennyroyal_frspec_mem_fraction > /dev/null; then"
+    assert guard in text
+    start = text.index(guard)
+    end = text.index("fi\n", start) + len("fi\n")
+    return text[:start] + text[end:]
+
+
+def test_a_retained_frspec_copy_or_a_retained_image_keeps_its_own_launch(tmp_path):
+    # The promotion changes a launch only where both sides of the pair moved. A
+    # mounted FR-Spec file kept from before it calls the helper the way the helper
+    # has always been called, so the new image gives it the old topology policy; and
+    # the new file inside an image pinned to the published v3.2.0 passes a profile
+    # name that helper has never seen, finds no fraction selector, and has to boot
+    # the launch that image always gave rather than die on a missing function.
+    flags = ("wide_fp8lin", "hc_wide", "wide_lmhead", "mqa_grp")
+    untouched = {name: "unset" for name in flags}
+    retained = prepared_config(tmp_path, "start-flash-next-frspec.sh", tp="2")
+    startup = retained / "start-flash-next-frspec.sh"
+    startup.write_text(_as_pre_promotion_frspec_copy(startup.read_text()))
+    result, argv, server_env, _ = launch(
+        tmp_path, startup, env=qualified_env(tmp_path, TP_SIZE="2")
+    )
+    assert result.returncode == 0, result.stderr
+    assert _runner_values(argv) == ["flashinfer_cutlass"], argv
+    assert argv_after(argv, "--mem-fraction-static") == "0.97", argv
+    assert {name: server_env[name] for name in flags} == untouched, server_env
+
+    root = image_root_without(tmp_path, "qfn-execution.sh")
+    (root / "configs" / "pennyroyal" / "qfn-execution.sh").write_text(
+        PUBLISHED_V320_HELPER
+    )
+    current = prepared_config(tmp_path, "start-flash-next-frspec.sh", tp="2")
+    result, argv, server_env, _ = launch(
+        tmp_path,
+        current / "start-flash-next-frspec.sh",
+        env=qualified_env(tmp_path, TP_SIZE="2"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert _runner_values(argv) == ["flashinfer_cutlass"], argv
+    assert argv_after(argv, "--mem-fraction-static") == "0.97", argv
+    assert {name: server_env[name] for name in flags} == untouched, server_env
 
 
 def test_launcher_default_startup_keeps_the_script_own_nixl_config(tmp_path):
@@ -1413,13 +1537,14 @@ def test_a_generated_launch_forwards_the_saved_value_end_to_end(tmp_path):
 
 
 def test_a_generated_launch_holds_a_saved_blank_opt_in_against_the_shell(tmp_path):
-    """Saved blank means "keep the control", all the way to the server arguments.
+    """Saved blank means "keep the default", all the way to the server arguments.
 
-    The 3.2.0-tp2-test A/B is only honest if the answer written by the setup utility
-    survives a caller who happens to export the candidate: the generated run.sh
-    carries the empty pair, run.sh leaves a name its own docker arguments already
-    state alone, and the image entrypoint reads an empty passthrough as unset, so the
-    launch is the CUTLASS control at TP2 with the levers off.
+    The two-rank A/B is only honest if the answer written by the setup utility
+    survives a caller who happens to export the other side of it: the generated
+    run.sh carries the empty pair, run.sh leaves a name its own docker arguments
+    already state alone, and the image entrypoint reads an empty passthrough as
+    unset, so the launch is the promoted 3.2.1 default at TP2 -- SM12x, the HC wide
+    lever on, the two-rank fraction -- and not the exported control and exported off.
     """
     sys.path.insert(0, str(REPO / "scripts" / "pennyroyal"))
     import penny_config as pc  # noqa: E402
@@ -1443,8 +1568,8 @@ def test_a_generated_launch_holds_a_saved_blank_opt_in_against_the_shell(tmp_pat
         )
     )
     shell = {
-        "PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4",
-        "QWEN_EP_HC_WIDE": "1",
+        "PENNY_MOE_RUNNER_BACKEND": "flashinfer_cutlass",
+        "QWEN_EP_HC_WIDE": "0",
         "FAKE_CUDA_DEVICES": "2",
     }
     plan = pc.build_plan(
@@ -1482,7 +1607,7 @@ def test_a_generated_launch_holds_a_saved_blank_opt_in_against_the_shell(tmp_pat
     ), pairs
 
     # Container side: with exactly the pairs docker was handed, the recipe still
-    # selects the control at TP2, and the exported lever stays off.
+    # selects the topology default at TP2, and neither exported value reached it.
     received = dict(pair.split("=", 1) for pair in pairs)
     startup = plan.launch_dir / "config" / "start-flash-next-frspec.sh"
     generated = startup.read_text()
@@ -1498,8 +1623,9 @@ def test_a_generated_launch_holds_a_saved_blank_opt_in_against_the_shell(tmp_pat
     )
     assert result.returncode == 0, result.stderr
     assert argv_after(server_argv, "--tp") == "2", server_argv
-    assert _runner_values(server_argv) == ["flashinfer_cutlass"], server_argv
-    assert server_env["hc_wide"] == "unset", server_env
+    assert _runner_values(server_argv) == ["flashinfer_sm12x_nvfp4"], server_argv
+    assert argv_after(server_argv, "--mem-fraction-static") == "0.94", server_argv
+    assert server_env["hc_wide"] == "1", server_env
 
 
 def test_native_recipes_take_the_same_disk_tier_switch(tmp_path):

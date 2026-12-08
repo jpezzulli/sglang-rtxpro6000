@@ -83,7 +83,8 @@ def _hillclimb_hc_wide() -> bool:
     # Local patch (2026-11-24, lever E'): serve 17..64 rows (NEXTN verify at bs 5..16) with the same
     # three MIX2 kernels, ROWS padded to 32/64 (hillclimb_hc_wide.py). Rows <= 16 are untouched.
     # From 3.2.0-tp2-test on this flag is also what opens TP2, at those 17..64
-    # rows and nowhere else (see hc_norm_mix2_supported).
+    # rows and nowhere else (see hc_norm_mix2_supported); 3.2.1 defaults it on at
+    # that topology, where the flag is still what a single-lever opt-out names.
     import os
 
     return os.environ.get("QWEN_EP_HC_WIDE", "0").lower() in ("1", "true", "yes", "on")
@@ -450,7 +451,7 @@ def hc_norm_mix2_supported(
         # expert output inherits the difference. So TP2 opens only for the
         # separately swept wide launcher (QWEN_EP_HC_WIDE, rows 17..64, the
         # window NEXTN verify reaches at batch 5..16) over the plain two-rank
-        # topology, which the operator names explicitly, and the resident
+        # topology, which the operator or the launcher default names, and the resident
         # 1..16-row launch keeps the existing path. The run also has to be one the
         # published configuration says is not deterministic -- which includes the
         # runs where a flag the operator never typed made it deterministic. Nothing

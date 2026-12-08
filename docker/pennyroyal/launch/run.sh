@@ -168,10 +168,11 @@ if [[ -n "${SERVED_MODEL_NAME:-}" ]]; then
   docker_args+=(-e "SERVED_MODEL_NAME=$SERVED_MODEL_NAME")
 fi
 
-# Forward the five execution-path opt-ins the Flash-Next startup files read at
-# dispatch (the TP2 target MoE runner choice and the four wide verify levers) so the
-# downloadable image can A/B them without editing the mounted script. Same rule as
-# the two forwards above: set, each travels as one quoted -e pair; unset or empty
+# Forward the five execution-path overrides the Flash-Next startup files read at
+# dispatch (the TP2 target MoE runner choice and the four wide verify levers, which
+# 3.2.1 defaults on for the two-rank launch) so the downloadable image can still run
+# the CUTLASS control or drop one lever without editing the mounted script. Same rule
+# as the two forwards above: set, each travels as one quoted -e pair; unset or empty
 # adds nothing and the startup file's own setting or the qualified default decides.
 # A generated launch already states the saved choice (including a saved blank, which
 # is the explicit "keep the default") in its own docker arguments, and a saved value
