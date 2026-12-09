@@ -72,8 +72,22 @@ and manage the files yourself. Restart the server to apply changed settings.
 ## What the settings mean
 
 - **Profile.** Choose `next` for Flash-Next with FR-Spec (the default) or `next-plain` for full-vocabulary NEXTN. The wizard also preserves previously saved [legacy profiles](CONFIGURATION.md#legacy-profiles).
-- **GPUs:** choose the inference device(s), TP size and optional image-processing
-  device. TP2 needs two RTX PRO 6000 inference GPUs; a sidecar remains separate.
+- **GPUs.** For two RTX PRO 6000 inference GPUs, enter `0,1` at the GPU prompt
+  and select `TP_SIZE=2` in advanced settings. List each device once. Native
+  setups also accept a list of distinct GPU UUIDs. An image-processing sidecar
+  needs its own entry if it runs outside the model ranks. For example, reserve
+  `0,1,2` for two model ranks and a sidecar on `cuda:2`.
+- **Expert scales.** One-GPU FR-Spec uses packed scales by default. Two-GPU
+  FR-Spec uses the model’s default scales. If a saved or exported
+  `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny` prevents a two-GPU
+  launch, clear it and regenerate the folder. The plain NEXTN recipe uses CUTLASS.
+- **Checking a container setup.** `--check` reads the device selection, rank
+  count and scale selector from the generated launch files. If the launcher
+  leaves the selector unset, it takes the value from your shell. If you change
+  the profile in your settings, regenerate the folder before launching it.
+  Saving checks the proposed settings and writes a new folder, leaving the old
+  one available. Device checks run offline. Confirm physical GPU IDs with
+  `nvidia-smi -L`.
 - **HiCache:** RAM prefix-cache size in decimal GB. Profile defaults are 32 GB
   for Flash-Next and 96 GB for 27B. On either DFlash2 profile the draft keeps
   its own host cache on top of that figure, so the saved number is not the whole
@@ -121,8 +135,7 @@ optimization flags.
 
 ## Updating the setup files
 
-Use the setup files from the same release as your runtime or image. The old
-v2.5.3 `setup1` files belong to that release.
+The [standalone 3.2.1 configurator update](https://github.com/jpezzulli/sglang-rtxpro6000/tree/a7ba2e33bace9b2426781a744eb59a25637ebf3e) adds the two-GPU preflight and works with the published 3.2.1 runtime and image. For other runtime versions, use their matching setup files.
 Keep the configuration you currently use, generate a new one with the new
 checkout, and use its printed command when you are ready to switch.
 

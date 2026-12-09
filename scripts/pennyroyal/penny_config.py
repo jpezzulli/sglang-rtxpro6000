@@ -462,10 +462,11 @@ NATIVE_KEYS: tuple[KeySpec, ...] = (
     ),
     KeySpec(
         "GPU",
-        "GPU index or UUID used for the model",
+        "GPU index or UUID used for the model, or a comma-separated list of "
+        "them for a multi-rank launch (e.g. 0,1)",
         "gpu",
         default="0",
-        prompt="GPU index or UUID",
+        prompt="GPU index or UUID (or a list, e.g. 0,1)",
     ),
 )
 
@@ -523,10 +524,11 @@ CONTAINER_KEYS: tuple[KeySpec, ...] = (
     ),
     KeySpec(
         "NVIDIA_GPU",
-        "GPU index or UUID the container reserves",
+        "GPU index or UUID the container reserves, or a comma-separated list "
+        "of them for a multi-rank launch (e.g. 0,1)",
         "gpu",
         default="0",
-        prompt="GPU index or UUID",
+        prompt="GPU index or UUID (or a list, e.g. 0,1)",
     ),
     KeySpec(
         "PENNYROYAL_PORT",
@@ -834,9 +836,20 @@ def validate_value(spec: KeySpec, value: str, source: str) -> str:
                 f"and 65535, got {value!r}"
             )
         return value
-    if kind in ("token", "gpu"):
-        if kind == "gpu" and _INT_RE.match(value):
-            return value
+    if kind == "gpu":
+        # One device or an ordered list of them, in the form both launch paths
+        # take: the native recipe receives it as CUDA_VISIBLE_DEVICES and the
+        # generated run.sh passes it to `--gpus "device=…"` unchanged. The plan
+        # check applies the same parser to an inherited value (see
+        # device_selection), so a saved list and an ambient one mean the same.
+        _, junk = device_selection(value)
+        if junk:
+            raise ConfigError(
+                f"{source}: {spec.name}={value!r} names {', '.join(junk)} where a "
+                f"device belongs; {DEVICE_RULE}"
+            )
+        return value
+    if kind == "token":
         if not _TOKEN_RE.match(value):
             raise ConfigError(
                 f"{source}: {spec.name} may not contain spaces, "
@@ -873,6 +886,9 @@ class Issue:
     level: str  # "error" or "warn"
     message: str
     key: str = ""  # managed key this issue can be fixed by, when known
+    # A deterministic refusal (a topology these settings cannot house) is not
+    # something "save anyway" can settle: the setup must repair it or cancel.
+    overridable: bool = True
 
 
 @dataclass
@@ -1287,12 +1303,22 @@ def build_plan(
     repo_root: Optional[Path] = None,
     *,
     check_mounted_cache: bool = True,
+    adopt_generated: bool = True,
 ) -> Plan:
+    """One plan over the settings a launch will use.
+
+    `adopt_generated` is false while the beta configurator is validating a save it
+    has not written yet: an existing folder's frozen values describe the launch
+    that folder will start, not the proposal, and letting them answer for the
+    proposal could approve a set that cannot start.
+    """
     if mode != config.mode:
         raise ConfigError(f"config mode mismatch: {mode} != {config.mode}")
     if mode == "native":
         return _plan_native(config, environ, repo_root)
-    return _plan_container(config, environ, repo_root, check_mounted_cache)
+    return _plan_container(
+        config, environ, repo_root, check_mounted_cache, adopt_generated
+    )
 
 
 def _profile_line(config: Config) -> str:
@@ -1441,6 +1467,7 @@ def _plan_native(
     )
     disk_tier = plan.env.get("NIXL", "on")
     _profile_pinned_issues(plan)
+    _topology_issues(plan, environ)
     _mm_preprocess_cache_issues(plan, environ)
     # With the disk tier off the recipe needs no NIXL root at all, so a missing
     # or unwritable one must not hold the launch up (and nothing is deleted).
@@ -1549,6 +1576,368 @@ def _profile_pinned_issues(plan: Plan) -> None:
                     key=name,
                 )
             )
+
+
+# A device selection is the list the launchers themselves take: CUDA device
+# indices and GPU/MIG instance identifiers, comma-separated, in the order the
+# launch should receive them (CUDA matches a unique UUID prefix, so an
+# abbreviated UUID stays a valid id). Nothing here resolves an id to a physical
+# card or looks at hardware, so a saved value and an inherited one are read by
+# one parser.
+_GPU_INDEX_RE = re.compile(r"^[0-9]+$")
+_GPU_ID_RE = re.compile(r"^(?:GPU|MIG)-[0-9A-Za-z][0-9A-Za-z/:_-]*$")
+DEVICE_RULE = (
+    "each device is an index (0, 1) or a UUID (GPU-…), named once and "
+    "comma-separated (for example 0,1)"
+)
+
+
+def device_selection(value: str) -> tuple[list[str], list[str]]:
+    """The device ids a selection names, in order, and the members that are junk.
+
+    Numeric ids are canonicalised textually (`007` is index 7 and `0,00` names
+    one card twice) without converting an arbitrarily long digit string, and a
+    UUID stays opaque. A member that is neither form is junk and proves no
+    device at all, which is what an inherited value needs: that route never
+    passed the saved-file validator, and `0,,1` names two cards and a nothing.
+    """
+    ids: list[str] = []
+    junk: list[str] = []
+    for item in value.split(","):
+        if _GPU_INDEX_RE.match(item):
+            ids.append(item.lstrip("0") or "0")
+        elif _GPU_ID_RE.match(item):
+            ids.append(item)
+        else:
+            junk.append(repr(item))
+    return ids, junk
+
+
+PACKED_MOE_RUNNER = "flashinfer_sm12x_nvfp4_penny"
+MOE_RUNNER_KEY = "PENNY_MOE_RUNNER_BACKEND"
+# profile -> the ranks whose recipe can serve packed expert block scales at all:
+# qfn-execution.sh refuses packed above TP1, and serve-flash-next.sh runs the
+# CUTLASS runner. A profile absent here never reads the selector, so this
+# preflight says nothing about it and stays out of backend selection generally.
+PACKED_SCALES_RANKS = {"next": (1,), "next-plain": ()}
+
+
+def _device_count_issue(
+    plan: Plan,
+    key: str,
+    listed: str,
+    native: bool,
+    tp: int,
+    required: int,
+    sidecar: str,
+) -> None:
+    """Report how this device list reads, and how many devices it proves.
+
+    The list is only evidence when every member is a device id named once. A
+    repeated id is one card asked for twice, which the CUDA visibility parser
+    refuses outright; natively, an index mixed with a UUID truncates to the
+    leading indices, so that list cannot show a multi-rank launch its ranks.
+    Docker device ids keep their own meaning, and a list too narrow for the
+    ranks is the separate, ordinary complaint.
+    """
+    route = (
+        "the native launcher exports this list as CUDA_VISIBLE_DEVICES"
+        if native
+        else "the generated run.sh reserves exactly this list with " "--gpus device=…"
+    )
+    example = "0,1" if required < 3 else "0,1,2"
+    ids, junk = device_selection(listed)
+    problems = []
+    if junk:
+        problems.append(f"names {', '.join(junk)} where a device belongs")
+    repeated = sorted({item for item in ids if ids.count(item) > 1})
+    if repeated:
+        problems.append(
+            f"names {', '.join(repeated)} twice, which is one card asked for twice"
+        )
+    kinds = {"index" if _GPU_INDEX_RE.match(item) else "uuid" for item in ids}
+    if native and len(kinds) == 2:
+        problems.append(
+            "mixes indices with UUIDs, which the CUDA visibility parser truncates "
+            "to the leading indices"
+        )
+    # An abbreviation and a longer id it is the start of cannot be two cards: one
+    # of them names a prefix, so the list identifies a single device (or none) and
+    # cannot show a two-rank launch its ranks. Independent abbreviations, and
+    # Docker's own device ids, are untouched.
+    uuids = [item for item in ids if not _GPU_INDEX_RE.match(item)]
+    prefixes = sorted(
+        {
+            short
+            for short in uuids
+            for long in uuids
+            if long != short and long.startswith(short)
+        }
+    )
+    if native and prefixes:
+        problems.append(
+            f"names {', '.join(prefixes)} as the start of another id in the list, "
+            "which cannot identify a second card"
+        )
+    if problems:
+        plan.issues.append(
+            Issue(
+                "error",
+                f"{key}={listed} {', '.join(problems)}. Name each device once, as "
+                f"an index or a UUID, in the order the launch should receive them "
+                f"(for example {example}): {route}.",
+                key=key,
+                overridable=False,
+            )
+        )
+        return
+    if len(dict.fromkeys(ids)) < required:
+        plan.issues.append(
+            Issue(
+                "error",
+                f"TP_SIZE={tp} needs {required} distinct GPU device(s){sidecar}, "
+                f"but {key}={listed or 'nothing'} names {len(set(ids))}. Name each "
+                f"device once in {key}, in the order the launch should receive them "
+                f"(for example {example}): {route}. Or lower TP_SIZE.",
+                key=key,
+                overridable=False,
+            )
+        )
+
+
+def _packed_scales_issue(plan: Plan, environ: dict[str, str], tp: int) -> None:
+    """Refuse packed expert scales on a topology that cannot carry them."""
+    ranks = PACKED_SCALES_RANKS.get(plan.config.profile)
+    saved = plan.env.get(MOE_RUNNER_KEY)
+    chosen = (saved if saved is not None else environ.get(MOE_RUNNER_KEY, "")).strip()
+    # The value the launch will really see: what an existing generated folder
+    # froze or the settings save outranks the caller's shell, and only a key
+    # neither states is inherited. A blank is the explicit "the recipe decides",
+    # refused here exactly as it is on the launch line.
+    if ranks is None or chosen != PACKED_MOE_RUNNER or tp in ranks:
+        return
+    origin = plan.origins.get(MOE_RUNNER_KEY, "") if saved is not None else ""
+    if origin == "generated launch files":
+        fix = (
+            f"the generated run.sh freezes it: re-save the setup naming the "
+            f"model's default scales, or delete that -e line in "
+            f"{plan.launch_dir / 'run.sh'}"
+        )
+    elif origin == "inherited by the generated launcher":
+        fix = (
+            f"run.sh forwards it from your shell: unset {MOE_RUNNER_KEY}, or lower "
+            f"TP_SIZE (a value in the settings file reaches this folder only when "
+            f"it is regenerated)"
+        )
+    elif saved is not None and (
+        origin.startswith("saved") or MOE_RUNNER_KEY in plan.config.unknown
+    ):
+        fix = (
+            f"it is saved in {plan.config.path or 'the settings file'}: delete or "
+            f"blank that line"
+        )
+    else:
+        fix = (
+            f"it is inherited from your shell: unset {MOE_RUNNER_KEY}, or save it "
+            f"blank so the recipe decides"
+        )
+    if plan.config.profile == "next":
+        message = (
+            f"{MOE_RUNNER_KEY}={PACKED_MOE_RUNNER} asks for packed expert block "
+            f"scales, and packed scales are single-rank: the layout and its scratch "
+            f"are built for unsharded experts, so the recipe refuses them at {tp} "
+            f"ranks rather than serve the model's default scales to an operator who "
+            f"asked to pack. At TP_SIZE=2 an unset or blank selector selects those "
+            f"default scales (flashinfer_sm12x_nvfp4), and flashinfer_cutlass is "
+            f"the optional CUTLASS control. To keep {tp} ranks, {fix}; to pack, "
+            f"lower TP_SIZE to 1."
+        )
+        issue_key = "TP_SIZE"
+    else:
+        message = (
+            f"{MOE_RUNNER_KEY}={PACKED_MOE_RUNNER} asks for packed expert block "
+            f"scales, and the {plan.config.profile} recipe runs the CUTLASS runner: "
+            f"it has no SM12x target to pack at any TP_SIZE, so it refuses the name "
+            f"rather than ignore it. To clear the request, {fix}; to pack at all, "
+            f"choose the next profile."
+        )
+        issue_key = ""
+    plan.issues.append(Issue("error", message, key=issue_key, overridable=False))
+
+
+def _topology_issues(plan: Plan, environ: dict[str, str]) -> None:
+    """Refuse a topology these settings ask for but cannot house, with no GPU.
+
+    Two rules the shipped recipes apply at launch, read here from the effective
+    settings rather than from the hardware: ranks may not exceed the devices
+    this launch names (configs/pennyroyal/tp-devices.sh, whose preprocessor
+    sizing is copied below), and packed expert scales are single-rank only. So
+    --check touches no device, and setup cannot call the file ready.
+    """
+    native = plan.config.mode == "native"
+    key = "GPU" if native else "NVIDIA_GPU"
+    # A recipe that pins its own TP1 is not moved by a saved TP_SIZE (the pinned
+    # check above says so), and a preprocessor outside the model ranks is one
+    # device more rather than one of the ranks.
+    pinned = PROFILE_PINNED_KEYS.get(plan.config.profile, {}).get("TP_SIZE", "")
+    wanted = plan.env.get("TP_SIZE", "")
+    if plan.origins.get("TP_SIZE") != "generated launch files":
+        # Native recipes and fresh saves supply a default. A generated startup
+        # passes its literal assignment (including an invalid blank) to its guard.
+        wanted = pinned or wanted or "1"
+    try:
+        rank_count = validate_value(
+            specs_for(plan.config.mode)["TP_SIZE"], wanted, "launch settings"
+        )
+        tp = int(rank_count)
+    except (ConfigError, ValueError):
+        plan.issues.append(
+            Issue(
+                "error",
+                f"Invalid TP_SIZE={wanted!r}. Enter a positive integer such as 1 or 2.",
+                key="TP_SIZE",
+                overridable=False,
+            )
+        )
+        return
+    required = tp
+    sidecar = ""
+    preprocess = plan.env.get("SGLANG_MM_PREPROCESS_DEVICE", "")
+    index = preprocess.removeprefix("cuda:")
+    if preprocess.startswith("cuda:") and _INT_RE.match(index) and int(index) >= tp:
+        required = int(index) + 1
+        sidecar = f" + the {preprocess} preprocessor"
+    listed = plan.env.get("CUDA_VISIBLE_DEVICES" if native else key, "")
+    if native and listed == "" and "CUDA_VISIBLE_DEVICES" in plan.env:
+        # A blank saved CUDA_VISIBLE_DEVICES is the forwarded legacy key, not
+        # zero devices: it asks the recipe for its own 0..TP_SIZE-1 list (the 27b
+        # recipe's TP1 literal resolves to device 0). That list is exactly as
+        # wide as the ranks, so only a dedicated preprocessor outgrows it.
+        if required > tp:
+            plan.issues.append(
+                Issue(
+                    "error",
+                    f"A blank CUDA_VISIBLE_DEVICES leaves the devices to the "
+                    f"recipe, which names the {tp} rank device(s) 0..{tp - 1}, and "
+                    f"TP_SIZE={tp}{sidecar} needs {required}: name them (for "
+                    f"example {'0,1' if required < 3 else '0,1,2'}) or move the "
+                    f"preprocessor onto a model rank.",
+                    key=key,
+                    overridable=False,
+                )
+            )
+    else:
+        _device_count_issue(plan, key, listed, native, tp, required, sidecar)
+    _packed_scales_issue(plan, environ, tp)
+
+
+_FROZEN_GPU_RE = re.compile(r"^GPU=([^$\n]*)$", re.MULTILINE)
+_FROZEN_STARTUP_RES = {
+    "TP_SIZE": re.compile(r"^[ \t]*(?:export[ \t]+)?TP_SIZE=([^$\n]*)$", re.MULTILINE),
+    "SGLANG_MM_PREPROCESS_DEVICE": re.compile(
+        r"^[ \t]*export[ \t]+SGLANG_MM_PREPROCESS_DEVICE=([^$\n]*)$", re.MULTILINE
+    ),
+}
+_FROZEN_SELECTOR_RE = re.compile(
+    r"^[ \t]*-e PENNY_MOE_RUNNER_BACKEND=([^\s]*)$", re.MULTILINE
+)
+
+
+def _frozen_assignment(text: str, pattern: re.Pattern) -> Optional[str]:
+    """One literal assignment this configurator emitted, or nothing at all.
+
+    Only the exact shape `container_launch_files` writes is read -- one line,
+    plain or single-quoted, never a shell expansion -- so the shipped example
+    (`GPU="${NVIDIA_GPU:-0}"`), an edit that computes the value, an edit holding
+    a list with a space in it, and a repeated line are all simply not a frozen
+    setting. No shell is parsed and no user code runs.
+    """
+    found = pattern.findall(text)
+    if len(found) != 1:
+        return None
+    value = found[0].strip()
+    if value.startswith("'") and value.endswith("'") and len(value) > 1:
+        value = value[1:-1]
+    if "$" in value or " " in value:
+        return None
+    return value
+
+
+def _launch_file_text(path: Path) -> str:
+    """The text of one generated launch file, or nothing when there is none."""
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _adopt_generated_launch_settings(
+    plan: Plan, startup_name: str, environ: dict[str, str]
+) -> None:
+    """Let an existing generated folder say what it will actually launch.
+
+    The generated files carry the settings themselves and the container reads
+    only them, so on a later --check they outrank the settings file they were
+    generated from and the caller's shell. Otherwise a folder that froze
+    TP_SIZE=2 could be judged at TP1 by a shell that exports nothing, and a
+    folder that froze the recipe's default scales could be refused over a later
+    export its launcher cannot pass. One knob stays inheritable: run.sh forwards
+    the expert-scale selector from the caller when its own docker arguments do
+    not state it, so for such a folder the current environment -- not a value
+    somebody has since written into the settings file, which the launch never
+    reads -- is what decides. Nothing here is saved over: a wizard creating a new
+    set is validated on its own answers (see build_plan's adopt_generated flag),
+    because the old folder is about to be left behind.
+    """
+    directory = plan.launch_dir
+    if directory is None:
+        return
+    run_text = _launch_file_text(Path(directory) / "run.sh")
+    if not run_text:
+        return
+    gpu = _frozen_assignment(run_text, _FROZEN_GPU_RE)
+    if gpu is None:
+        return  # no generated launch here, or not the narrow emitted form
+    # A plain ./run.sh uses the profile chosen when this folder was generated.
+    # An explicit CLI profile instead supplies its own --startup argument.
+    if not plan.config.cli_profile:
+        lines = run_text.splitlines()
+        for profile, filename in STARTUP_BY_PROFILE.items():
+            if (
+                filename != startup_name
+                and f'STARTUP="$SCRIPT_DIR/config/{filename}"' in lines
+            ):
+                plan.issues.append(
+                    Issue(
+                        "error",
+                        f"run.sh selects {profile} ({filename}), but the settings select "
+                        f"{plan.config.profile}. Use the matching settings or regenerate "
+                        "the container folder for the new profile.",
+                        key=PROFILE_KEY,
+                        overridable=False,
+                    )
+                )
+                return
+    # run.sh forwards the selector only when its own arguments do not state it,
+    # and then from the caller's environment: a value somebody has since written
+    # into the settings file reaches this folder only when it is regenerated.
+    frozen = {"NVIDIA_GPU": gpu}
+    selector = _frozen_assignment(run_text, _FROZEN_SELECTOR_RE)
+    selector_origin = "generated launch files"
+    if selector is None:
+        selector = environ.get(MOE_RUNNER_KEY, "").strip()
+        selector_origin = "inherited by the generated launcher"
+    frozen[MOE_RUNNER_KEY] = selector
+    startup_text = _launch_file_text(Path(directory) / "config" / startup_name)
+    for name, pattern in _FROZEN_STARTUP_RES.items():
+        value = _frozen_assignment(startup_text, pattern)
+        if value is not None:
+            frozen[name] = value
+    for name, value in frozen.items():
+        plan.env[name] = value
+        plan.origins[name] = (
+            selector_origin if name == MOE_RUNNER_KEY else ("generated launch files")
+        )
 
 
 def profile_unavailable(profile: str, name: str) -> bool:
@@ -1909,6 +2298,7 @@ def _plan_container(
     environ: dict[str, str],
     repo_root: Optional[Path],
     check_mounted_cache: bool = True,
+    adopt_generated: bool = True,
 ) -> Plan:
     """Plan the ordinary prebuilt-container launch: run.sh plus mounted files.
 
@@ -2043,6 +2433,14 @@ def _plan_container(
                 f"{launch_dir / 'run.sh'}",
             )
         )
+    # When the folder already exists, its generated files are the launch: the
+    # topology they emitted outranks these settings and this shell, because the
+    # container reads only those files and run.sh options would repeat them. A
+    # save of a new set is the exception -- those answers are what will be
+    # written, and the folder being left behind has no vote.
+    if adopt_generated:
+        _adopt_generated_launch_settings(plan, startup_name, environ)
+    gpu = plan.env.get("NVIDIA_GPU") or gpu
     # The models root is bind-mounted read-only, so it only has to exist and be
     # readable here; the cache roots must be writable by the configured runtime
     # identity. We report that assumption; we never chown or sudo. With the
@@ -2137,6 +2535,7 @@ def _plan_container(
                 if issue:
                     plan.issues.append(issue)
     _profile_pinned_issues(plan)
+    _topology_issues(plan, environ)
     _mm_preprocess_cache_issues(plan, environ)
 
     if check_mounted_cache:

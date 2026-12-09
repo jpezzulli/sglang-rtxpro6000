@@ -1119,9 +1119,299 @@ class NativePlanTests(FixtureMixin):
             pc.validate_value(pc.specs_for("native")["GPU"], "GPU-abcdef", "t"),
             "GPU-abcdef",
         )
-        for bad in ("0 1", "0,1", "card 0"):
+        # The list form is what a multi-rank launch names (CUDA_VISIBLE_DEVICES
+        # and `--gpus device=…` both take exactly this), and the order is kept.
+        for good in ("0,1", "1,0", "GPU-abcdef,GPU-12345", "0,GPU-abcdef"):
+            self.assertEqual(
+                pc.validate_value(pc.specs_for("native")["GPU"], good, "t"), good
+            )
+        for bad in ("0 1", "card 0", "0,", "0,,1", "0, 1"):
             with self.assertRaises(pc.ConfigError):
                 pc.validate_value(pc.specs_for("native")["GPU"], bad, "t")
+        self.assertEqual(
+            pc.validate_value(pc.specs_for("container")["NVIDIA_GPU"], "0,1", "t"),
+            "0,1",
+        )
+
+    # --- the two-GPU preflight: TP ranks, devices, and packed scales -------
+
+    def test_tp2_on_one_configured_device_is_refused_before_the_recipe(self):
+        # The recipe refuses this with torch's device count at launch; the plan
+        # check says it from the settings, so --check stays GPU-free and a
+        # real one-device choice is never called ready for two ranks.
+        errors = self.native_plan(self.native_env(GPU="0", TP_SIZE="2")).errors
+        self.assertEqual([issue.key for issue in errors], ["GPU"])
+        self.assertIn("TP_SIZE=2 needs 2 distinct GPU device(s)", errors[0].message)
+        self.assertIn("GPU=0 names 1", errors[0].message)
+        self.assertIn("for example 0,1", errors[0].message)
+        self.assertIn("CUDA_VISIBLE_DEVICES", errors[0].message)
+        # A deterministic refusal is not a 'save anyway' candidate.
+        self.assertFalse(errors[0].overridable)
+
+    def test_an_ordered_device_pair_is_the_valid_tp2_route(self):
+        # Both cards named, in the operator's own order, and nothing else moves.
+        plan = self.native_plan(self.native_env(GPU="1,0", TP_SIZE="2"))
+        self.assertEqual(plan.errors, [])
+        self.assertEqual(plan.env["CUDA_VISIBLE_DEVICES"], "1,0")
+        self.assertIn("GPU: 1,0", "\n".join(plan.summary))
+        self.assertEqual(
+            plan.argv,
+            [str(self.repo / "configs/pennyroyal/serve-flash-next-frspec.sh")],
+        )
+
+    def test_a_repeated_device_is_refused_however_it_is_spelled(self):
+        # Canonicalising is textual, not numeric, and no duplicate is quietly
+        # deduplicated while the original list is still launched: torch's
+        # visibility parser refuses a list with a repeated id outright, so
+        # `0,1,1` is refused even where two distinct ids would satisfy TP2.
+        self.assertEqual(pc.device_selection("0,00,7"), (["0", "0", "7"], []))
+        self.assertEqual(pc.device_selection("0" * 40 + "1,1"), (["1", "1"], []))
+        errors = self.native_plan(self.native_env(GPU="0,00")).errors
+        self.assertIn("GPU=0,00 names 0 twice", errors[0].message)
+        errors = self.native_plan(self.native_env(GPU="0,1,1", TP_SIZE="2")).errors
+        self.assertIn("names 1 twice", errors[0].message)
+        self.assertNotIn("needs 2 distinct GPU device(s)", errors[0].message)
+        self.assertEqual([issue.key for issue in errors], ["GPU"])
+        self.assertFalse(errors[0].overridable)
+
+    def test_a_native_mixed_index_and_uuid_list_proves_no_devices(self):
+        # The CUDA visibility parser truncates a mixed list to the leading
+        # indices, so it cannot show a two-rank launch its ranks; a list of one
+        # kind, and the single forms, keep working.
+        errors = self.native_plan(
+            self.native_env(GPU="0,GPU-abcdef", TP_SIZE="2")
+        ).errors
+        self.assertIn("mixes indices with UUIDs", errors[0].message)
+        self.assertNotIn("needs 2 distinct GPU device(s)", errors[0].message)
+        self.assertEqual(
+            self.native_plan(
+                self.native_env(TP_SIZE="2"),
+                environ={"CUDA_VISIBLE_DEVICES": "GPU-abcdef,GPU-12345"},
+            ).errors,
+            [],
+        )
+        self.assertEqual(self.native_plan(self.native_env(GPU="GPU-abcdef")).errors, [])
+
+    def test_an_inherited_device_list_is_parsed_by_the_same_rules(self):
+        # An ambient CUDA_VISIBLE_DEVICES never passed through the saved-file
+        # validator, so junk members are refused here rather than counted -- and
+        # no hardware lookup is involved either way.
+        def inherited(value: str, tp: str = "2") -> str:
+            return self.messages(
+                self.native_plan(
+                    self.native_env(TP_SIZE=tp, GPU=None),
+                    environ={"CUDA_VISIBLE_DEVICES": value},
+                ),
+                "error",
+            )
+
+        self.assertIn("names '' where a device belongs", inherited("0,,1"))
+        self.assertIn("names 'banana'", inherited("0,banana"))
+        self.assertIn("names ' 1'", inherited("0, 1"))
+        # The malformed member is reported at TP1 too, where the count alone
+        # would have hidden it, and a saved one fails at load instead.
+        self.assertIn("names 'banana'", inherited("0,banana", tp=""))
+        with self.assertRaises(pc.ConfigError):
+            self.native_plan(self.native_env(GPU="0,banana", TP_SIZE="2"))
+
+    def test_a_saved_blank_legacy_device_key_asks_for_the_recipe_range(self):
+        # CUDA_VISIBLE_DEVICES saved blank is the forwarded legacy key, not zero
+        # devices: the maintained recipe derives its own 0..TP_SIZE-1 list (and
+        # the 27b recipe's pinned TP1 resolves to device 0), which is exactly as
+        # wide as the ranks -- so only a dedicated preprocessor outgrows it.
+        blank = {**self.native_env(TP_SIZE="2"), "CUDA_VISIBLE_DEVICES": ""}
+        plan = self.native_plan(blank)
+        self.assertEqual(plan.errors, [])
+        self.assertEqual(plan.env["CUDA_VISIBLE_DEVICES"], "")
+        sidecar = self.native_plan(
+            {
+                **self.native_env(TP_SIZE="2", SGLANG_MM_PREPROCESS_DEVICE="cuda:2"),
+                "CUDA_VISIBLE_DEVICES": "",
+            }
+        )
+        self.assertIn(
+            "leaves the devices to the recipe", self.messages(sidecar, "error")
+        )
+        self.assertIn("needs 3", self.messages(sidecar, "error"))
+        legacy_27b = self.native_plan(
+            {
+                **self.native_env(
+                    TARGET_MODEL=str(self.dense_model),
+                    DRAFT_MODEL=str(self.draft_model),
+                    CUDA_VISIBLE_DEVICES="",
+                )
+            },
+            profile="27b",
+        )
+        self.assertEqual(legacy_27b.errors, [])
+
+    def test_the_preprocessing_sidecar_stays_the_extra_device_it_always_was(self):
+        # The recipe's own sizing: the model ranks take the logical devices
+        # 0..TP-1, and a preprocessor named outside that range is one device
+        # more rather than one of the ranks.
+        def messages(devices: str, tp: str, preprocess: str) -> str:
+            return self.messages(
+                self.native_plan(
+                    self.native_env(
+                        GPU=devices, TP_SIZE=tp, SGLANG_MM_PREPROCESS_DEVICE=preprocess
+                    )
+                ),
+                "error",
+            )
+
+        self.assertIn(
+            "needs 3 distinct GPU device(s) + the cuda:2 preprocessor",
+            messages("0,1", "2", "cuda:2"),
+        )
+        self.assertEqual(messages("0,1,2", "2", "cuda:2"), "")
+        self.assertEqual(messages("0,1", "2", "cuda:1"), "")
+        self.assertEqual(messages("0,1", "2", "cpu"), "")
+        self.assertEqual(messages("0", "", "cpu"), "")
+        # The bounded example stays bounded however many ranks are requested.
+        self.assertIn("for example 0,1,2", messages("0", "4", "cpu"))
+
+    def test_packed_scales_on_one_device_stay_the_qualified_tp1_launch(self):
+        plan = self.native_plan(
+            self.native_env(GPU="0", PENNY_MOE_RUNNER_BACKEND=pc.PACKED_MOE_RUNNER)
+        )
+        self.assertEqual(plan.errors, [])
+        self.assertEqual(plan.env["PENNY_MOE_RUNNER_BACKEND"], pc.PACKED_MOE_RUNNER)
+
+    def test_packed_scales_at_tp2_are_refused_and_say_what_tp2_selects(self):
+        # Two devices are named here, so this failure is independent of the
+        # device count above: only the packed-scales rule can fire. The wording
+        # keeps the TP2 default (the model's default scales) apart from the
+        # optional CUTLASS control, and says where the stale request came from.
+        errors = self.native_plan(
+            self.native_env(
+                GPU="0,1", TP_SIZE="2", PENNY_MOE_RUNNER_BACKEND=pc.PACKED_MOE_RUNNER
+            )
+        ).errors
+        self.assertEqual([issue.key for issue in errors], ["TP_SIZE"])
+        self.assertFalse(errors[0].overridable)
+        message = errors[0].message
+        self.assertIn("packed scales are single-rank", message)
+        self.assertIn("default scales (flashinfer_sm12x_nvfp4)", message)
+        self.assertIn("flashinfer_cutlass is the optional CUTLASS control", message)
+        self.assertIn("it is saved in", message)
+        self.assertIn("delete or blank that line", message)
+        self.assertNotIn("distinct GPU device(s)", message)
+        # At TP2 the default scales, the CUTLASS control and an unset selector
+        # are all launches this preflight leaves alone.
+        for runner in ("flashinfer_sm12x_nvfp4", "flashinfer_cutlass", ""):
+            self.assertEqual(
+                self.native_plan(
+                    self.native_env(
+                        GPU="0,1", TP_SIZE="2", PENNY_MOE_RUNNER_BACKEND=runner
+                    )
+                ).errors,
+                [],
+                runner,
+            )
+
+    def test_the_packed_refusal_reads_the_value_the_launch_will_see(self):
+        # An ambient export is this launch's value while the key stays unsaved,
+        # and a saved blank is the explicit "the recipe decides" answer that
+        # suppresses it -- the precedence every other setting has.
+        ambient = self.native_plan(
+            self.native_env(GPU="0,1", TP_SIZE="2"),
+            environ={"PENNY_MOE_RUNNER_BACKEND": pc.PACKED_MOE_RUNNER},
+        )
+        messages = self.messages(ambient, "error")
+        self.assertIn("packed scales are single-rank", messages)
+        self.assertIn("it is inherited from your shell", messages)
+        suppressed = self.native_plan(
+            {
+                **self.native_env(GPU="0,1", TP_SIZE="2"),
+                "PENNY_MOE_RUNNER_BACKEND": "",
+            },
+            environ={"PENNY_MOE_RUNNER_BACKEND": pc.PACKED_MOE_RUNNER},
+        )
+        self.assertEqual(suppressed.errors, [])
+        self.assertEqual(suppressed.env["PENNY_MOE_RUNNER_BACKEND"], "")
+
+    def test_the_plain_nextn_recipe_is_never_asked_to_pack(self):
+        # serve-flash-next.sh runs the CUTLASS runner at any topology and refuses
+        # the packed name; the FR-Spec profile beside it keeps packed TP1. The
+        # next-plain wording recommends no SM12x override, because that recipe
+        # has no SM12x runner to name.
+        messages = self.messages(
+            self.native_plan(
+                self.native_env(PENNY_MOE_RUNNER_BACKEND=pc.PACKED_MOE_RUNNER),
+                profile="next-plain",
+            ),
+            "error",
+        )
+        self.assertIn("runs the CUTLASS runner", messages)
+        self.assertIn("no SM12x target to pack at any TP_SIZE", messages)
+        self.assertIn("choose the next profile", messages)
+        self.assertNotIn("flashinfer_sm12x_nvfp4) here", messages)
+        # The DFlash2 recipe names no target runner at all, so it is outside
+        # this rule: an unrelated saved selector is forwarded, not refused.
+        self.assertEqual(
+            self.native_plan(
+                self.native_env(
+                    GPU="0,1",
+                    TP_SIZE="2",
+                    DRAFT_MODEL=str(self.custom_model),
+                    PENNY_MOE_RUNNER_BACKEND=pc.PACKED_MOE_RUNNER,
+                ),
+                profile="next-dflash2",
+            ).errors,
+            [],
+        )
+
+    def test_the_packed_refusal_matches_the_recipe_selector(self):
+        # One drift guard against the rule itself: the shipped helper is what
+        # both FR-Spec entry points run, so ask it about the two topologies this
+        # check predicts and require the same answer. The rest of the selector
+        # matrix belongs to test_penny_recipes.py.
+        helper = ROOT / "configs" / "pennyroyal" / "qfn-execution.sh"
+
+        def recipe_refuses(tp: str) -> bool:
+            run = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'set -euo pipefail; source "{helper}"; '
+                    f"pennyroyal_frspec_moe_runner {tp} frspec",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "PENNY_MOE_RUNNER_BACKEND": pc.PACKED_MOE_RUNNER,
+                },
+            )
+            return run.returncode != 0
+
+        for tp in ("1", "2"):
+            errors = self.native_plan(
+                self.native_env(
+                    GPU="0,1", TP_SIZE=tp, PENNY_MOE_RUNNER_BACKEND=pc.PACKED_MOE_RUNNER
+                )
+            ).errors
+            refused = any("packed scales" in issue.message for issue in errors)
+            self.assertEqual(refused, recipe_refuses(tp), f"TP_SIZE={tp}")
+
+    def test_the_27b_pinned_tp1_is_not_counted_against_the_device_list(self):
+        # That recipe's launch line pins TP1, so the saved TP2 is refused as a
+        # knob the profile does not have -- not as a missing second card.
+        messages = self.messages(
+            self.native_plan(
+                self.native_env(
+                    TARGET_MODEL=str(self.dense_model),
+                    DRAFT_MODEL=str(self.draft_model),
+                    GPU="0",
+                    TP_SIZE="2",
+                ),
+                profile="27b",
+            ),
+            "error",
+        )
+        self.assertIn("is not a setting of the 27b profile", messages)
+        self.assertNotIn("distinct GPU device(s)", messages)
 
     def test_unknown_keys_are_preserved_and_exported(self):
         values = dict(self.native_env())
@@ -1605,6 +1895,7 @@ class ContainerPlanTests(FixtureMixin):
         values: dict[str, str],
         profile: str = "next",
         environ: dict[str, str] | None = None,
+        adopt_generated: bool = True,
     ) -> pc.Plan:
         self.env_file.write_text(
             pc.serialize_env(
@@ -1613,7 +1904,13 @@ class ContainerPlanTests(FixtureMixin):
             )
         )
         config = pc.load_config("container", self.env_file, environ or {}, self.repo)
-        return pc.build_plan("container", config, environ or {}, repo_root=self.repo)
+        return pc.build_plan(
+            "container",
+            config,
+            environ or {},
+            repo_root=self.repo,
+            adopt_generated=adopt_generated,
+        )
 
     def base_values(self) -> dict[str, str]:
         (self.base / "cache").mkdir(exist_ok=True)
@@ -1788,6 +2085,257 @@ class ContainerPlanTests(FixtureMixin):
         self.assertNotIn("/bad/ambient", " ".join(argv))
         self.assertEqual(
             argv[-3:], ["exec", "bash", "/config/start-flash-next-frspec.sh"]
+        )
+
+    # --- the two-GPU preflight, container side ------------------------------
+
+    def test_tp2_on_one_reserved_device_is_refused_before_the_launch(self):
+        plan = self.container_plan({**self.base_values(), "TP_SIZE": "2"})
+        errors = plan.errors
+        self.assertEqual([issue.key for issue in errors], ["NVIDIA_GPU"])
+        self.assertFalse(errors[0].overridable)
+        message = errors[0].message
+        self.assertIn("TP_SIZE=2 needs 2 distinct GPU device(s)", message)
+        self.assertIn("but NVIDIA_GPU=0 names 1", message)
+        self.assertIn("the generated run.sh reserves exactly this list", message)
+
+    def test_valid_tp2_pair_reaches_docker_as_one_reserved_device_list(self):
+        # The normal generated launch, on the model's default scales: the saved
+        # pair has to survive to docker as the single device list run.sh builds.
+        plan = self.container_plan(
+            {
+                **self.base_values(),
+                "TP_SIZE": "2",
+                "NVIDIA_GPU": "0,1",
+                "PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4",
+            }
+        )
+        self.assertEqual(plan.errors, [])
+        self.assertEqual(plan.argv[plan.argv.index("--gpu") + 1], "0,1")
+        run_sh = self.generated(plan)[self.base / "launch out" / "run.sh"]
+        self.assertIn("GPU=0,1", run_sh)
+        startup = self.generated(plan)[
+            self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
+        ]
+        self.assertIn("\nTP_SIZE=2\n", startup)
+        argv = self.run_printed_command(plan)
+        # docker reads --gpus as CSV, so the pair travels as one quoted item.
+        self.assertEqual(argv[argv.index("--gpus") + 1], '"device=0,1"')
+        self.assertIn("PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4", argv)
+
+    def test_packed_scales_at_tp2_are_refused_with_the_devices_already_satisfied(self):
+        plan = self.container_plan(
+            {
+                **self.base_values(),
+                "TP_SIZE": "2",
+                "NVIDIA_GPU": "0,1",
+                "PENNY_MOE_RUNNER_BACKEND": pc.PACKED_MOE_RUNNER,
+            }
+        )
+        messages = self.messages(plan, "error")
+        self.assertIn("packed scales are single-rank", messages)
+        self.assertNotIn("distinct GPU device(s)", messages)
+
+    def test_one_device_with_packed_scales_still_generates_the_launch(self):
+        plan = self.container_plan(
+            {**self.base_values(), "PENNY_MOE_RUNNER_BACKEND": pc.PACKED_MOE_RUNNER}
+        )
+        self.assertEqual(plan.errors, [])
+        self.assertEqual(plan.argv[plan.argv.index("--gpu") + 1], "0")
+        self.assertIn(
+            "PENNY_MOE_RUNNER_BACKEND=" + pc.PACKED_MOE_RUNNER,
+            self.run_printed_command(plan),
+        )
+
+    # --- an existing generated folder is checked on what it froze -----------
+
+    def regenerate(
+        self,
+        values: dict[str, str],
+        environ: dict[str, str] | None = None,
+        profile: str = "next",
+    ) -> pc.Plan:
+        """Write the launch files one proposal would generate, from empty."""
+        plan = self.container_plan(values, profile=profile, environ=environ)
+        shutil.rmtree(plan.launch_dir, ignore_errors=True)
+        pc.write_container_files(plan)
+        return plan
+
+    def test_invalid_rank_fails_for_inherited_and_generated_values(self):
+        values = self.base_values()
+        native = self.native_plan(self.native_env(), environ={"TP_SIZE": "01"})
+        container = self.container_plan(values, environ={"TP_SIZE": "01"})
+        self.regenerate({**values, "NVIDIA_GPU": "0,1", "TP_SIZE": "2"})
+        startup = Path(values["LAUNCH_DIR"]) / "config" / pc.STARTUP_BY_PROFILE["next"]
+        text = startup.read_text()
+        self.assertIn("TP_SIZE=2\n", text)
+        plans = [native, container]
+        for literal in ("01", ""):
+            startup.write_text(text.replace("TP_SIZE=2\n", f"TP_SIZE={literal}\n", 1))
+            plans.append(self.container_plan(values))
+        for plan in plans:
+            with self.subTest(source=plan.config.source, mode=plan.config.mode):
+                self.assertTrue(
+                    any(e.key == "TP_SIZE" and not e.overridable for e in plan.errors),
+                    plan.errors,
+                )
+
+    def test_existing_folder_reports_profile_mismatch_before_launch(self):
+        values = self.base_values()
+        self.regenerate(values, profile="next-plain")
+        env = {pc.MOE_RUNNER_KEY: pc.PACKED_MOE_RUNNER}
+        plan = self.container_plan(values, profile="next", environ=env)
+        message = self.messages(plan, "error")
+        self.assertIn(pc.STARTUP_BY_PROFILE["next-plain"], message)
+        self.assertIn("regenerate", message)
+        proposal = pc.build_plan(
+            "container", plan.config, env, repo_root=self.repo, adopt_generated=False
+        )
+        self.assertEqual(proposal.errors, [])
+
+    def test_a_generated_folder_is_judged_on_the_topology_it_froze(self):
+        # The review's repro: a pair saved with TP_SIZE inherited and the expert
+        # scales left unsaid. The startup file froze TP_SIZE=2 and run.sh
+        # emitted no selector, so the launcher does forward a later packed
+        # export at two ranks -- which the settings file, silent about both,
+        # cannot say on its own.
+        values = {**self.base_values(), "NVIDIA_GPU": "0,1"}
+        self.regenerate(values, environ={"TP_SIZE": "2"})
+        reloaded = self.container_plan(
+            values, environ={"PENNY_MOE_RUNNER_BACKEND": pc.PACKED_MOE_RUNNER}
+        )
+        self.assertEqual(reloaded.origins["TP_SIZE"], "generated launch files")
+        errors = reloaded.errors
+        self.assertEqual([issue.key for issue in errors], ["TP_SIZE"])
+        self.assertIn("packed scales are single-rank", errors[0].message)
+        # The folder emitted no selector, so the launcher really does forward the
+        # caller's value, and a selector added to the settings file afterwards
+        # changes nothing about this folder -- both say "your shell".
+        self.assertIn("run.sh forwards it from your shell", errors[0].message)
+        self.assertEqual(
+            reloaded.origins["PENNY_MOE_RUNNER_BACKEND"],
+            "inherited by the generated launcher",
+        )
+        self.assertEqual(
+            self.container_plan(
+                {**values, "PENNY_MOE_RUNNER_BACKEND": ""},
+                environ={"PENNY_MOE_RUNNER_BACKEND": pc.PACKED_MOE_RUNNER},
+            ).errors,
+            errors,
+        )
+        # A check that read only the settings file would have called this TP1:
+        # the same file pointed at a folder that does not exist yet is ready.
+        self.assertEqual(
+            self.container_plan(
+                {**values, "LAUNCH_DIR": str(self.base / "no folder here")}
+            ).errors,
+            [],
+        )
+
+    def test_a_saved_selector_does_not_condemn_a_folder_that_never_emitted_it(self):
+        # Same folder, nothing exported this time. run.sh adds no -e for a name
+        # its own arguments do not state, so a selector that only the settings
+        # file carries cannot reach that launch; a proposed regeneration emits it,
+        # and that set is the one that has to be refused.
+        values = {**self.base_values(), "NVIDIA_GPU": "0,1"}
+        self.regenerate(values, environ={"TP_SIZE": "2"})
+        saved = {**values, "PENNY_MOE_RUNNER_BACKEND": pc.PACKED_MOE_RUNNER}
+        existing = self.container_plan(saved, environ={"TP_SIZE": "2"})
+        self.assertEqual(existing.errors, [])
+        self.assertEqual(existing.env["PENNY_MOE_RUNNER_BACKEND"], "", existing.env)
+        self.assertEqual(
+            existing.argv[existing.argv.index("--gpu") + 1],
+            "0,1",
+            "the folder's own device list is what the printed command carries",
+        )
+        proposed = self.container_plan(
+            saved, environ={"TP_SIZE": "2"}, adopt_generated=False
+        )
+        self.assertIn("packed scales are single-rank", self.messages(proposed, "error"))
+        self.assertIn("it is saved in", self.messages(proposed, "error"))
+
+    def test_a_frozen_device_list_is_the_device_list_this_folder_has(self):
+        # The old-folder case: what ./run.sh reserves is what it was written
+        # with, so the settings file cannot be asked what this launch has. The
+        # emitted TP_SIZE and GPU list are read, and a check that saw only the
+        # settings would have called this file TP1 and ready.
+        values = {**self.base_values(), "NVIDIA_GPU": "0", "TP_SIZE": "2"}
+        self.regenerate(values)
+        reloaded = self.container_plan({**self.base_values(), "NVIDIA_GPU": "0"})
+        self.assertEqual(reloaded.origins["NVIDIA_GPU"], "generated launch files")
+        self.assertEqual(reloaded.origins["TP_SIZE"], "generated launch files")
+        self.assertIn("but NVIDIA_GPU=0 names 1", self.messages(reloaded, "error"))
+
+    def test_a_frozen_tp1_folder_stays_a_tp1_folder(self):
+        # The same read in the other direction: a folder written at TP1 on one
+        # card is a complete TP1 launch however the settings were edited
+        # afterwards, and it is the regeneration, not the check, that changes
+        # what the folder runs.
+        values = {**self.base_values(), "NVIDIA_GPU": "0"}
+        self.regenerate(values)
+        reloaded = self.container_plan({**values, "TP_SIZE": "2"})
+        self.assertEqual(reloaded.errors, [])
+        self.assertEqual(reloaded.argv[reloaded.argv.index("--gpu") + 1], "0")
+
+    def test_a_device_line_that_is_not_a_frozen_literal_is_not_read(self):
+        values = {**self.base_values(), "NVIDIA_GPU": "0,1"}
+        self.regenerate(values, environ={"TP_SIZE": "2"})
+        run_sh = self.base / "launch out" / "run.sh"
+        run_sh.write_text(
+            run_sh.read_text().replace("GPU=0,1", 'GPU="${MY_GPU:-0}"', 1)
+        )
+        reloaded = self.container_plan(values, environ={"TP_SIZE": "2"})
+        self.assertEqual(reloaded.errors, [])
+        self.assertNotEqual(
+            reloaded.origins.get("NVIDIA_GPU"), "generated launch files"
+        )
+
+    def test_a_uuid_and_its_extension_are_not_two_devices(self):
+        # Natively, an abbreviation and the longer id it is the start of cannot
+        # name two cards -- CUDA resolves that prefix to one device (or none), so
+        # the list cannot show a two-rank launch its ranks. Independent
+        # abbreviations, and one valid device, keep working, and Docker's own
+        # device ids keep their meaning.
+        full = "GPU-01234567-89ab-cdef-0123-456789abcdef"
+        messages = self.messages(
+            self.native_plan(self.native_env(GPU=f"GPU-0123,{full}", TP_SIZE="2")),
+            "error",
+        )
+        self.assertIn("names GPU-0123 as the start of another id", messages)
+        self.assertNotIn("needs 2 distinct GPU device(s)", messages)
+        self.assertEqual(
+            self.native_plan(
+                self.native_env(GPU=f"GPU-0123,GPU-abcde", TP_SIZE="2")
+            ).errors,
+            [],
+            "independent abbreviations stay two devices",
+        )
+        self.assertEqual(self.native_plan(self.native_env(GPU=full)).errors, [])
+        self.assertEqual(
+            self.container_plan(
+                {**self.base_values(), "TP_SIZE": "2", "NVIDIA_GPU": f"GPU-0123,{full}"}
+            ).errors,
+            [],
+        )
+
+    def test_a_container_device_list_keeps_docker_device_id_meaning(self):
+        # Compose and `--gpus device=` name indices and UUIDs side by side, so
+        # only the shared syntax and duplicate rules apply here.
+        self.assertEqual(
+            self.container_plan(
+                {**self.base_values(), "TP_SIZE": "2", "NVIDIA_GPU": "0,GPU-abcdef"}
+            ).errors,
+            [],
+        )
+        self.assertIn(
+            "names ' 1'",
+            self.messages(
+                self.container_plan(
+                    {**self.base_values(), "TP_SIZE": "2"},
+                    environ={"NVIDIA_GPU": "0, 1"},
+                ),
+                "error",
+            ),
         )
 
     def test_container_blank_quota_resets_to_zero_for_the_runtime(self):
@@ -2715,7 +3263,12 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         ):
             with self.subTest(profile=profile):
                 plan = self.container_plan(
-                    {**self.base_values(), "NIXL": "off", "HOST_NIXL_STORAGE_BASE": ""},
+                    {
+                        **self.base_values(),
+                        "LAUNCH_DIR": str(self.base / profile),
+                        "NIXL": "off",
+                        "HOST_NIXL_STORAGE_BASE": "",
+                    },
                     profile=profile,
                 )
                 # No root is required, so nothing about a missing one is held
@@ -2726,8 +3279,8 @@ class ContainerLaunchGenerationTests(FixtureMixin):
                 self.assertNotIn("--nixl-root", plan.argv)
                 self.assertNotIn("--nixl-config", plan.argv)
                 files = self.generated(plan)
-                run_sh = files[self.base / "launch out" / "run.sh"]
-                startup = files[self.base / "launch out" / "config" / script]
+                run_sh = files[plan.launch_dir / "run.sh"]
+                startup = files[plan.launch_dir / "config" / script]
                 self.assertIn("\nNIXL=off\n", run_sh)
                 self.assertIn("\nNIXL=off\n", startup)
                 # The backend config the startup script drops is not shipped
@@ -2784,8 +3337,11 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         self.assertNotIn("MAX_RUNNING_REQUESTS=6", startup)
         self.assertIn("\nTP_SIZE=1\n", startup)
         self.assertNotIn("--nvme-ple", plan.argv)
-        # On the Next profile the same saved TP is a real setting and is written.
-        plan = self.container_plan({**self.base_values(), "TP_SIZE": "2"})
+        # On the Next profile the same saved TP is a real setting and is written
+        # -- with both cards named, which is what a two-rank file has to say.
+        plan = self.container_plan(
+            {**self.base_values(), "TP_SIZE": "2", "NVIDIA_GPU": "0,1"}
+        )
         self.assertEqual(plan.errors, [])
         startup = self.generated(plan)[
             self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
@@ -3064,6 +3620,7 @@ class ContainerLaunchGenerationTests(FixtureMixin):
                 "MAX_MAMBA_CACHE_SIZE": "48",
                 "MAX_TOTAL_TOKENS": "262144",
                 "TP_SIZE": "2",
+                "NVIDIA_GPU": "0,1",
             }
         )
         self.assertEqual(plan.errors, [])

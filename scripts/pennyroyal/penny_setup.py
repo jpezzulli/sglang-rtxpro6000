@@ -249,7 +249,8 @@ _EXPLANATIONS = {
     "stay as they are, and nothing on disk is deleted. A 0 budget below "
     "is an uncapped cache, not this switch",
     "TP_SIZE": "how many GPUs one model is split across; blank keeps the "
-    "profile's qualified TP1 (TP2 also needs run.sh --gpu 0,1)",
+    "profile's qualified TP1 (TP2 also needs both cards named in "
+    "the device question below, e.g. 0,1)",
     "CACHE_BASE": "the folder for compiled kernels and runtime files. That is "
     "not the RAM model cache and nothing here deletes it",
     "NIXL_STORAGE_BASE": "the folder the persistent NIXL cache writes to on " "disk",
@@ -262,8 +263,11 @@ _EXPLANATIONS = {
     "mounted, and not asked about again, when the "
     "disk tier is off",
     "GPU": "which physical graphics card the model gets; the menu lists what "
-    "the machine reported",
-    "NVIDIA_GPU": "which physical graphics card the container may use",
+    "the machine reported, and a multi-rank launch names every "
+    "card once in this one field (for example 0,1, in the "
+    "order they should be used)",
+    "NVIDIA_GPU": "which physical graphics card the container may use; naming "
+    "several (0,1) reserves exactly those and no others",
     "SGLANG_MM_PREPROCESS_DEVICE": "where image and audio input is prepared; "
     "the CPU is the qualified default",
     pc.MM_CACHE_DIR_KEY: "the one folder the image preprocessing cache may "
@@ -524,16 +528,18 @@ def _prompt_gpu(
             default = ""
     if gpus:
         # Menu numbers are UI positions; each row names the device index it
-        # actually selects, so choice [1] can clearly mean GPU 0.
+        # actually selects, so choice [1] can clearly mean GPU 0. One row per
+        # card is as far as this menu goes: a two-rank selection is typed in the
+        # manual row (or saved by hand), and the plan check counts it.
         prompt.say(
-            "  Multi-GPU topology overrides stay an advanced manual "
-            "edit; this setup does not generate them."
+            "  One card per menu row; for a multi-rank launch, type every "
+            "device once as a comma-separated list (for example 0,1)."
         )
         answer = prompt.choose(
             "GPU index or UUID to use",
             [(gpu.index, f"GPU index {gpu.index} — {gpu.name}") for gpu in gpus],
             default=default or "0",  # the documented default is GPU 0
-            manual=(_MANUAL, "type another index or UUID"),
+            manual=(_MANUAL, "type another index or UUID, or a list of them"),
         )
         if answer != _MANUAL:
             # The menu can only return a listed index or the Enter default;
@@ -544,11 +550,11 @@ def _prompt_gpu(
                 prompt.say(f"  {exc}")
             else:
                 return
-        label = "GPU index or UUID (manual entry)"
+        label = "GPU index or UUID, or a comma-separated list (manual entry)"
     else:
         if note:
             prompt.say(f"  {note}")
-        label = "GPU index or UUID (manual entry)"
+        label = "GPU index or UUID, or a comma-separated list (manual entry)"
     answers[name] = prompt.ask_validated(label, spec, default=default or "0")
 
 
@@ -876,12 +882,16 @@ def run_session(
             else:
                 # This save creates a new folder. Inspect its actual startup after
                 # writing, not the old folder the operator is regenerating.
+                # A save writes a new folder, so the folder being replaced has
+                # no vote on these answers; the startup file this save writes is
+                # inspected after the write instead.
                 plan = pc.build_plan(
                     mode,
                     config,
                     environ,
                     repo_root=repo_root,
                     check_mounted_cache=False,
+                    adopt_generated=False,
                 )
                 if not plan.errors:
                     break
@@ -901,7 +911,9 @@ def run_session(
             for issue in issues
             if issue.key
             and issue.key in specs
-            and (issue.key in answers or issue.key in preserved)
+            and (
+                not issue.overridable or issue.key in answers or issue.key in preserved
+            )
         ]
         choices = sorted({issue.key for issue in correctable})
         cache_errors = [issue for issue in issues if issue.key in pc.MM_CACHE_KEYS]
@@ -918,10 +930,18 @@ def run_session(
         options = [(key, f"re-enter {key}") for key in choices]
         # 'Save anyway' keeps its meaning for every other setting, but the image
         # cache pair is one decision: a settings file that cannot state it, and the
-        # startup script generated from it, are not written on a maybe.
-        if not cache_errors:
+        # startup script generated from it, are not written on a maybe. A topology
+        # these settings cannot house is decided the same way -- the launcher stops
+        # on it every time, so this save repairs it or writes nothing.
+        fatal = [issue for issue in issues if not issue.overridable]
+        if not cache_errors and not fatal:
             options.append(
                 ("s", "save despite these errors (--check keeps " "reporting them)")
+            )
+        elif fatal:
+            prompt.say(
+                "  Not saveable as-is: repair a listed key, or cancel and make "
+                "the edit the error above names."
             )
         options.append(("c", "cancel; nothing is written"))
         choice = prompt.choose(
@@ -964,9 +984,27 @@ def run_session(
         answers["LAUNCH_DIR"] = str(
             pc.timestamped_new_path(plan.launch_dir, stamp, directory=True)
         )
+        # Whatever the generated startup file and run.sh freeze cannot be left
+        # to the shell that happened to run this save: the folder keeps the
+        # value, so the settings it was generated from say the same thing and a
+        # later check without that export still reads the real topology.
+        for name in ("TP_SIZE", "SGLANG_MM_PREPROCESS_DEVICE", pc.MOE_RUNNER_KEY):
+            value = plan.env.get(name, "")
+            if value and name not in config.values and name not in config.unknown:
+                answers[name] = value
         body = proposed_text()
-        config = pc.config_from_text(mode, body, new_config, "this save")
-        plan = pc.build_plan(mode, config, environ, repo_root=repo_root)
+        try:
+            config = pc.config_from_text(mode, body, new_config, "this save")
+        except pc.ConfigError as exc:
+            prompt.say(f"Cannot save: {exc}")
+            return 4
+        plan = pc.build_plan(
+            mode, config, environ, repo_root=repo_root, adopt_generated=False
+        )
+        for issue in plan.errors:
+            if not issue.overridable:
+                prompt.say(f"Cannot save: {issue.message}")
+                return 4
     generated = []
     try:
         generated = _generated_container_files(mode, plan)
@@ -1010,6 +1048,7 @@ def run_session(
         pc.load_config(mode, new_config, environ, repo_root),
         environ,
         repo_root=repo_root,
+        adopt_generated=False,
     )
     if mode == "container":
         # Generation belongs to the save, never to the launch: the operator

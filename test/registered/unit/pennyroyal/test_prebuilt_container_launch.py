@@ -2196,6 +2196,9 @@ def test_a_generated_launch_holds_a_saved_blank_opt_in_against_the_shell(tmp_pat
         "HOST_CACHE_BASE": str(cache),
         "HOST_NIXL_STORAGE_BASE": str(nixl),
         "LAUNCH_DIR": str(tmp_path / "generated blank opt-in"),
+        # A two-rank launch needs two reserved GPUs, so the fixture names the
+        # pair the startup file's TP_SIZE=2 will actually have.
+        "NVIDIA_GPU": "0,1",
         "TP_SIZE": "2",
         "PENNY_MOE_RUNNER_BACKEND": "",
         "QWEN_EP_HC_WIDE": "",
