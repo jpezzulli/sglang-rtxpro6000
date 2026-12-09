@@ -107,7 +107,7 @@ esac
 # to keep the prepared scales there, the FR-Spec TP2 default. The name is the only
 # input this choice has: the private packing flag this selector replaces is retired, read by
 # neither launcher nor server. An image built before the selector has no case for
-# the packed name, and the check below says so rather than booting prepared scales.
+# an explicit packed request. With no selection, a pinned image keeps its own default.
 # python/sglang/srt/layers/moe/moe_runner/sm12x_csf.py.
 
 # Accepted FlashInfer GDN fix: the image's patched SM12x delta-rule prefill

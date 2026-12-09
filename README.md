@@ -13,6 +13,12 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 
 [Build and launch](#build-and-launch) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation)
 
+## What's new in 3.2.1
+
+- **17.75% more GPU KV cache.** Single-GPU FR-Spec now packs FP8 expert scales losslessly using four-bit offsets. A modified FlashInfer kernel reads the packed scales directly. On our RTX PRO 6000 this made room for **201,408 more cached tokens**. Compared with 3.2.0, mean decode throughput was **3.5% lower with one request** and **2.3% lower with six**. We’ve submitted a paper on this compression method to arXiv. We’ll add the link here once arXiv approves it. [Measurements](RESULTS.md#packed-expert-scales)
+- **Parallel tokenization for long chats.** The FR-Spec recipe enables the verified fast-tokenizer path by default. Set `TOKENIZERS_PARALLELISM=false` for serial encoding.
+- **Two-GPU FR-Spec.** The recipe adopts prepared SM12x, wider verification and the 0.94 static memory fraction from the community TP2 test image. Thanks to @thatcori and @paulorsjr for their field tests. [3.2.1 notes](RELEASE_NOTES_3.2.1.md) · [TP2 reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+
 ## What's new in 3.2
 
 - **A Blackwell MoE backend for Flash-Next.** On the default single-GPU recipe, FlashInfer’s SM12x kernel runs the target model’s NVFP4 experts. In our warm 128K test, the new backend configuration added **60,800 tokens of GPU KV capacity** and raised mean throughput across six requests by **6.0%**. The native NEXTN head uses CUTLASS for its BF16 experts. [Backend measurements](RESULTS.md#flashinfer-sm12x-on-one-rtx-pro-6000)
@@ -22,12 +28,16 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 - **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
 - **Running Flash-Next at TP=2?** [Try the experimental two-GPU speedups](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215).
 
-[3.2 release notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
+[3.2.1 release notes](RELEASE_NOTES_3.2.1.md) · [3.2.0 notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
 
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
 
 ## Performance
+
+In the 3.2.1 single-GPU qualification with prepared expert scales, native mean / sampled peak decode was **225.67 / 398.24 tok/s** at one request, **555.17 / 728.77** across four, and **665.52 / 1,114.15** across six. [3.2.1 settings and interval counts](RESULTS.md#penny-royal-321)
+
+### 3.2.0 measurements
 
 On December 3, one 96 GB RTX PRO 6000 sustained **217.58 tokens/s for one request** and **676.31 tokens/s across six**. A real Pi coding session averaged **264.99 tokens/s** across 25 model turns, including reasoning.
 
@@ -47,6 +57,8 @@ The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six reque
 
 ## Qualification
 
+[3.2.1 qualification](RESULTS.md#penny-royal-321) covers the December 8 native run, cache recovery, and GPU checks on both the local and hosted images. The table below records the December 3 qualification of 3.2.0.
+
 | December 3 check | Result on one RTX PRO 6000 |
 |---|---|
 | Reasoning | The sequential run scored **98.10/100**. All nine answers finished naturally. |
@@ -57,7 +69,7 @@ The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six reque
 | Agent workflows | Pi built a log-triage CLI that passed **11 tests and three independent checks**. Open WebUI produced a reviewed ten-slide deck with speaker notes for every slide. A six-turn simulated workflow passed all five tool calls and revised its artifact after inspection. |
 | Container | Both the local and hosted images streamed a reply and returned both parallel tool calls with correct arguments and distinct IDs. |
 
-The native qualification used a single inference GPU. Two-GPU startup, graph capture, and serving still need field confirmation for 3.2. [Detailed results](RESULTS.md#penny-royal-32-december-3-2026) · [Image verification](release-3.2.json) · [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
+The native qualification used a single inference GPU. The subsequent two-GPU test image received [community field reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215). [Detailed results](RESULTS.md#penny-royal-32-december-3-2026) · [Image verification](release-3.2.json) · [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
 
 <a id="models-and-launch-recipes"></a>
 <a id="qualified-model-profiles-and-launch-recipes"></a>

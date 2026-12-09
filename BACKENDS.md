@@ -6,11 +6,12 @@ Penny Royal 3.2 serves Qwen3.8 Flash-Next NVFP4 with its native NEXTN prediction
 
 | Recipe | Target MoE | Native NEXTN MoE | Proposal vocabulary |
 |---|---|---|---|
-| `next`, one GPU (default) | FlashInfer SM12x NVFP4, implemented in CuTe DSL | FlashInfer CUTLASS, BF16 routed experts | 65,536 FR-Spec IDs |
+| `next`, one GPU (default) | FlashInfer SM12x NVFP4 with packed FP8 expert scales | FlashInfer CUTLASS, BF16 routed experts | 65,536 FR-Spec IDs |
 | `next-plain`, one GPU | FlashInfer CUTLASS | FlashInfer CUTLASS, BF16 routed experts | Full vocabulary |
-| Two-GPU launch | CUTLASS supports sharded experts | FlashInfer CUTLASS | Selected by recipe |
+| `next`, two GPUs | Prepared FlashInfer SM12x NVFP4 with the four wider verification paths | FlashInfer CUTLASS | 65,536 FR-Spec IDs |
+| `next-plain`, two GPUs | FlashInfer CUTLASS | FlashInfer CUTLASS | Full vocabulary |
 
-The December 3 qualification used the first row. Two-GPU startup, graph capture and serving await a 3.2 field report. The SM12x runner quantizes incoming activations and runs the target’s ModelOpt NVFP4 experts. The CUTLASS AOT module is also packaged for the paths that select it. [Launch selection](https://github.com/jpezzulli/sglang-rtxpro6000/blob/f51946489275906880cb8dde2ba3587073f18f24/configs/pennyroyal/qfn-execution.sh) · [Native results](RESULTS.md#penny-royal-32-december-3-2026) · [TP2 tracking](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
+On TP1 FR-Spec, the default `flashinfer_sm12x_nvfp4_penny` uses lossless packed expert scales. Set `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4` to select prepared scales. The target reconstructs the original FP8 scale bytes, and the startup scratch is freed before the GPU KV pool is sized. On TP2 FR-Spec the prepared SM12x recipe uses a 0.94 static GPU memory fraction and accepts an explicit CUTLASS override. The TP2 GPU reports use the 3.2.0 test image. The combined 3.2.1 candidate has TP2 CPU launch checks and TP1 serving evidence. [Launch selection](configs/pennyroyal/qfn-execution.sh) · [Results](RESULTS.md#penny-royal-321) · [Community reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
 
 ## Attention and speculative verification
 
@@ -30,7 +31,7 @@ The December 3 qualification used the first row. Two-GPU startup, graph capture 
 
 The target uses FastSafetensors 0.5.0 for faster weight loading. Shards containing RAM-backed PLE n-gram rows use the buffered CPU reader. The remaining shards use FastSafetensors with host staging on the qualified system. The native NEXTN head shares this checkpoint. Its loader examines the safetensors headers for MTP weight names before reading any weight payloads. On the measured RAM-backed checkpoint, only 3 of 206 shards contained weights the head needed. The build pairs FlashInfer 0.7.5.post1 with CuTe DSL 4.8.0. [Build guide](BUILD.md) · [Weight loader](python/sglang/srt/model_loader/loader.py)
 
-Eligible dense projections, HyperConnection mix weights and the output head use row-wise weight-only FP8 on SM120. For eligible verification batches with 17–64 rows, the TP1 launch enables wide W8A16 projection and output-head kernels and Triton HC MIX2. Smaller batches retain the low-row paths. The qualified run also enabled PDL and adaptive target autotuning. Both switches default off. [Online FP8](FP8.md) · [Launch controls](BUILD.md#operator-tuning)
+Eligible dense projections, HyperConnection mix weights and the output head use row-wise weight-only FP8 on SM120. For eligible verification batches with 17–64 rows, the single-GPU and two-GPU FR-Spec launches enable wide W8A16 projection and output-head kernels and Triton HC MIX2. Smaller batches retain the low-row paths. The qualified run also enabled PDL and adaptive target autotuning. Both switches default off. [Online FP8](FP8.md) · [Launch controls](BUILD.md#operator-tuning)
 
 ## Qualified configuration matrix
 

@@ -48,7 +48,7 @@ saved configuration with `./run-penny --config /path/to/file.env --show-config`.
 ./configure-penny --container
 ```
 
-The default container image is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1`. To pin the verified digest, set **Expert: which container image to start** (`PENNYROYAL_IMAGE`) before saving. [Container guide](docker/pennyroyal/README.md#start-and-verify)
+The default container image is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1`. To select the exact build, paste the full image reference from the container guide into **Expert: which container image to start** (`PENNYROYAL_IMAGE`) before saving. [Container guide](docker/pennyroyal/README.md#start-and-verify)
 
 Saving creates a **new timestamped folder** containing the host `run.sh`,
 startup/configuration files, and the saved settings. Use the printed command
