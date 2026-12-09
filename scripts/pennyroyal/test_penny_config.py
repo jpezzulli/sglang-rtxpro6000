@@ -3261,7 +3261,12 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         ):
             with self.subTest(profile=profile):
                 plan = self.container_plan(
-                    {**self.base_values(), "NIXL": "off", "HOST_NIXL_STORAGE_BASE": ""},
+                    {
+                        **self.base_values(),
+                        "LAUNCH_DIR": str(self.base / profile),
+                        "NIXL": "off",
+                        "HOST_NIXL_STORAGE_BASE": "",
+                    },
                     profile=profile,
                 )
                 # No root is required, so nothing about a missing one is held
@@ -3272,8 +3277,8 @@ class ContainerLaunchGenerationTests(FixtureMixin):
                 self.assertNotIn("--nixl-root", plan.argv)
                 self.assertNotIn("--nixl-config", plan.argv)
                 files = self.generated(plan)
-                run_sh = files[self.base / "launch out" / "run.sh"]
-                startup = files[self.base / "launch out" / "config" / script]
+                run_sh = files[plan.launch_dir / "run.sh"]
+                startup = files[plan.launch_dir / "config" / script]
                 self.assertIn("\nNIXL=off\n", run_sh)
                 self.assertIn("\nNIXL=off\n", startup)
                 # The backend config the startup script drops is not shipped
