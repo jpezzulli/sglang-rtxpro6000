@@ -103,11 +103,11 @@ pennyroyal_startup_summary() {
     "$frspec" "$online" "${setting[--kv-cache-dtype]:-automatic}"
   # The MoE expert-scale representation is one startup selector, so report the selector
   # this launch actually passes: the two SM12x names differ only in whether a layer's
-  # FP8 block scales stay prepared or are packed, and an operator reading this line
+  # FP8 block scales use the default or packed format, and an operator reading this line
   # should not have to know which one the recipe derived from TP_SIZE.
-  local scales='not the SM12x kernel (prepared scales do not apply)'
+  local scales='not the SM12x kernel'
   case "${setting[--moe-runner-backend]:-unset}" in
-    flashinfer_sm12x_nvfp4) scales='prepared FP8 (flashinfer_sm12x_nvfp4)' ;;
+    flashinfer_sm12x_nvfp4) scales='default FP8 (flashinfer_sm12x_nvfp4)' ;;
     flashinfer_sm12x_nvfp4_penny)
       scales='packed FP8 (flashinfer_sm12x_nvfp4_penny)' ;;
   esac

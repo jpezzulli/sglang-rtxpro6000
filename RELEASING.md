@@ -44,7 +44,7 @@ profile's launch path.
 
 - [ ] Configuration reference completed after release scope and defaults are agreed: all supported settings and overrides, defaults and recommendations for each profile, where to set them, interactions, and restart/cache effects (see [CONFIGURATION.md](CONFIGURATION.md)). Record the checked revision on the release item.
 - [ ] README and affected documentation updated for the final included features, settings and measured results. Record the checked revision on the release item.
-- [ ] Human-readable wording; no defensive qualification boilerplate.
+- [ ] Human-readable wording; no defensive qualification boilerplate. In public copy, call the model’s original FP8 expert scales “default scales” and the losslessly compressed representation “packed scales.”
 - [ ] Search terms, descriptive headings and canonical links preserved.
 - [ ] Current results shown for the maintained profile; deprecated-profile and earlier results linked as dated history.
 - [ ] `llms.txt` and machine-readable release notes updated.

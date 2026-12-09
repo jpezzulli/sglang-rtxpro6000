@@ -44,10 +44,10 @@ pennyroyal_select_wide_verify() {
   fi
 }
 
-# Packed SM12x scales default on the single-GPU FR-Spec launch; prepared scales
+# Packed SM12x scales default on the single-GPU FR-Spec launch; the model’s default scales
 # default the FR-Spec TP2 profile exercised by the community, because the packed
 # layout and scratch are built for unsharded experts and stay refused above TP1.
-# An explicit flashinfer_sm12x_nvfp4 selects prepared scales at TP1 too, and an
+# An explicit flashinfer_sm12x_nvfp4 selects the model’s default scales at TP1 too, and an
 # explicit CUTLASS control remains available on TP2.
 pennyroyal_frspec_moe_runner() {
   local tp_size="${1:-1}"

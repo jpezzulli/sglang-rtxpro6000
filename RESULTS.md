@@ -9,7 +9,7 @@ The older H3PO raw table remains at its existing link.
 
 ## Penny Royal 3.2.1
 
-The December 8 native qualification used source `5a1ce0d3004`, one RTX PRO 6000, Flash-Next ModelOpt NVFP4 with native NEXTN/FR-Spec, prepared scales, six request slots and 36 Mamba slots. The shared GPU KV pool held **1,134,720 tokens**. Native generation rates are elapsed-weighted over complete decode intervals. C4 and C6 report the aggregate while the entire batch was generating.
+The December 8 native qualification used source `5a1ce0d3004`, one RTX PRO 6000, Flash-Next ModelOpt NVFP4 with native NEXTN/FR-Spec, the model’s default FP8 scales, six request slots and 36 Mamba slots. The shared GPU KV pool held **1,134,720 tokens**. Native generation rates are elapsed-weighted over complete decode intervals. C4 and C6 report the aggregate while the entire batch was generating.
 
 | Concurrent requests | Native mean tok/s | Sampled peak tok/s | Complete intervals |
 |---|---:|---:|---:|
@@ -25,7 +25,7 @@ The December 8 native qualification used source `5a1ce0d3004`, one RTX PRO 6000,
 Long-context retrieval recovered all needles. HiCache reused **63,872 host tokens** on replay. A fresh server restored **31,936 tokens** from NIXL FILE after restart. Vision and the sealed agent workflow passed.
 
 - **Earlier local container.** The packed local image built from `5a1ce0d3004` used four request slots and 24 Mamba slots, yielding **1,387,072 KV tokens**. It returned `READY` over the LAN, completed two dependent tool calls, and processed a cold 63,906-token prompt. Its first request included TileLang/Triton compilation and reached first token in 48.56 s.
-- **Packed-default release image.** The local and hosted images from `b98b459f0a9` each selected packed scales on the standard one-GPU launch and held **1,387,072 GPU KV tokens** at four requests and 24 Mamba slots. Both generated `READY` and used a customer lookup result to fetch that customer’s orders. With prepared scales explicitly selected, the local image held **1,185,664 tokens** and returned `READY`. [Image digests](release-3.2.1.json)
+- **Packed-default release image.** The local and hosted images from `b98b459f0a9` each selected packed scales on the standard one-GPU launch and held **1,387,072 GPU KV tokens** at four requests and 24 Mamba slots. Both generated `READY` and used a customer lookup result to fetch that customer’s orders. With the model’s default scales explicitly selected, the local image held **1,185,664 tokens** and returned `READY`. [Image digests](release-3.2.1.json)
 - **Reasoning.** Sequential scored **96.31/100**. Three-user reasoning scored **95.90/100** before the fatal-error cap and **35/100** officially. In case C5 the model proposed an SQL update without restricting which rows it would modify.
 - **Tools.** All 30 calls parsed. In the full run, 29/30 matched tool selection and arguments, and 28/30 passed the automatic scorer. One correct invalid-date answer used different wording. The schedule case misclassified an exclusion clause and passed on rerun.
 - **Decode control and CPU coverage.** The control completed its 3,072-token window. Its direct streamed token IDs were missing, so the token-ID check failed. The final focused CPU run passed 226 tests and skipped three Compose CLI checks.
@@ -33,14 +33,14 @@ Long-context retrieval recovered all needles. HiCache reused **63,872 host token
 
 ### Packed expert scales
 
-The December 8 packed-kernel run (`97cfa361d02`) replayed the December 3 prepared-scale 3.2.0 workload (`8e3106c31d1`) on one RTX PRO 6000. Rates are native mean / sampled peak in tok/s. The six-request row measures aggregate throughput while all six were generating.
+The December 8 packed-kernel run (`97cfa361d02`) replayed the December 3 workload measured with the model’s default scales on 3.2.0 (`8e3106c31d1`) on one RTX PRO 6000. Rates are native mean / sampled peak in tok/s. The six-request row measures aggregate throughput while all six were generating.
 
-| Concurrent requests | Prepared mean / peak (intervals) | Packed mean / peak (intervals) | Change in mean |
+| Concurrent requests | Default scales mean / peak (intervals) | Packed scales mean / peak (intervals) | Change in mean |
 |---|---:|---:|---:|
 | 1 | 217.58 / 356.23 (192) | 210.05 / 381.27 (222) | −3.5% |
 | 6 | 676.31 / 824.89 (139) | 660.46 / 771.26 (141) | −2.3% |
 
-The subsequent capacity test at `e62c1305904` used the same packed kernels and released the 212.6 MiB startup buffer before sizing the KV pool. The 48 expert layers used **3.87 GiB** for packed scales (7.03 GiB prepared). At six request slots and 36 Mamba slots, the GPU KV pool held **1,134,720 → 1,336,128 → 1,134,720 tokens** across prepared, packed and prepared boots. Packing added **201,408 tokens (+17.75%)**.
+The subsequent capacity test at `e62c1305904` used the same packed kernels and released the 212.6 MiB startup buffer before sizing the KV pool. The 48 expert layers used **3.87 GiB** for packed scales (7.03 GiB with default scales). At six request slots and 36 Mamba slots, the GPU KV pool held **1,134,720 → 1,336,128 → 1,134,720 tokens** when booted first with default scales, then with packed scales, then with default scales again. Packing added **201,408 tokens (+17.75%)**.
 
 ## Penny Royal 3.2 (December 3, 2026)
 
