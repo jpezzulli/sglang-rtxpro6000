@@ -31,10 +31,10 @@ Run this sequence in Bash. It creates a new checkout and Python environment,
 installs the build tools, then installs SGLang and its dependencies once:
 
 ```bash
-RELEASE_REF='b98b459f0a9ce3170a9b42714ffb8bf33e8d1673'  # 3.2.1 build source
+RELEASE_REF='pennyroyal-v3.2.1'
 git clone https://github.com/jpezzulli/sglang-rtxpro6000.git pennyroyal
 cd pennyroyal
-git fetch origin "$RELEASE_REF"
+git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
 
 uv python install 3.12.13
@@ -80,8 +80,8 @@ Stop the server using this checkout and save any local edits before switching. T
 
 ```bash
 cd /path/to/pennyroyal
-RELEASE_REF='b98b459f0a9ce3170a9b42714ffb8bf33e8d1673'  # 3.2.1 build source
-git fetch origin "$RELEASE_REF"
+RELEASE_REF='pennyroyal-v3.2.1'
+git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
 source .venv/bin/activate
 

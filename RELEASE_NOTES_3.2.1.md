@@ -4,7 +4,7 @@
 
 Single-GPU FR-Spec now packs the FP8 expert scales in Flash-Next ModelOpt NVFP4. On our 96 GB RTX PRO 6000, this added **201,408 GPU KV-cache tokens (+17.75%)**. The tradeoff against 3.2.0 was **3.5% lower mean decode throughput with one request** and **2.3% lower aggregate throughput with six**. [Measurements](RESULTS.md#packed-expert-scales)
 
-The compression is lossless. For each expert matrix, Penny stores scale bytes within a 15-value range as four-bit offsets and saves outliers verbatim. A modified FlashInfer kernel reads the packed data directly during prefill and decode, reconstructing the original FP8 scales as it uses them. Across 48 expert layers this reduced scale storage from **7.03 to 3.87 GiB**.
+The compression is lossless. For each expert matrix, Penny stores scale bytes within a 15-value range as four-bit offsets and saves outliers verbatim. A modified FlashInfer kernel reads the packed data directly during prefill and decode, reconstructing the original FP8 scales as it uses them. Across 48 expert layers this reduced scale storage from **7.03 to 3.87 GiB**. We’ve submitted a paper on this compression method to arXiv. We’ll add the link here once arXiv approves it.
 
 If your setup uses live weight updates or CPU offload, choose prepared scales. To use the prepared-scale backend, set `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4`. The two-GPU recipe uses prepared scales.
 

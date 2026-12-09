@@ -2,9 +2,11 @@
   "schema": "release-notes/3.2.1",
   "version": "3.2.1",
   "status": {
-    "is_draft": true,
-    "published": false,
-    "publication_approved": false
+    "is_draft": false,
+    "published": true,
+    "publication_approved": true,
+    "published_date": "2026-12-09",
+    "release_url": "https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.1"
   },
   "source": {
     "previous_release_tag": "pennyroyal-v3.2.0",
@@ -16,7 +18,8 @@
     "release_tp2_frspec_default": "flashinfer_sm12x_nvfp4",
     "image_build_revision": "b98b459f0a9ce3170a9b42714ffb8bf33e8d1673",
     "original_packed_default_commit": "81385579d00c9944d413d96e69fe338624178c13",
-    "build_scope": "Local and hosted builds use the same exact revision. Later contributor-check changes preserve the production Python AST and only add lint annotations, test formatting and a saved-configuration regression."
+    "build_scope": "Local and hosted builds use the same exact revision. Later contributor-check changes preserve the production Python AST and only add lint annotations, test formatting and a saved-configuration regression.",
+    "release_tag": "pennyroyal-v3.2.1"
   },
   "changes": [
     "Lossless TP1 packing of the Flash-Next NVFP4 expert FP8 scales with direct staged reads and startup-only scratch.",
@@ -187,6 +190,12 @@
           "lookup_customer",
           "list_orders"
         ]
+      },
+      "release_tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1",
+      "promotion": {
+        "workflow": "https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48312983236",
+        "rebuilt": false,
+        "verified_index_digest": "sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88"
       }
     }
   },
