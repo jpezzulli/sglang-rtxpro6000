@@ -2,7 +2,7 @@
 
 ## Evidence scope
 
-Penny Royal 3.2 qualified Flash-Next NVFP4 with native NEXTN and FR-Spec on one 96 GB RTX PRO 6000. Two-GPU startup, graph capture and serving await field confirmation. Legacy profiles retain their dated results.
+Penny Royal 3.2 qualified Flash-Next NVFP4 with native NEXTN and FR-Spec on one 96 GB RTX PRO 6000. The 3.2.0 TP2 test image has [community GPU results](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215). For 3.2.1 the combined source has CPU TP2 launch checks and single-GPU serving qualification. Legacy profiles retain their dated results.
 
 The December 3 cold 490K retrieval recovered all three needles. The repeat had no cache hits. The fresh-process FILE restore used a separate 32K prefix. In concurrent reasoning, one proposed patch allowed reuse of a transfer ID with a changed amount, triggering the 35/100 score cap. The direct token-ID capture was incomplete in the natural decode control. [Qualification details](RESULTS.md#penny-royal-32-december-3-2026)
 

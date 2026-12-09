@@ -7,6 +7,30 @@ keeps credited external field reports separate from our measurements, including
 week-long agentic use, Max-Q, both model profiles and multi-GPU deployments.
 The older H3PO raw table remains at its existing link.
 
+## Penny Royal 3.2.1
+
+The December 8 native qualification used source `5a1ce0d3004`, one RTX PRO 6000, Flash-Next ModelOpt NVFP4 with native NEXTN/FR-Spec, prepared scales, six request slots and 36 Mamba slots. The shared GPU KV pool held **1,134,720 tokens**. Native generation rates are elapsed-weighted over complete decode intervals. C4 and C6 report the aggregate while the entire batch was generating.
+
+| Concurrent requests | Native mean tok/s | Sampled peak tok/s | Complete intervals |
+|---|---:|---:|---:|
+| 1 | 225.67 | 398.24 | 178 |
+| 4 | 555.17 | 728.77 | 189 |
+| 6 | 665.52 | 1,114.15 | 152 |
+
+| Cold prompt | Scheduler prefill | Prefill tok/s | Client time to first token |
+|---|---:|---:|---:|
+| 63,906 tokens | 3.793 s | 16.8K | 4.58 s |
+| 489,921 tokens | 36.501 s | 13.4K | 41.90 s |
+
+Long-context retrieval recovered all needles. HiCache reused **63,872 host tokens** on replay. A fresh server restored **31,936 tokens** from NIXL FILE after restart. Vision and the sealed agent workflow passed.
+
+- **Expert-scale capacity.** At `e62c1305904`, the same TP1 C6/36 launch held **1,134,720 → 1,336,128 → 1,134,720 GPU KV tokens** across prepared, packed, and prepared boots. All 48 target MoE layers used packed scales. The 212.6 MiB startup buffer was released before KV sizing.
+- **Local container.** The packed local image built from `5a1ce0d3004` used four request slots and 24 Mamba slots, yielding **1,387,072 KV tokens**. It returned `READY` over the LAN, completed two dependent tool calls, and processed a cold 63,906-token prompt. Its first request included TileLang/Triton compilation and reached first token in 48.56 s.
+- **Reasoning.** Sequential scored **96.31/100**. Three-user reasoning scored **95.90/100** before the fatal-error cap and **35/100** officially. In case C5 the model proposed an SQL update without restricting which rows it would modify.
+- **Tools.** All 30 calls parsed. In the full run, 29/30 matched tool selection and arguments, and 28/30 passed the automatic scorer. One correct invalid-date answer used different wording. The schedule case misclassified an exclusion clause and passed on rerun.
+- **Decode control and CPU coverage.** The control completed its 3,072-token window. Its direct streamed token IDs were missing, so the token-ID check failed. The final focused CPU run passed 226 tests and skipped three Compose CLI checks.
+- **Topology.** Combined 3.2.1 testing covered TP1 on hardware and TP2 launcher configuration on CPU. The two-card GPU reports are for the preceding test image. [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+
 ## Penny Royal 3.2 (December 3, 2026)
 
 Measured on the accepted 3.2 qualification source `8e3106c31d12` (run

@@ -1,0 +1,141 @@
+{
+  "schema": "release-notes/3.2.1",
+  "version": "3.2.1",
+  "status": {
+    "is_draft": true,
+    "published": false,
+    "publication_approved": false
+  },
+  "source": {
+    "previous_release_tag": "pennyroyal-v3.2.0",
+    "previous_release_commit": "f3485d4e04554250222ff340d78643b32b8ee3e1",
+    "native_qualified": "5a1ce0d3004be6e29628f4a1cb01a0f7984dc206",
+    "qualified_recipe_tp1_default": "flashinfer_sm12x_nvfp4",
+    "packed_selector": "flashinfer_sm12x_nvfp4_penny",
+    "release_tp1_frspec_default": "flashinfer_sm12x_nvfp4_penny",
+    "release_tp2_frspec_default": "flashinfer_sm12x_nvfp4"
+  },
+  "changes": [
+    "Lossless TP1 packing of the Flash-Next NVFP4 expert FP8 scales with direct staged reads and startup-only scratch.",
+    "Parallel fast tokenization for eligible long text in the maintained FR-Spec recipe, with a serial override.",
+    "Prepared SM12x, four wider verification paths and 0.94 static memory fraction for TP2 FR-Spec."
+  ],
+  "capacity_switchback": {
+    "source": "e62c1305904d3bccb281eccf1c3079f525bd02f9",
+    "hardware": "one RTX PRO 6000, 96 GB",
+    "max_requests": 6,
+    "mamba_slots": 36,
+    "gpu_kv_tokens": [
+      1134720,
+      1336128,
+      1134720
+    ],
+    "scale_modes": [
+      "prepared",
+      "packed",
+      "prepared"
+    ],
+    "gain_tokens": 201408,
+    "gain_percent": 17.75,
+    "scratch_released_before_kv_sizing_mib": 212.6
+  },
+  "native_qualification": {
+    "date": "2026-12-08",
+    "topology": "TP1",
+    "model": "Flash-Next ModelOpt NVFP4",
+    "speculation": "native NEXTN/FR-Spec",
+    "scale_mode": "prepared",
+    "gpu_kv_tokens": 1134720,
+    "cpu_passed": 226,
+    "skipped_compose_cli": 3,
+    "decode": {
+      "C1": {
+        "mean_tok_s": 225.67,
+        "sampled_peak_tok_s": 398.24,
+        "complete_intervals": 178
+      },
+      "full_C4_aggregate": {
+        "mean_tok_s": 555.17,
+        "sampled_peak_tok_s": 728.77,
+        "complete_intervals": 189
+      },
+      "full_C6_aggregate": {
+        "mean_tok_s": 665.52,
+        "sampled_peak_tok_s": 1114.15,
+        "complete_intervals": 152
+      }
+    },
+    "cold_prefill": [
+      {
+        "tokens": 63906,
+        "scheduler_seconds": 3.793,
+        "client_ttft_seconds": 4.58
+      },
+      {
+        "tokens": 489921,
+        "scheduler_seconds": 36.501,
+        "client_ttft_seconds": 41.9,
+        "all_needles_passed": true
+      }
+    ],
+    "host_reused_tokens": 63872,
+    "fresh_process_file_restored_tokens": 31936,
+    "focused_serial_parallel_ids_matched": 19400,
+    "reasoning": {
+      "sequential": 96.31,
+      "three_user_qualitative": 95.9,
+      "three_user_effective": 35,
+      "exception": "C5 proposed an unscoped SQL update."
+    },
+    "tools": {
+      "cases": 30,
+      "parseable": 30,
+      "exact_tool_selection_and_arguments": 29,
+      "automatic_passes": 28,
+      "exceptions": "Invalid-date reply correctly rejected the date with different wording. The schedule fixture misclassified an exclusion clause and passed on rerun."
+    },
+    "vision_passed": true,
+    "sealed_agentic_passed": true,
+    "sealed_decode": {
+      "completion_tokens": 3072,
+      "direct_token_id_gate_passed": false
+    }
+  },
+  "container": {
+    "local": {
+      "source": "5a1ce0d3004be6e29628f4a1cb01a0f7984dc206",
+      "image": "localhost/pennyroyal:3.2.1-rc-5a1ce0d3004",
+      "manifest_digest": "sha256:fe398e8a022135293c528baa9c9482e6a78c2e5a28c26b22edfbfc92dc330ff6",
+      "image_bytes": 16499321391,
+      "native_inventory_distributions": 232,
+      "image_parity_entries": 233,
+      "package_note": "The editable SGLang package is checked by source revision. types-PyYAML is the image-only addition.",
+      "python": "3.12.13",
+      "flashinfer_sm120_aot": "0.7.5.post1",
+      "nixl_posix": "available",
+      "smoke": {
+        "topology": "TP1",
+        "scale_mode": "packed",
+        "max_requests": 4,
+        "mamba_slots": 24,
+        "gpu_kv_tokens": 1387072,
+        "lan_ready": true,
+        "dependent_tool_calls": 2,
+        "cold_prompt_tokens": 63906,
+        "client_ttft_seconds": 48.56,
+        "fresh_tilelang_triton_compilation": true
+      },
+      "scope": "Earlier local image with prepared as the default. GPU smoke explicitly selected packed. The release-default revision requires its own image identity and checks."
+    },
+    "hosted": null
+  },
+  "tp2": {
+    "combined_321": "CPU launcher/config checks",
+    "community_test_image": "3.2.0-tp2-test",
+    "contributors": [
+      "thatcori",
+      "paulorsjr"
+    ],
+    "discussion": "https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215"
+  }
+}

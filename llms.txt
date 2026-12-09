@@ -1,18 +1,22 @@
 # Penny Royal 3.2
 
-> Penny Royal is an SGLang-derived runtime for long-context agents on NVIDIA RTX PRO 6000 Blackwell. The supported model is Qwen3.8 Flash-Next NVFP4 with its in-checkpoint NEXTN head. The release is qualified on one 96 GB GPU. Two-GPU serving awaits field confirmation.
+> Penny Royal is an SGLang-derived runtime for long-context agents on NVIDIA RTX PRO 6000 Blackwell. The supported model is Qwen3.8 Flash-Next NVFP4 with its in-checkpoint NEXTN head. The release is qualified on one 96 GB GPU. Community TP2 GPU results cover the 3.2.0 TP2 test image. The combined 3.2.1 source has CPU TP2 launch checks and single-GPU serving qualification.
 
 ## Run Penny Royal 3.2
 
-- [Container](docker/pennyroyal/README.md): download the matching launch files and run the published v3.2.0 image.
+- [Container](docker/pennyroyal/README.md): use the launch files that match the installed release.
 - [Native build](BUILD.md): install the tested source and dependencies, or upgrade a 3.1.7 environment.
 - [Native launch](RUN.md) and [guided setup](CONFIGURE.md): select the checkpoint, configure host paths and check the API.
 - [Configuration](CONFIGURATION.md): defaults, GPU visibility, width policy, cache budgets, API model identity and restart effects.
-- [Release notes](RELEASE_NOTES_3.2.md) and [release record](release-3.2.json): changes, contributor credits, published image digest and verification. [Published releases](https://github.com/jpezzulli/sglang-rtxpro6000/releases).
+- [3.2.1 release notes](RELEASE_NOTES_3.2.1.md) and [qualification record](release-3.2.1.json) cover the upcoming patch. [Published releases](https://github.com/jpezzulli/sglang-rtxpro6000/releases).
 
 The default recipe is `next`, with FR-Spec on the native NEXTN head. `next-plain` uses the full proposal vocabulary. Defaults include TP1, medium reasoning, four active requests, 24 Mamba slots, a 32 GB HiCache budget and diagnostics off. The tiered policy uses width eight at C1 and four at C2+. The per-request limit is 524,288 tokens. The shared GPU KV pool is sized at startup. RAM PLE requires about 48 GiB of additional host RAM. NIXL FILE persistence is on by default.
 
 As of 3.2, 27B and all DFlash2 recipes are deprecated. Their saved IDs and earlier qualification records remain available. Legacy draft host-cache allocations are additional to the configured target budget. [Earlier profiles](CONFIGURATION.md#legacy-profiles)
+
+## 3.2.1 qualification
+
+On one RTX PRO 6000, matched prepared and packed launches held 1,134,720 and 1,336,128 GPU KV tokens at C6/36. Packed scales are lossless and are the single-GPU FR-Spec default in 3.2.1. TP2 FR-Spec defaults to prepared SM12x. The separate four-request packed local container boot held 1,387,072 tokens. FR-Spec enables parallel tokenization and accepts `TOKENIZERS_PARALLELISM=false`. [3.2.1 notes](RELEASE_NOTES_3.2.1.md) · [December 8 results](RESULTS.md#penny-royal-321)
 
 ## December 3 qualification
 
