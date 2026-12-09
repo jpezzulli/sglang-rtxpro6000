@@ -3,7 +3,7 @@ services:
     # The published default is the release this file was qualified against, and an image
     # only carries the launch code it was built with: the expert-scale selector below is
     # read by the launch code of this source (docker build here), not by an older tag.
-    image: ${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0}
+    image: ${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1}
     # The marker is how that difference can be raised at all on this route: a bare
     # `docker compose up` runs the image's own startup code, so nothing newer is in a
     # position to object. Naming a selector asks the image to prove it reads one, an
@@ -109,6 +109,8 @@ services:
       PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF: ${PYTORCH_CUDA_ALLOC_CONF:-}
       # Set to 0 to opt out of FP16 accumulation in FlashInfer SM12x GDN prefill.
       FLASHINFER_GDN_FP16_ACCUM_MMA: ${FLASHINFER_GDN_FP16_ACCUM_MMA:-}
+      # Empty uses the recipe's default. Set false for serial tokenization.
+      TOKENIZERS_PARALLELISM: ${TOKENIZERS_PARALLELISM:-}
       # Capacity pair: unset means "the selected profile's recipe decides", so
       # next-dflash2 gets its qualified 6/36 and the NEXTN recipes keep 4/24.
       # A named value here is an explicit operator choice and still wins.

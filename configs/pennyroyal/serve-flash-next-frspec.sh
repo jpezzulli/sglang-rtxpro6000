@@ -219,7 +219,9 @@ fi
 export SGLANG_NUMA_BIND_V2=false SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
 export SGLANG_MAMBA_CONV_DTYPE="$MAMBA_CONV_DTYPE"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
-export TOKENIZERS_PARALLELISM=false
+# Long text prompts can use the tokenizers Rayon pool on the FR-Spec path.
+# An explicit false keeps serial tokenization.
+export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-true}"
 
 # TP selects a topology, it never grants GPUs: refuse to launch when the
 # requested ranks (plus a dedicated cuda:N preprocessor) exceed what is

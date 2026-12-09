@@ -515,7 +515,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 self.processor = _processor
                 self.tokenizer = get_tokenizer_from_processor(self.processor)
-                os.environ["TOKENIZERS_PARALLELISM"] = "false"
+                # tokenizers reads this variable on every encode, so writing it
+                # unconditionally here is what kept the long-chat parallel prompt
+                # encoder off even when the launcher was told to enable it. Only a
+                # processor serving one of the qualified architectures may keep the
+                # operator's explicit value (see
+                # `tokenizer_parallelism_architectures`); for every other multimodal
+                # caller, and for an unset opt-in, this stays exactly false.
+                if self.mm_processor.preserves_tokenizer_parallelism():
+                    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+                else:
+                    os.environ["TOKENIZERS_PARALLELISM"] = "false"
         else:
             self.mm_processor = self.processor = None
 
