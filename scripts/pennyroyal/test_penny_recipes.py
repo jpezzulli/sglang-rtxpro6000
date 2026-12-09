@@ -293,7 +293,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         # above it. A literal
         # --moe-runner-backend here would launch-break TP3 and wider.
         helper = self.text(CONFIGS / "qfn-execution.sh")
-        self.assertIn('${requested:-flashinfer_sm12x_nvfp4_penny}', helper)
+        self.assertIn("${requested:-flashinfer_sm12x_nvfp4_penny}", helper)
         self.assertIn("PENNY_MOE_RUNNER_BACKEND=flashinfer_cutlass", helper)
         for launcher in FRSPEC_LAUNCHERS:
             text = self.text(launcher)
