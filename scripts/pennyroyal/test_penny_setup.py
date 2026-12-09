@@ -523,7 +523,7 @@ class SetupSessionTests(FixtureMixin):
                 [""] + answers + ["n", "y"], existing=existing
             )
             self.assertEqual(code, 0, output)
-            self.assertIn("GPU may not contain spaces, quotes, or '$'", output)
+            self.assertIn("where a device belongs", output)
             self.assertIn("Enter will use the default instead", output)
             self.assertEqual(pc.read_env_file(path)["GPU"], "0")
             # Retry path: the operator can still override with a typed value.
@@ -701,6 +701,9 @@ class SetupSessionTests(FixtureMixin):
 
     def test_media_menu_shows_cpu_model_gpu_saved_and_manual_rows(self):
         base = self.basics(str(self.next_model))
+        # cuda:1 is a dedicated second card, so the device selection has to name
+        # two of them for this launch to be ready (the recipe's own sizing).
+        base[6] = "0,1"
         # Menu rows carry human labels (never the __manual__ sentinel):
         # [1] cpu, [2] cuda:0 (the model's GPU), [3] another GPU. Selecting
         # the manual row asks for a NUMERIC logical index and stores cuda:N;
@@ -839,6 +842,8 @@ class SetupSessionTests(FixtureMixin):
         # A saved cuda:2 (beyond the fixed rows) gets its own row and Enter
         # keeps it; 'q' anywhere on the media flow cancels with no writes;
         # an edited-out junk value is rejected and re-asked, not kept.
+        # cuda:2 sits outside the one model rank, so this launch needs three
+        # named devices and the answers below carry them.
         existing = (
             f"{pc.PROFILE_KEY}=next\n"
             f"TARGET_MODEL={pc.quote_value(str(self.next_model))}\n"
@@ -846,8 +851,10 @@ class SetupSessionTests(FixtureMixin):
             f"NIXL_STORAGE_BASE={pc.quote_value(str(self.nixl))}\n"
             "SGLANG_MM_PREPROCESS_DEVICE=cuda:2\n"
         )
+        keeps = self.basics("")
+        keeps[6] = "0,1,2"  # cuda:2 is a third card beside the one model rank
         code, output, path = self.run_setup(
-            [""] + self.basics("") + ["n", "y"], existing=existing
+            [""] + keeps + ["n", "y"], existing=existing
         )
         self.assertEqual(code, 0, output)
         self.assertIn("[3] cuda:2 — the device saved in this file", output)
@@ -1091,6 +1098,276 @@ class SetupSessionTests(FixtureMixin):
         self.assertEqual(code, 0, output)
         self.assertIn("Saving despite the errors", output)
         self.assertIn("ERROR", output)  # still visible, never claimed ready
+
+    # --- the two-GPU preflight, interactive side ---------------------------
+
+    def tp2_one_device_file(self) -> str:
+        return (
+            f"{pc.PROFILE_KEY}=next\n"
+            f"TARGET_MODEL={pc.quote_value(str(self.next_model))}\n"
+            f"CACHE_BASE={pc.quote_value(str(self.cache))}\n"
+            f"NIXL_STORAGE_BASE={pc.quote_value(str(self.nixl))}\n"
+            "GPU=0\nTP_SIZE=2\n"
+        )
+
+    def test_tp2_on_one_device_is_repaired_in_the_same_field(self):
+        # The wizard never calls a one-card file ready for two ranks, and the
+        # correction it offers is the existing question: the ordered pair typed
+        # there is what the native launcher exports and the recipe launches.
+        code, output, path = self.run_setup(
+            [""] + self.basics("") + ["n", "1", "0,1", "y"],
+            existing=self.tp2_one_device_file(),
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("Not ready to save", output)
+        self.assertIn(
+            "TP_SIZE=2 needs 2 distinct GPU device(s), but GPU=0 names 1", output
+        )
+        self.assertIn("[1] re-enter GPU", output)
+        saved = pc.read_env_file(path)
+        self.assertEqual(saved["GPU"], "0,1")
+        self.assertEqual(saved["TP_SIZE"], "2")
+        reloaded = pc.load_config("native", path, {}, self.repo)
+        self.assertEqual(pc.build_plan("native", reloaded, {}, self.repo).errors, [])
+
+    def test_container_tp2_on_one_device_writes_no_launcher(self):
+        # The generated launch is the file this wizard would create, so a
+        # topology the container cannot start on stops the save: no run.sh, no
+        # settings file, no 'Start it with' line, and no save-anyway row.
+        host_root = self.base / "host models"
+        host_root.mkdir()
+        (self.base / "cache").mkdir(exist_ok=True)
+        (self.base / "nixl").mkdir(exist_ok=True)
+        default_target = pc.CONTAINER_DEFAULT_TARGET["next"].removeprefix("/models/")
+        (host_root / default_target).mkdir(parents=True)
+        launch = self.base / "launch out"
+        existing = "\n".join(
+            (
+                f"{pc.PROFILE_KEY}=next",
+                f"HOST_MODELS_ROOT={host_root}",
+                f"HOST_CACHE_BASE={self.base / 'cache'}",
+                f"HOST_NIXL_STORAGE_BASE={self.base / 'nixl'}",
+                f"LAUNCH_DIR={launch}",
+                "NVIDIA_GPU=0",
+                "TP_SIZE=2",
+            )
+        )
+        self.config_path.write_text(existing + "\n")
+        names = [n for n in ps.ordered_names("container") if n != "DRAFT_MODEL"]
+        out = io.StringIO()
+        code = ps.run_session(
+            "container",
+            self.config_path,
+            {},
+            ps.Prompt(
+                stdin=io.StringIO(
+                    "\n".join(["1"] + [""] * len(names) + ["n", "2"]) + "\n"
+                ),
+                stdout=out,
+            ),
+            self.repo,
+            home=self.base / "isolated-home",
+        )
+        output = out.getvalue()
+        self.assertEqual(code, 3, output)
+        self.assertIn(
+            "TP_SIZE=2 needs 2 distinct GPU device(s), but NVIDIA_GPU=0 names 1",
+            output,
+        )
+        self.assertIn("[1] re-enter NVIDIA_GPU", output)
+        self.assertNotIn("save despite these errors", output)
+        self.assertNotIn("Start it with", output)
+        self.assertFalse((launch / "run.sh").exists())
+        self.assertEqual(list(self.base.glob("pennyroyal-*.env")), [])
+        self.assertEqual(self.config_path.read_text(), existing + "\n")
+
+    def test_a_container_save_freezes_the_topology_it_wrote(self):
+        # The generated startup file carries TP_SIZE for the folder's whole life,
+        # so the settings it was generated from say the same thing: a later shell
+        # that exports nothing still reads the two ranks this folder launches,
+        # and the packed scales a save inherited stay the save's answer.
+        host_root = self.base / "host models"
+        host_root.mkdir()
+        (self.base / "cache").mkdir(exist_ok=True)
+        (self.base / "nixl").mkdir(exist_ok=True)
+        default_target = pc.CONTAINER_DEFAULT_TARGET["next"].removeprefix("/models/")
+        (host_root / default_target).mkdir(parents=True)
+        names = [n for n in ps.ordered_names("container") if n != "DRAFT_MODEL"]
+        given = {
+            "HOST_MODELS_ROOT": str(host_root),
+            "HOST_CACHE_BASE": str(self.base / "cache"),
+            "HOST_NIXL_STORAGE_BASE": str(self.base / "nixl"),
+            "NVIDIA_GPU": "0,1",
+        }
+        environ = {
+            "TP_SIZE": "2",
+            "PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4",
+        }
+        answers = ["1"] + [given.get(n, "") for n in names] + ["", ""]
+        out = io.StringIO()
+        code = ps.run_session(
+            "container",
+            self.config_path,
+            environ,
+            ps.Prompt(stdin=io.StringIO("\n".join(answers) + "\n"), stdout=out),
+            self.repo,
+            home=self.base / "isolated-home",
+        )
+        output = out.getvalue()
+        self.assertEqual(code, 0, output)
+        settings = saved_settings(output)
+        saved = pc.read_env_file(settings)
+        self.assertEqual(saved["TP_SIZE"], "2")
+        self.assertEqual(saved["PENNY_MOE_RUNNER_BACKEND"], "flashinfer_sm12x_nvfp4")
+        shutil.rmtree(Path(saved["LAUNCH_DIR"]), ignore_errors=True)
+        # A clean shell -- no TP_SIZE, a later packed export, and the generated
+        # folder gone -- still reads the two ranks and the default scales the
+        # save actually wrote.
+        plan = pc.build_plan(
+            "container",
+            pc.load_config(
+                "container",
+                settings,
+                {"PENNY_MOE_RUNNER_BACKEND": pc.PACKED_MOE_RUNNER},
+                self.repo,
+            ),
+            {"PENNY_MOE_RUNNER_BACKEND": pc.PACKED_MOE_RUNNER},
+            repo_root=self.repo,
+        )
+        self.assertEqual(plan.errors, [])
+        self.assertEqual(plan.env["TP_SIZE"], "2")
+        self.assertEqual(plan.argv[plan.argv.index("--gpu") + 1], "0,1")
+
+    def container_wizard_setup(self) -> dict[str, str]:
+        """Host directories and the profile's default target, as a real .env would."""
+        host_root = self.base / "host models"
+        host_root.mkdir()
+        (self.base / "cache").mkdir(exist_ok=True)
+        (self.base / "nixl").mkdir(exist_ok=True)
+        default_target = pc.CONTAINER_DEFAULT_TARGET["next"].removeprefix("/models/")
+        (host_root / default_target).mkdir(parents=True)
+        return {
+            "HOST_MODELS_ROOT": str(host_root),
+            "HOST_CACHE_BASE": str(self.base / "cache"),
+            "HOST_NIXL_STORAGE_BASE": str(self.base / "nixl"),
+        }
+
+    def run_container_wizard(
+        self,
+        config_path: Path,
+        given: dict[str, str],
+        environ: dict[str, str] | None = None,
+        tail: tuple[str, ...] = ("n", "y"),
+    ) -> tuple[int, str]:
+        """One ordinary ./configure-penny --container session, answered by position.
+
+        The tail is the advanced gate and then the save (or, on a proposal that
+        cannot launch, the fix menu): the tests below pick the row they mean.
+        """
+        names = [n for n in ps.ordered_names("container") if n != "DRAFT_MODEL"]
+        answers = ["1"] + [given.get(name, "") for name in names] + list(tail)
+        out = io.StringIO()
+        code = ps.run_session(
+            "container",
+            config_path,
+            dict(environ or {}),
+            ps.Prompt(stdin=io.StringIO("\n".join(answers) + "\n"), stdout=out),
+            self.repo,
+            home=self.base / "isolated-home",
+        )
+        return code, out.getvalue()
+
+    def test_a_resave_is_validated_on_its_own_answers_not_the_old_folder(self):
+        # Review 3's repro: generate at TP2 on a pair, rerun the wizard against
+        # the settings that save wrote, keep two ranks and select one GPU. The
+        # old folder's frozen pair must not answer for the new proposal: it is
+        # about to be left behind, and the launcher it would write cannot start.
+        given = self.container_wizard_setup()
+        first = self.base / "first.env"
+        code, output = self.run_container_wizard(
+            first, {**given, "NVIDIA_GPU": "0,1"}, {"TP_SIZE": "2"}
+        )
+        self.assertEqual(code, 0, output)
+        settings = saved_settings(output)
+        folder = Path(pc.read_env_file(settings)["LAUNCH_DIR"])
+        self.assertIn("GPU=0,1", (folder / "run.sh").read_text())
+
+        code, output = self.run_container_wizard(
+            settings, {"NVIDIA_GPU": "0"}, tail=("n", "2")  # decline advanced, cancel
+        )
+        self.assertEqual(code, 3, output)
+        self.assertIn("TP_SIZE=2 needs 2 distinct GPU device(s)", output)
+        self.assertIn("[1] re-enter NVIDIA_GPU", output)
+        self.assertNotIn("save despite these errors", output)
+        self.assertNotIn("Start it with", output)
+        # Nothing of this save exists: no new settings file, no second generated
+        # folder, and the folder that still works is untouched.
+        self.assertEqual(
+            sorted(path.name for path in self.base.glob("*.env")), [settings.name]
+        )
+        generated = (self.base / "isolated-home").glob("pennyroyal-container*")
+        folders = sorted(path.name for path in generated)
+        self.assertEqual(folders, [folder.name])
+        self.assertIn("GPU=0,1", (folder / "run.sh").read_text())
+
+        # Repairing it to a real pair saves, and the fresh folder passes its own
+        # CLI check in a shell that exports nothing.
+        code, output = self.run_container_wizard(settings, {"NVIDIA_GPU": "0,1"})
+        self.assertEqual(code, 0, output)
+        again = saved_settings(output)
+        fresh = Path(pc.read_env_file(again)["LAUNCH_DIR"])
+        self.assertNotEqual(fresh, folder)
+        self.assertEqual(
+            sorted(
+                path.name
+                for path in (self.base / "isolated-home").glob("pennyroyal-container*")
+            ),
+            sorted([folder.name, fresh.name]),
+        )
+        self.assertIn("GPU=0,1", (fresh / "run.sh").read_text())
+        startup = fresh / "config" / "start-flash-next-frspec.sh"
+        self.assertIn("\nTP_SIZE=2\n", startup.read_text())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            exit_code = pc.main(
+                ["--mode", "container", "--config", str(again), "--check"]
+            )
+        self.assertEqual(exit_code, 0, out.getvalue())
+        self.assertIn("Start it with", output)
+
+    def test_a_stale_packed_selector_is_reported_with_its_own_file_and_row(self):
+        # Keeping TP2 means clearing the packed request, and the wizard has no
+        # question for that key: the error names the file the line is saved in,
+        # and the only rows here are the TP_SIZE repair and the cancel.
+        existing = self.tp2_one_device_file().replace("GPU=0\n", "GPU=0,1\n") + (
+            f"PENNY_MOE_RUNNER_BACKEND={pc.PACKED_MOE_RUNNER}\n"
+        )
+        answers = self.basics("")
+        answers[6] = "0,1"  # the two cards are there; only the scales are wrong
+        code, output, path = self.run_setup(
+            [""] + answers + ["n", "2"], existing=existing
+        )
+        self.assertEqual(code, 3, output)
+        self.assertIn("packed scales are single-rank", output)
+        self.assertIn(str(self.config_path), output)
+        self.assertIn("delete or blank that line", output)
+        self.assertIn("[1] re-enter TP_SIZE", output)
+        self.assertNotIn("save despite these errors", output)
+        self.assertEqual(self.config_path.read_text(), existing)
+
+    def test_tp2_on_one_device_cannot_be_saved_anyway(self):
+        # A deterministic topology error is not a maybe: the only rows offered
+        # are the repair and the cancel, and the cancel leaves every file as it
+        # was. (An unrelated invalid setting keeps its 'save anyway' row, above.)
+        existing = self.tp2_one_device_file()
+        code, output, path = self.run_setup(
+            [""] + self.basics("") + ["n", "2"], existing=existing
+        )
+        self.assertEqual(code, 3, output)
+        self.assertIn("Not saveable as-is", output)
+        self.assertNotIn("save despite these errors", output)
+        self.assertEqual(self.config_path.read_text(), existing)
+        self.assertEqual(list(self.base.glob("pennyroyal-*.env")), [])
 
     def test_normal_setup_omits_the_installation_plumbing_questions(self):
         # A first run asks about models, caches, and the GPU only: the sglang
