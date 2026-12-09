@@ -4,7 +4,7 @@
 
 Flash-Next ModelOpt NVFP4 with FR-Spec now uses losslessly packed FP8 expert scales by default on a single GPU. In a matched test on a 96 GB RTX PRO 6000, packing freed room for **201,408 more GPU KV tokens (+17.75%)**. The kernels reconstruct the original FP8 scale bytes as they use them. [Measurements](RESULTS.md#penny-royal-321)
 
-To use the prepared-scale backend, set `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4`. The two-GPU recipe uses prepared scales.
+If your setup uses live weight updates or CPU offload, choose prepared scales. To use the prepared-scale backend, set `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4`. The two-GPU recipe uses prepared scales.
 
 ## Faster tokenization for long chats
 
