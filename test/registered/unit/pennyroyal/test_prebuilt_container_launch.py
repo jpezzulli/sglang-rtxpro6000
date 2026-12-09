@@ -2110,7 +2110,7 @@ def test_a_generated_launch_holds_a_saved_blank_opt_in_against_the_shell(tmp_pat
         "QWEN_EP_HC_WIDE": "",
         "TARGET_MODEL": "/models/stand-in",
     }
-    env_file = tmp_path / "blank.optin.env"
+    env_file = tmp_path / "blank.opt-in.env"
     env_file.write_text(
         pc.serialize_env(
             [("", sorted(saved.items()))], header=(f"{pc.PROFILE_KEY}=next",)
