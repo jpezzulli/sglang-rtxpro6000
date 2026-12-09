@@ -49,8 +49,10 @@ services:
       # verify levers on, the 0.94 static fraction), wider than it the incumbent
       # CUTLASS runner and the untouched levers, and on the plain NEXTN profile or in
       # an image pinned before 3.2.1 the launch follows its own settings. At TP2
-      # the FR-Spec launcher accepts flashinfer_sm12x_nvfp4 and flashinfer_cutlass.
-      # Set flashinfer_sm12x_nvfp4_penny for lossless packed scales at TP1. An
+      # the FR-Spec launcher accepts flashinfer_sm12x_nvfp4, the default there, and
+      # flashinfer_cutlass for the control; at TP1 an empty value selects the
+      # lossless packed scales (flashinfer_sm12x_nvfp4_penny, the default there)
+      # and naming flashinfer_sm12x_nvfp4 keeps the donor prepared scales. An
       # explicit backend selection requires an image with selector support.
       # Set a wide verification lever to 0 to turn off that path. HC MIX2 runs on
       # TP2 over its 17..64 verify rows only.

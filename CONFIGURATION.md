@@ -227,7 +227,7 @@ export PENNY_MM_PREPROCESS_CACHE_SIZE_MB=3072
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNY_MOE_RUNNER_BACKEND` | `flashinfer_sm12x_nvfp4` at TP1 and TP2 | Select `flashinfer_sm12x_nvfp4_penny` at TP1 to pack FP8 expert scales losslessly at startup and free GPU memory for the KV pool. Use `flashinfer_cutlass` for the TP2 control. The selector takes effect on restart and preserves the cache format. |
+| `PENNY_MOE_RUNNER_BACKEND` | `flashinfer_sm12x_nvfp4_penny` at TP1, `flashinfer_sm12x_nvfp4` at FR-Spec TP2 | The unset default packs FP8 expert scales losslessly at startup on the single-GPU FR-Spec launch, freeing GPU memory for the KV pool. Select `flashinfer_sm12x_nvfp4` at TP1 to keep the donor's prepared scales, the TP2 default. Use `flashinfer_cutlass` for the TP2 control. The selector takes effect on restart and preserves the cache format. |
 | `TOKENIZERS_PARALLELISM` | `true` | Enables the tokenizer's parallel path for eligible long text prompts. Set `false` to use serial tokenization, then restart. |
 
 Both settings can be exported for a native launch, saved through the container configurator, or set in the Compose `.env`.

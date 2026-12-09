@@ -411,7 +411,8 @@ def test_frspec_routes_carry_the_packed_scale_selector_to_the_server_argv(tmp_pa
         assert result.returncode == 0, (label, result.stderr)
         assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4_penny"], (label, argv)
         # A stale copy of the retired flag is not a second answer: it selects nothing, in
-        # either truthiness, and the launch is the one that variable always produced.
+        # either truthiness, and the launch is the one that variable always left to the
+        # recipe default.
         for retired in ("1", ""):
             result, argv, server_env, _ = launch(
                 tmp_path,
@@ -423,7 +424,7 @@ def test_frspec_routes_carry_the_packed_scale_selector_to_the_server_argv(tmp_pa
                 **profile,
             )
             assert result.returncode == 0, (label, retired, result.stderr)
-            assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4"], (
+            assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4_penny"], (
                 label,
                 retired,
                 argv,
@@ -828,7 +829,8 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
     # The three FR-Spec routes -- native recipe, the image's built-in profile, and
     # the operator's mounted startup file -- must reach the same accepted execution
     # stack for the topology they are launched on: FastSafetensors loader, exactly one
-    # target MoE runner (SM12x on the single qualified device and on the two-rank
+    # target MoE runner (the packed SM12x selector on the single qualified device and
+    # the prepared one on the two-rank
     # launch that report covered, the incumbent CUTLASS kernel above it because SM12x
     # admits no wider MoE shard), the four wide/grouped verify levers on at both of
     # those topologies, and the static fraction the topology was measured at -- 0.97
@@ -849,7 +851,7 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
         ), edit
 
     for tp, runner, fraction, ranks in (
-        ("1", "flashinfer_sm12x_nvfp4", "0.97", "1"),
+        ("1", "flashinfer_sm12x_nvfp4_penny", "0.97", "1"),
         ("2", "flashinfer_sm12x_nvfp4", "0.94", "2"),
         ("3", "flashinfer_cutlass", "0.97", "3"),
     ):
