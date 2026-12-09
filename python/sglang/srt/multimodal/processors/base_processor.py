@@ -208,6 +208,28 @@ class BaseMultimodalProcessor(ABC):
     # argument overrides this value; zero disables storage and cache-key work.
     auto_mm_preprocess_cache_size_mb = 0
     supports_mm_processor_concurrency = False
+    # Architectures whose launch paths are qualified to keep an operator's explicit
+    # TOKENIZERS_PARALLELISM=true; empty means none, which keeps today's forced
+    # false for every multimodal caller. tokenizers reads that variable on every
+    # encode, and `cpu_executor` below forks (spawn only for the cuda_vmm
+    # transport), so a worker forked after the parent's rayon pool has run
+    # deadlocks on its next batch encode: a processor lists architectures here
+    # only if it never submits work to `cpu_executor`. The manager also requires the
+    # served architecture to match, and the declaration has to sit on the concrete
+    # type: `SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE` can replace the processor
+    # registered for a qualified architecture, and a replacement that merely
+    # inherits this list has not claimed the fork-safety property for itself. The
+    # empty default here keeps today's forced false for every other multimodal
+    # caller, including a subclass that reuses this processor for another model.
+    tokenizer_parallelism_architectures: tuple[str, ...] = ()
+
+    def preserves_tokenizer_parallelism(self) -> bool:
+        """Whether an explicit TOKENIZERS_PARALLELISM=true may survive here."""
+        declared = "tokenizer_parallelism_architectures" in vars(type(self))
+        served = self.hf_config.architectures or ()
+        return declared and any(
+            name in served for name in self.tokenizer_parallelism_architectures
+        )
 
     def __init__(
         self, hf_config, server_args, _processor, transport_mode, *args, **kwargs

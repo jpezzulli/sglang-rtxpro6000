@@ -27,7 +27,7 @@
 #                              The two choices are separate and must agree.
 #   --nvme-ple                 keep the io_uring-permitting seccomp setting for the
 #                              independent NVMe PLE reader while NIXL is off
-#   --image NAME               container image (default: v3.2.0)
+#   --image NAME               container image (default: v3.2.1)
 #   --port HOST_PORT           published server port (default: 8001)
 #   --gpu IDS                  GPU id list, e.g. 0 or 0,1 (default: 0)
 #   --models DIR               host models root, mounted read-only at /models
@@ -42,6 +42,10 @@
 # and SERVED_MODEL_NAME below plus the five execution-path opt-ins the Flash-Next
 # startup files read (PENNY_MOE_RUNNER_BACKEND and the four QWEN_* wide levers), each
 # only when the caller exports it, the allocator override under a private handoff name so it
+
+# from the container environment. This example forwards only PYTORCH_CUDA_ALLOC_CONF,
+# SERVED_MODEL_NAME and TOKENIZERS_PARALLELISM below (and only when the caller exports them), the first
+# under a private handoff name so it
 # cannot leak into other container profiles; a WSL2 or any host can request
 # expandable_segments:False without editing the startup file, and an unset or empty
 # value adds no argument so the launch is unchanged. A nonempty SERVED_MODEL_NAME
@@ -69,7 +73,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # --- Your host settings ------------------------------------------------------
-IMAGE="${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0}"
+IMAGE="${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1}"
 STARTUP="${PENNYROYAL_STARTUP:-$SCRIPT_DIR/config/start-flash-next-frspec.sh}"
 # Empty means: use the NIXL config the selected startup script names itself.
 NIXL_CONFIG="${PENNYROYAL_NIXL_CONFIG:-}"
@@ -168,7 +172,7 @@ if [[ -n "${SERVED_MODEL_NAME:-}" ]]; then
   docker_args+=(-e "SERVED_MODEL_NAME=$SERVED_MODEL_NAME")
 fi
 
-# Forward the five execution-path overrides the Flash-Next startup files read at
+# Forward the execution-path overrides the Flash-Next startup files read at
 # dispatch (the TP2 target MoE runner choice and the four wide verify levers, which
 # 3.2.1 defaults on for the two-rank launch) so the downloadable image can still run
 # the CUTLASS control or drop one lever without editing the mounted script. Same rule
@@ -181,7 +185,7 @@ fi
 # '-e NAME=value' pair added to the docker arguments below (or a direct docker run)
 # still reaches the launched server.
 for opt_in in PENNY_MOE_RUNNER_BACKEND QWEN_J_WIDE_FP8LIN QWEN_EP_HC_WIDE \
-    QWEN_I_WIDE_LMHEAD QWEN_A_MQA_DEC_GRP; do
+    QWEN_I_WIDE_LMHEAD QWEN_A_MQA_DEC_GRP TOKENIZERS_PARALLELISM; do
   saved=no
   for argument in "${docker_args[@]}"; do
     [[ "$argument" == "$opt_in="* ]] && saved=yes

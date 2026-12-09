@@ -52,10 +52,10 @@ is copied out of the image and no image rebuild is needed.
 
 ## Get the launch files
 
-Use the launch files from the same release as the image. These commands download the Penny Royal 3.2.0 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.2.md)
+Use the launch files from the same release as the image. These commands download the Penny Royal 3.2.1 launcher and configuration templates.
 
 ```bash
-RELEASE_REF='pennyroyal-v3.2.0'
+RELEASE_REF='pennyroyal-v3.2.1'
 BASE="https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
@@ -155,7 +155,7 @@ requested there by name instead of ignoring it.
 From your launch folder, start the tested image with the default Flash-Next FR-Spec recipe. It needs only the target checkpoint.
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0'
+IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1'
 ./run.sh --image "$IMAGE"
 ```
 

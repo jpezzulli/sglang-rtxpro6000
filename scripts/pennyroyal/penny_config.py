@@ -74,7 +74,7 @@ PROFILE_HICACHE_SIZE_GB = {
     "27b": "96",
 }
 CONTAINER_MODELS_TARGET = "/models"
-DEFAULT_IMAGE = "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0"
+DEFAULT_IMAGE = "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1"
 COMPOSE_RELPATH = "docker/pennyroyal/compose.yaml"
 # The accepted manual container path: an ordinary host run.sh plus a mounted,
 # user-editable directory of SGLang startup scripts and NIXL TOMLs. The beta
@@ -117,6 +117,7 @@ EXPERIMENTAL_EXEC_KEYS = (
     "QWEN_EP_HC_WIDE",
     "QWEN_I_WIDE_LMHEAD",
     "QWEN_A_MQA_DEC_GRP",
+    "TOKENIZERS_PARALLELISM",
 )
 CONTAINER_PASSTHROUGH_KEYS = (
     "SGLANG_HICACHE_NIXL_MAX_CACHE_GB",
