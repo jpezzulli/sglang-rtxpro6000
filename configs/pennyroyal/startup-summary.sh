@@ -37,7 +37,7 @@ pennyroyal_startup_summary() {
     arg="$1"
     case "$arg" in
       --*=*) key="${arg%%=*}"; value="${arg#*=}" ;;
-      --model-path|--speculative-draft-model-path|--speculative-algorithm|--speculative-token-map|--context-length|--max-total-tokens|--max-running-requests|--max-mamba-cache-size|--kv-cache-dtype|--speculative-draft-kv-cache-dtype|--hicache-size|--hicache-storage-backend|--image-processor-backend|--mm-preprocess-cache-dir|--mm-preprocess-cache-size-mb|--tp|--speculative-num-steps|--speculative-eagle-topk|--speculative-num-draft-tokens|--speculative-adaptive-config)
+      --model-path|--speculative-draft-model-path|--speculative-algorithm|--speculative-token-map|--context-length|--max-total-tokens|--max-running-requests|--max-mamba-cache-size|--kv-cache-dtype|--speculative-draft-kv-cache-dtype|--hicache-size|--hicache-storage-backend|--image-processor-backend|--mm-preprocess-cache-dir|--mm-preprocess-cache-size-mb|--moe-runner-backend|--tp|--speculative-num-steps|--speculative-eagle-topk|--speculative-num-draft-tokens|--speculative-adaptive-config)
         key="$arg"; value="${2:-unspecified}"; if (( $# > 1 )); then shift; fi ;;
       --ple-offload-embedding|--enable-hierarchical-cache|--speculative-adaptive) key="$arg"; value=true ;;
       *) shift; continue ;;
@@ -101,6 +101,17 @@ pennyroyal_startup_summary() {
   fi
   printf '  FR-Spec: %s | Online FP8: %s | KV dtype: %s\n' \
     "$frspec" "$online" "${setting[--kv-cache-dtype]:-automatic}"
+  # The MoE expert-scale representation is one startup selector, so report the selector
+  # this launch actually passes: the two SM12x names differ only in whether a layer's
+  # FP8 block scales stay prepared or are packed, and an operator reading this line
+  # should not have to know which one the recipe derived from TP_SIZE.
+  local scales='not the SM12x kernel (prepared scales do not apply)'
+  case "${setting[--moe-runner-backend]:-unset}" in
+    flashinfer_sm12x_nvfp4) scales='prepared FP8 (flashinfer_sm12x_nvfp4)' ;;
+    flashinfer_sm12x_nvfp4_penny)
+      scales='packed FP8 (flashinfer_sm12x_nvfp4_penny)' ;;
+  esac
+  printf '  MoE expert scales: %s\n' "$scales"
   if [[ -n ${setting[--speculative-draft-kv-cache-dtype]:-} ]]; then
     printf '  Draft KV dtype: %s\n' "${setting[--speculative-draft-kv-cache-dtype]}"
   fi

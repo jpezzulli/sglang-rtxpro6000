@@ -1,0 +1,3689 @@
+From 5b43debbe2819b80851f1ba308ddb27d41e292a4 Mon Sep 17 00:00:00 2001
+From: Penny <Pennyroyal@agentmail.to>
+Date: Mon, 7 Dec 2026 18:50:23 -0500
+Subject: [PATCH] Add packed SM12x expert block scales to the CuTe-DSL W4A4 MoE
+
+Stage the B-side block scales of both grouped GEMMs from a 4-bit
+range-plus-literal container instead of the prepared swizzled tensor, with
+the fused SwiGLU pair readable in consuming-N-tile order, so a Flash-Next
+TP1 layer can keep its expert scales packed: no expanded copy in global
+memory, no extra shared memory, and the same swizzled destination tile the
+donor's cp.async copies write, which is what lets the compressed variant
+compile at the donor's own tactic.
+
+The donor's signature is kept and the additions are keyword-only, so
+csf=0 is the stock call, and the raw control's container, descriptor and
+capture buffer are made once per device instead of per call.  With a
+container bound, a matrix the packer flagged raw is copied from its own
+prepared bytes inside the container at the descriptor's offset, with the
+block index taken inside that matrix; the donor addresses that copy
+through the prepared scale tensor, and the serving integration releases
+that tensor as soon as the container exists.
+
+Qualified on one RTX PRO 6000 as harness config 28 of
+scripts/pennyroyal/flashinfer/sm12x_csf (bundle HEAD
+19ec240100aba8b94c27df7e6f0604ceca740cc0).  The packer, the container
+layout and the modular-prefill expander are Pennyroyal's
+srt/layers/moe/moe_runner/sm12x_csf.py.
+---
+ .../blackwell_sm12x/moe_nvfp4_w4a4.py         | 1142 ++++++++++++++---
+ flashinfer/fused_moe/runners.py               |   69 +-
+ 2 files changed, 1016 insertions(+), 195 deletions(-)
+---
+ .../blackwell_sm12x/moe_nvfp4_w4a4.py         | 1400 ++++++++++++++---
+ flashinfer/fused_moe/runners.py               |   81 +-
+ 2 files changed, 1250 insertions(+), 231 deletions(-)
+
+diff --git a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py
+index bc3ed05..7985cff 100644
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py
+@@ -37,6 +37,62 @@ Activations use 16-element E4M3 block scales, ``s = e4m3(min(amax * g / 6,
+ nothing to the output.
+ """
+ 
++# Packed expert block scales, not a second MoE implementation.
++#
++# This file is flashinfer-python 0.7.5.post1 (upstream
++# 61f84d72101563f78f51598dc4d9d82c24197055) fused_moe/cute_dsl/blackwell_sm12x/
++# moe_nvfp4_w4a4.py, byte-for-byte except for the compressed block-scale staging.
++# Everything else -- routing, the packed NVFP4 weight loads, the activation
++# quantization and global scales, the MMA math, the epilogues and the final
++# accumulation -- is the donor's, and ``run_moe_w4a4`` keeps the donor's signature
++# with the additions keyword-only, so ``csf=0`` is the stock call.  The delta is:
++#
++#   * the tactic picker is hoisted to module scope so a caller can size its capture
++#     buffers from the same arithmetic the kernels use (``capture_plan``);
++#   * ``gemm_kernel`` gains the CSF staging described below, which replaces the
++#     expert-scale cp.async copies in both the prologue and the refill;
++#   * ``prog`` takes the packed container, its descriptor table and an optional
++#     capture buffer, and can launch either multiply alone for per-kernel timing;
++#   * ``_entry`` keys compilations on (geometry, tactic, format, parts, dbg) --
++#     never the number of layers, the experts in a container or its length;
++#   * with a container bound, a matrix the packer flagged raw is copied from *its
++#     own bytes inside the container*, at the descriptor's offset, with the block
++#     index taken inside that matrix (``rb``) instead of inside the expert's slab.
++#     The donor addresses the raw copy through the prepared scale tensor; the
++#     serving integration releases that tensor as soon as the container exists, so
++#     the fallback has to live in the container or the layer would keep two copies
++#     of its scales.  A raw matrix's bytes are stored exactly as prepared, in
++#     physical address order, which is what the donor's arithmetic expects; the
++#     fused pair's block index needs no kind term because the integration gate
++#     requires an intermediate size that is a multiple of 128 and an even split of
++#     the prepared w13 grid, and the geometry that does not satisfy it is refused
++#     before packing.
++#
++# A compiled kernel stages the B-side (expert) block scales either from the prepared
++# swizzled E4M3 tensor, exactly as the donor does, or from the 4-bit
++# range-plus-literal container, per (expert, matrix) at runtime, so gate, up and down
++# may mix formats in one launch.  Compressed staging decodes one 32-byte group per
++# warp into the canonical swizzled shared-memory tile -- no expanded scale copy in
++# global memory and no extra shared memory, so the compressed variant compiles at the
++# donor's own geometry and tactic and the two paths are measured matched.
++#
++# The fused SwiGLU staging can also read a container whose groups are in
++# *consuming-N-tile* order (``_csf_stage_tile``, mask bits 8 gate / 16 up): each
++# 512-byte swizzle block is stored as its two 256-byte parity halves, so a group holds
++# only the bytes the reading CTA keeps and one lane decodes four aligned 8-byte
++# segments.  Same streams, same container size, same destination addresses, and one
++# decode round per warp per stage where the physical order needs 32 (each live lane
++# still walks its four code words in sequence).  The packer, the container layout and
++# the modular-prefill expander that rebuilds these bytes for the donor's stock
++# operators live in Pennyroyal's
++# ``python/sglang/srt/layers/moe/moe_runner/sm12x_csf.py``.
++#
++# Qualified on one RTX PRO 6000 as harness config 28 (tile-ordered gate/up in
++# ``k_gemm1``, physically ordered down in ``k_gemm2``) in the experiment at
++# ``scripts/pennyroyal/flashinfer/sm12x_csf``; the container's bit-exactness, the
++# staged-tile equality and the decode numerics are that experiment's measurements, and
++# this file's own delta over it is the raw-copy source rule above.
++
+ from typing import Optional
+ 
+ import cuda.bindings.driver as cuda
+@@ -63,6 +119,97 @@ BN = 128
+ NTHR = 256
+ NTR = 256
+ 
++# Container constants; codec.py is the host-side definition and must agree.
++CSF_GROUP = 32  # physical scale bytes per group, one warp per group
++CSF_BLOCK = 256  # scales per uint16 literal base index
++CSF_PHYS = 512  # bytes of one swizzled 128 rows x 4 scale columns block
++CSF_GROUPS = CSF_PHYS // CSF_GROUP  # 16 encoded groups per physical block
++CSF_ESC = 15  # code that reads an exact literal byte
++CSF_FMT = 1  # descriptor fmt field: decoded, groups in physical address order
++CSF_FMT_TILE = 2  # descriptor fmt field: decoded, groups in consuming-N-tile order
++CSF_TILE_BIT = 9  # the bit of the flags word that carries CSF_FMT_TILE
++CSF_DESC = 5  # descriptor u32 words per (expert, matrix): code_off, esc_off,
++# anc_off, rel_off, base | fmt << 8 | n_lit << 16
++CSF_GATE, CSF_UP, CSF_DOWN = 0, 1, 2
++# launch-mask bits that ask for the tile-ordered gate/up staging (see ``_build``)
++CSF_GATE_TILE, CSF_UP_TILE = 3, 4
++# tile-order geometry: a block is 32 swizzled runs of 16 bytes, and in the *source*
++# matrix a fused-path N tile keeps one aligned 8-byte half of every run (which half is
++# the N-tile parity); in the *destination* tile the two halves of a run are gate and up.
++# So a tile-order group of 32 scales is 4 lane words of 8 scales each, written as 8
++# 32-bit shared stores, and one block holds 8 such groups per parity.
++CSF_RUN = 16  # bytes of one swizzled run
++CSF_SEG = 8  # scales per aligned segment == one packed lane word
++CSF_SEGS = CSF_GROUP // CSF_SEG  # 4 packed segments per tile-order group
++CSF_TGROUPS = CSF_GROUPS // 2  # 8 tile-order groups per block per parity
++
++
++def tactics(T, H, I, N13, E, TOPK, swiglu):
++    """Return (BM, TK1, ST1, TK2, ST2, EPI1, EPI2): the donor's shared-memory plan."""
++    P = T * TOPK
++    # Rows per expert average P/E (about 20 for a 1024-token prefill with 512
++    # experts and top-10), so a 32-row M tile keeps one tile per expert (identical weight traffic) while halving
++    # the padded tensor-core work relative to a 64-row tile.
++    BM = 32 if P <= 24 * E else 64
++
++    # Widest K tile that still leaves room for two pipeline stages: a bigger K tile
++    # means fewer, larger per-row weight requests and fewer mainloop barriers.
++    def _per_stage(TK):
++        # A and B values plus the B block scales; the activation block scales are
++        # staged once for the whole K instead of once per pipeline stage.
++        nk = TK // 64
++        return (BM + BN) * TK // 2 + nk * BN * 4
++
++    def _sfa_bytes(K):
++        return (K // 64) * BM * 4
++
++    def _epi_pad(TK, ST, K, panel):
++        # The epilogue panel is only written after a barrier that retires every
++        # mainloop MMA, so it overlays the scale staging; only a shortfall is paid.
++        return max(0, panel - (_sfa_bytes(K) + (TK // 64) * BN * 4 * ST))
++
++    def _total(TK, ST, K, panel, extra):
++        return (
++            _per_stage(TK) * ST
++            + _sfa_bytes(K)
++            + _epi_pad(TK, ST, K, panel)
++            + extra
++            + 1024
++        )
++
++    def _pick(K, panel, extra, budget):
++        for tk in (512, 256, 128, 64):
++            if K % tk == 0 and _total(tk, 2, K, panel, extra) <= budget:
++                st = 2
++                while (
++                    st + 1 <= min(8, K // tk + 1)
++                    and _total(tk, st + 1, K, panel, extra) <= budget
++                ):
++                    st += 1
++                return tk, st
++        return 64, 2
++
++    PANEL1 = BM * 128 if swiglu else 0
++    PANEL2 = BM * 128
++    # GEMM1 keeps the widest K tile it can: long contiguous weight bursts matter
++    # more there than occupancy.  GEMM2's K is short enough that its whole work item
++    # already fits in one stage set, so the block has no intra-block load/compute
++    # overlap at all; sizing it under half the 102400 B carveout lets two CTAs share
++    # an SM and cover each other's prologue, MMA and epilogue phases.
++    TK1, ST1 = _pick(H, PANEL1, 128, 98000)
++    TK2, ST2 = _pick(I, PANEL2, 256, 49152)
++    if _total(TK2, ST2, I, PANEL2, 256) > 49152:
++        TK2, ST2 = _pick(I, PANEL2, 256, 98000)
++    return (
++        BM,
++        TK1,
++        ST1,
++        TK2,
++        ST2,
++        _epi_pad(TK1, ST1, H, PANEL1),
++        _epi_pad(TK2, ST2, I, PANEL2),
++    )
++
+ 
+ _PTX_F4X8 = (
+     "{\n.reg .b8 b0,b1,b2,b3;\n"
+@@ -120,6 +267,265 @@ def _e4m3_byte(x):
+     return I32(p) & 0xFF
+ 
+ 
++def _cp16seg(cp_atom, mSFB, sfb_w, sbf, dstw):
++    """One 16-byte scale cp.async, the donor's copy spelled once."""
++    cute.copy(
++        cp_atom,
++        cute.make_tensor(_gp(mSFB, U32, sbf * 4, 16), cute.make_layout(4)),
++        cute.make_tensor(_sw(sfb_w.iterator, dstw, 16), cute.make_layout(4)),
++    )
++
++
++def _cp8seg(cp_atom, mSFB, sfb_w, sb, dstw):
++    """One 8-byte scale cp.async, the donor's copy spelled once."""
++    cute.copy(
++        cp_atom,
++        cute.make_tensor(_gp(mSFB, U32, sb * 4, 8), cute.make_layout(2)),
++        cute.make_tensor(_sw(sfb_w.iterator, dstw, 8), cute.make_layout(2)),
++    )
++
++
++def _csf_raw(flags):
++    """1 when the matrix is stored raw (format word FMT_RAW, i.e. zero), 0 when encoded.
++
++    An encoded matrix whose staging this launch did not enable still has its prepared
++    bytes to be read from; a raw one does not, because the layer gave up its scale
++    parameters and the container holds that matrix's bytes alone.  The answer is
++    arithmetic on the format nibble so it costs nothing at trace time: ``fmt - 1`` is
++    negative exactly when ``fmt`` is zero.
++    """
++    return (((flags >> 8) & 0xF) - 1) >> 31 & 1
++
++
++def _csf_dw2(mDesc, ex, kind0, dkinds):
++    """Container words of the two matrices one stage can decode, 10 uint32s.
++
++    Every helper here takes its tensors as arguments instead of closing over
++    them: the DSL rejects a nested function that captures a kernel argument
++    inside a staged loop (SCOPE_CLOSURE_CAPTURE), and the work-item loop is
++    staged.  ``dkinds`` is 1 for the fused SwiGLU pair and 0 for the flat
++    single-kind path, where the second set duplicates the first so the caller
++    can select per group with arithmetic instead of branching.
++    """
++    words = []
++    for kind in (kind0, kind0 + dkinds):
++        b = (ex * 3 + kind) * CSF_DESC
++        words += [
++            I32(mDesc[b]),
++            I32(mDesc[b + 1]),
++            I32(mDesc[b + 2]),
++            I32(mDesc[b + 3]),
++            I32(mDesc[b + 4]),
++        ]
++    return tuple(words)
++
++
++@cute.jit
++def _csf_stage(
++    mBlob,
++    mBlobW,
++    sfb_b,
++    dw,
++    stg,
++    kblk0,
++    rb,
++    wln,
++    ln,
++    par,
++    nk,
++    nkt,
++    kind0,
++    grpw,
++    stage,
++    fuse,
++    ena,
++    enb,
++):
++    """Decode one pipeline stage of expert block scales out of the container.
++
++    One 32-byte physical group per warp, one scale per lane: codes 0..14 read
++    base + code, code 15 reads the literal at the group's literal start plus the
++    number of escaping lower lanes -- a warp ballot masked to the lower lanes and a
++    population count.  The codes of 8 scales sit in one uint32, so 8 lanes read the
++    same word.  A fused-path group holds two 8-byte half-segments per N tile parity,
++    so the whole group is decoded even though this CTA keeps half of its bytes; the
++    half it keeps shifts by the matrix kind, because the shared-memory tile gives the
++    swizzle's first two row slots to gate and its last two to up.
++
++    The last nine arguments are compile-time constants of the caller's tactic and
++    launch mask: ``fuse`` selects the fused-path placement and ``ena``/``enb`` are
++    this stage's two projection bits, so a disabled kind is left to cp.async even
++    when the packer wrote it into the container.
++
++    ponytail: one warp per group keeps the settled ballot/popc rank rule at the
++    fused path's grpw groups per warp per stage.  If the timing says that ALU cost
++    dominates, gemm1 moves to 4 lanes per group with an intra-word popcount prefix
++    and a 4-lane ballot.
++    """
++    # every loop here is ``range_constexpr`` or iterates a literal tuple: the trip
++    # counts are Python ints of the caller's tactic, so the bodies unroll straight
++    # line. A plain ``range`` would trace to a dynamic scf.for instead (see
++    # ``_csf_stage_tile``).
++    perk = CSF_GROUPS * nk  # groups per stage per matrix kind
++    for it in cutlass.range_constexpr(grpw):
++        ordn = wln * grpw + it
++        kind = kind0 + ordn // perk if fuse else kind0
++        rem = ordn % perk if fuse else ordn
++        cg = rem // CSF_GROUPS
++        b16 = rem % CSF_GROUPS
++        gb = (rb * nkt + kblk0 + cg) * CSF_GROUPS + b16
++        kd = kind - kind0
++        d0 = dw[0] + (dw[5] - dw[0]) * kd
++        d1 = dw[1] + (dw[6] - dw[1]) * kd
++        d2 = dw[2] + (dw[7] - dw[2]) * kd
++        d3 = dw[3] + (dw[8] - dw[3]) * kd
++        fl = dw[4] + (dw[9] - dw[4]) * kd
++        en = ena + (enb - ena) * kd  # this projection's bit of the launch mask
++        if (fl >> 8) & 1 == CSF_FMT and en == 1:
++            # one uint32 of codes covers 8 scales, so 8 lanes share the load
++            cd = mBlobW[(d0 >> 2) + gb * 4 + (ln >> 3)]
++            code = (cd >> (((ln >> 1) & 3) * 8 + (ln & 1) * 4)) & 0xF
++            bal = cute.arch.vote_ballot_sync(code == CSF_ESC)
++            rnk = I32(cute.arch.popc(bal & I32(cute.arch.lanemask_lt())))
++            # two uint16 literal-base indexes fit in one uint32 at anc_off
++            start = I32(
++                (mBlobW[(d2 >> 2) + (gb >> 4)] >> (((gb >> 3) & 1) * 16)) & 0xFFFF
++            )
++            start = start + I32(mBlob[d3 + gb])
++            bval = U8((fl & 0xFF) + code)
++            if code == CSF_ESC:
++                # literals run contiguous in group order: the rank is the only
++                # thing the ballot exists for
++                bval = U8(mBlob[d1 + start + rnk])
++            if not fuse:
++                sfb_b[stg * stage + cg * CSF_PHYS + b16 * CSF_GROUP + ln] = bval
++            else:
++                if (ln % (CSF_GROUP // 2)) // 8 == par:
++                    sfb_b[
++                        stg * stage
++                        + cg * CSF_PHYS
++                        + b16 * CSF_GROUP
++                        + ln
++                        + (kd - par) * 8
++                    ] = bval
++
++
++@cute.jit
++def _csf_stage_tile(
++    mBlob,
++    mBlobW,
++    sfb_w,
++    dw,
++    stg,
++    kblk0,
++    rb,
++    wln,
++    ln,
++    par,
++    nk,
++    nkt,
++    kind0,
++    rounds,
++    stage,
++    ena,
++    enb,
++):
++    """Decode one pipeline stage of fused-path block scales in consuming-N-tile order.
++
++    One 32-byte tile-order group per *lane*: 4 aligned code words, 8 scales each, and
++    every one of them a byte this CTA keeps -- the packer moved the sibling N-tile
++    parity's half of each swizzle run to the back of the stream, so there is no dead
++    half to decode.  Each code word expands to the 8 destination bytes of one aligned
++    segment, stored as the pair of 32-bit writes the source emits (no single 8-byte
++    shared store is claimed, and nothing here is a SASS-level statement) at the exact
++    address the donor's 8-byte cp.async would have written -- run ``h * 4 + q`` of the
++    destination tile, gate in that run's first half and up in its second, which is the
++    *projection* axis, not the parity axis the packer split on.  The literal pointer
++    simply walks forward through the group: no ballot, no population count, no lane
++    mask and no per-byte store.
++
++    The low half-warp decodes this stage's gate groups and the high half its up
++    groups, so one round of 16 lanes per warp covers the 2 * nk * 8 groups of a stage
++    where the physical-order staging needs ``grpw`` rounds of 32.  ``rounds`` is that
++    trip count; the last six arguments are the caller's compile-time constants: ``nk``
++    and ``nkt`` the stage and matrix geometry, ``par`` the CTA's N-tile parity (which
++    half of each block this CTA reads) and ``ena``/``enb`` this stage's two projection
++    bits *for this format* -- a matrix packed in the other order is left to cp.async,
++    as is one the packer flagged raw.
++
++    ponytail: 8 scales per lane word is the widest unit the swizzled destination
++    admits, since a run gives one parity 8 of its 16 bytes; a 16-byte store would
++    straddle two parities. The bank behaviour of the 4 packed stores per lane is
++    unmeasured here: grouping each parity half with runs 8 apart instead of 4 is the
++    lever if a profile shows STS conflicts.
++    """
++    # the loops below are all ``range_constexpr``: the trip counts are Python ints of
++    # the caller's tactic, and a plain ``range`` here would trace to a dynamic scf.for
++    # instead of the straight-line unrolled body the four packed stores want.
++    perk = CSF_TGROUPS * nk  # tile-order groups per stage per matrix kind
++    gwk = perk // (NTHR // 32)  # ... and per warp
++    for it in cutlass.range_constexpr(rounds):
++        sub = it * 16 + (ln & 15)  # this lane's group slot inside the warp's run
++        kd = ln >> 4  # low half-warp: gate; high half-warp: up
++        d0 = dw[0] + (dw[5] - dw[0]) * kd
++        d1 = dw[1] + (dw[6] - dw[1]) * kd
++        d2 = dw[2] + (dw[7] - dw[2]) * kd
++        d3 = dw[3] + (dw[8] - dw[3]) * kd
++        fl = dw[4] + (dw[9] - dw[4]) * kd
++        en = ena + (enb - ena) * kd  # this projection's bit for *this* format
++        if sub < I32(gwk) and (fl >> CSF_TILE_BIT) & 1 == CSF_FMT and en == 1:
++            rem = wln * gwk + sub
++            cg = rem // CSF_TGROUPS  # which 4-column block of the stage
++            h = rem % CSF_TGROUPS  # ... and which group of that block's own parity
++            # 16 tile-order groups per physical block: this parity's 8 at
++            # par * CSF_TGROUPS, then the sibling parity's 8 behind them
++            gb = (rb * nkt + kblk0 + cg) * CSF_GROUPS + par * CSF_TGROUPS + h
++            # the group's literal start: the same uint16 anchor folded out of one
++            # uint32 load (8 groups per anchor == one parity half of one block) plus
++            # the same uint8 relative start, both now indexed in tile order
++            ptr = (
++                d1
++                + I32(
++                    (mBlobW[(d2 >> 2) + (gb >> 4)] >> (((gb >> 3) & 1) * 16)) & 0xFFFF
++                )
++                + I32(mBlob[d3 + gb])
++            )
++            base = fl & 0xFF
++            for q in cutlass.range_constexpr(CSF_SEGS):  # 4 code words -> 4 packed stores
++                cd = mBlobW[(d0 >> 2) + gb * CSF_SEGS + q]
++                wb = (
++                    stg * stage
++                    + cg * CSF_PHYS
++                    + (h * CSF_SEGS + q) * CSF_RUN
++                    + kd * CSF_SEG
++                ) >> 2
++                for half in (0, 1):  # two 32-bit stores == one segment's 8 bytes
++                    v = I32(0)
++                    for j in (0, 1):  # two code bytes == four destination bytes
++                        cb = (cd >> (8 * (half * 2 + j))) & 0xFF
++                        c0 = cb & 0xF
++                        c1 = cb >> 4
++                        b0 = base + c0
++                        if c0 == CSF_ESC:
++                            b0 = I32(mBlob[ptr]) & 0xFF
++                            ptr = ptr + 1
++                        b1 = base + c1
++                        if c1 == CSF_ESC:
++                            b1 = I32(mBlob[ptr]) & 0xFF
++                            ptr = ptr + 1
++                        v = v | ((b0 | (b1 << 8)) << (16 * j))
++                    sfb_w[wb + half] = U32(v)
++
++
++def _dbg_tile(
++    mDbg, sfb_b, dbase, nt, k_tiles, stage, threads, kt, stg, widx, ntile, tid
++):
++    """Copy the staged scale tile this CTA is about to consume into global memory."""
++    base = dbase + ((widx * nt + ntile) * k_tiles + kt) * stage
++    for j in range(stage // threads):
++        mDbg[base + tid + j * threads] = sfb_b[stg * stage + tid + j * threads]
++
++
+ def _sf_mma_layout(rows, TK, stages):
+     """SMEM layout of a `rows` x TK scale-factor tile in the canonical 128x4 swizzle.
+ 
+@@ -134,64 +540,23 @@ def _sf_mma_layout(rows, TK, stages):
+     )
+ 
+ 
+-def _build(T, H, I, N13, E, TOPK, swiglu):
++def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
++    """Trace the pipeline.
++
++    ``csf`` is the bitmask of expert-scale staging to enable (1 gate, 2 up, 4 down
++    decode a physically ordered container, 8 gate / 16 up decode a tile-ordered one,
++    each projection on its own: 3 leaves GEMM2's down scales on the donor's cp.async
++    path, 4 leaves GEMM1's on it, 24 is GEMM1 on the tile-ordered gate/up staging
++    alone).  A matrix is decoded only when the bit for the order it was actually
++    packed in is set; bits 8/16 belong to the fused SwiGLU staging, so no other
++    tactic can be handed tile-ordered data.  ``dbg`` adds the SMEM byte
++    capture; ``parts`` selects what launches (bit 0 GEMM1, bit 1 GEMM2, bit 2 the
++    routing and activation-quantization kernel) so either multiply can be timed on
++    its own and both arms can share one prepared routing.
++    """
+     P = T * TOPK
+-    # Rows per expert average P/E (about 20 for a 1024-token prefill with 512
+-    # experts and top-10), so a 32-row M tile keeps one tile per expert (identical weight traffic) while halving
+-    # the padded tensor-core work relative to a 64-row tile.
+-    BM = 32 if P <= 24 * E else 64
++    BM, TK1, ST1, TK2, ST2, EPI1, EPI2 = tactics(T, H, I, N13, E, TOPK, swiglu)
+     PA = P + BM
+-
+-    # Widest K tile that still leaves room for two pipeline stages: a bigger K tile
+-    # means fewer, larger per-row weight requests and fewer mainloop barriers.
+-    def _per_stage(TK):
+-        # A and B values plus the B block scales; the activation block scales are
+-        # staged once for the whole K instead of once per pipeline stage.
+-        nk = TK // 64
+-        return (BM + BN) * TK // 2 + nk * BN * 4
+-
+-    def _sfa_bytes(K):
+-        return (K // 64) * BM * 4
+-
+-    def _epi_pad(TK, ST, K, panel):
+-        # The epilogue panel is only written after a barrier that retires every
+-        # mainloop MMA, so it overlays the scale staging; only a shortfall is paid.
+-        return max(0, panel - (_sfa_bytes(K) + (TK // 64) * BN * 4 * ST))
+-
+-    def _total(TK, ST, K, panel, extra):
+-        return (
+-            _per_stage(TK) * ST
+-            + _sfa_bytes(K)
+-            + _epi_pad(TK, ST, K, panel)
+-            + extra
+-            + 1024
+-        )
+-
+-    def _pick(K, panel, extra, budget):
+-        for tk in (512, 256, 128, 64):
+-            if K % tk == 0 and _total(tk, 2, K, panel, extra) <= budget:
+-                st = 2
+-                while (
+-                    st + 1 <= min(8, K // tk + 1)
+-                    and _total(tk, st + 1, K, panel, extra) <= budget
+-                ):
+-                    st += 1
+-                return tk, st
+-        return 64, 2
+-
+-    PANEL1 = BM * 128 if swiglu else 0
+-    PANEL2 = BM * 128
+-    # GEMM1 keeps the widest K tile it can: long contiguous weight bursts matter
+-    # more there than occupancy.  GEMM2's K is short enough that its whole work item
+-    # already fits in one stage set, so the block has no intra-block load/compute
+-    # overlap at all; sizing it under half the 102400 B carveout lets two CTAs share
+-    # an SM and cover each other's prologue, MMA and epilogue phases.
+-    TK1, ST1 = _pick(H, PANEL1, 128, 98000)
+-    TK2, ST2 = _pick(I, PANEL2, 256, 49152)
+-    if _total(TK2, ST2, I, PANEL2, 256) > 49152:
+-        TK2, ST2 = _pick(I, PANEL2, 256, 98000)
+-    EPI1 = _epi_pad(TK1, ST1, H, PANEL1)
+-    EPI2 = _epi_pad(TK2, ST2, I, PANEL2)
+     NT1 = (I // 64) if swiglu else ((N13 + BN - 1) // BN)
+     NT2 = H // BN
+     WMAX = min(E, P) + (P + BM - 1) // BM
+@@ -421,7 +786,9 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+                     mAqW[wbase + b * 2 + w] = _pack_fp4x8(v, b * 16 + w * 8, ratio)
+ 
+     # --------------------------------------------------------------- grouped GEMM
+-    def gemm_kernel(TK, ST, K, NPAD, NCOL, is2, fuse=False, gath=False, epad=0):
++    def gemm_kernel(
++        TK, ST, K, NPAD, NCOL, is2, fuse=False, gath=False, epad=0, NT=1, dbase=0
++    ):
+         sfa_words_total = (K // 64) * BM
+         sfb_words_total = (TK // 64) * BN * ST
+         nk = TK // 64
+@@ -451,6 +818,35 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+         sfb_flat = (NCOL % 128 == 0) and not fuse
+         nb16 = nk * 32
+ 
++        # ---- experimental compressed block-scale staging geometry ----
++        # One 32-byte physical group per warp and 16 groups per 512 B swizzled
++        # scale block, so one pipeline stage decodes (2 if fused else 1) * 16 * nk
++        # groups and every warp takes the same number of them.
++        # The mask is per projection *and per scale order*, not per launch: 1 gate,
++        # 2 up, 4 down decode a physically ordered container, 8 gate / 16 up decode a
++        # tile-ordered one.  GEMM1 (the fused SwiGLU path) is compiled with a staging
++        # loop for each order it was asked to read, GEMM2 only when down is, and
++        # inside GEMM1 each half of the fused pair is enabled on its own -- a launch
++        # that decodes gate and copies up with cp.async is a legal, different thing
++        # from either extreme.  Bits 8/16 belong to the fused staging alone, so no
++        # other tactic can be handed tile-ordered data.
++        csf_a = (csf >> (CSF_GATE if fuse else CSF_DOWN)) & 1
++        csf_b = (csf >> CSF_UP) & 1 if fuse else csf_a
++        csf_c = (csf >> CSF_GATE_TILE) & 1 if fuse else 0
++        csf_d = (csf >> CSF_UP_TILE) & 1 if fuse else 0
++        csf_on = bool(csf_a or csf_b or csf_c or csf_d)
++        if csf_on and not (fuse or sfb_flat):
++            raise NotImplementedError(
++                "CSF staging covers the fused SwiGLU and flat NCOL % 128 paths only."
++            )
++        kind0 = CSF_GATE if fuse else CSF_DOWN
++        perk = CSF_GROUPS * nk
++        grpw = (2 if fuse else 1) * perk // (NTHR // 32)
++        # one tile-order group per lane, 16 lanes per warp per round, gate and up in
++        # opposite half-warps: nk groups of each kind per warp, so ceil(nk/16) rounds
++        trnd = max(1, (CSF_TGROUPS * nk // (NTHR // 32) + 15) // 16)
++        sfb_stage = nk * CSF_PHYS
++
+         @cute.kernel
+         def kern(
+             mA: cute.Tensor,
+@@ -467,6 +863,10 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+             mQw: cute.Tensor,
+             mQs: cute.Tensor,
+             mG2: cute.Tensor,
++            mBlob: cute.Tensor,
++            mBlobW: cute.Tensor,
++            mDesc: cute.Tensor,
++            mDbg: cute.Tensor,
+         ):
+             tid, _, _ = cute.arch.thread_idx()
+             ntile, widx0, _ = cute.arch.block_idx()
+@@ -571,6 +971,18 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+             sSFB = cute.make_tensor(
+                 cute.recast_ptr(sfb_w.iterator, dtype=E4M3), _sf_mma_layout(BN, TK, ST)
+             )
++            # Byte view of the same staging tile: the compressed path writes its
++            # decoded scales into the positions the donor's cp.async copies use,
++            # so no shared memory is added and the variant compiles at the raw
++            # control's own TK/ST.
++            if cutlass.const_expr(csf_on or dbg):
++                sfb_b = cute.make_tensor(
++                    cute.recast_ptr(sfb_w.iterator, dtype=U8),
++                    cute.make_layout(sfb_stage * ST),
++                )
++                wln = tid >> 5
++                ln = tid & 31
++                par = ntile & I32(1)
+ 
+             thr_mma = tiled_mma.get_slice(tid)
+             tCsA = thr_mma.partition_A(sA)
+@@ -620,6 +1032,30 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+                     if n0 > I32(NCOL - BN):
+                         n0 = I32(NCOL - BN)
+ 
++                if cutlass.const_expr(csf_on):
++                    # The container offsets of the matrices this kernel stages, read
++                    # once per work item: the first set is kind0 (gate, or down), the
++                    # second is the up half and a duplicate of the first otherwise.
++                    # Bit 8 of the flags word says compressed, which is also the
++                    # skip bit of the donor's cp.async staging for that matrix.
++                    rb = n0 // 128
++                    dw = _csf_dw2(mDesc, e, kind0, 1 if fuse else 0)
++                    # A raw matrix's prepared bytes are inside the container, at the
++                    # offset its descriptor names in word 0 (where an encoded matrix
++                    # keeps its code offset): the layer released its prepared scale
++                    # tensors, so the donor's expert-slab base is not resident to copy
++                    # from.  Word offsets, so shift the byte offset by two.
++                    raw_a = I64(dw[0]) >> 2
++                    raw_b = I64(dw[5]) >> 2
++                    # the runtime raw-fallback flag, and'd with the mask bit of the
++                    # order this matrix was actually packed in: a matrix inside an
++                    # enabled projection can still be flagged raw by the packer, a
++                    # matrix in a disabled projection is cp.async'd however the
++                    # descriptor reads, and a tile-ordered matrix in a launch that only
++                    # enabled the physical-order bit is cp.async'd too
++                    skpa = (((dw[4] >> 8) & 1) & csf_a) | (((dw[4] >> 9) & 1) & csf_c)
++                    skpb = (((dw[9] >> 8) & 1) & csf_b) | (((dw[9] >> 9) & 1) & csf_d)
++
+                 if cutlass.const_expr(gath):
+                     if tid < I32(BM):
+                         tkv = I32(0)
+@@ -722,32 +1158,110 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+                         cute.copy(
+                             cp_atom, tBg[None, None, None, s], tBs[None, None, None, s]
+                         )
++                        if cutlass.const_expr((csf_a or csf_b) and sfb_flat):
++                            _csf_stage(
++                                mBlob,
++                                mBlobW,
++                                sfb_b,
++                                dw,
++                                s,
++                                s * nk,
++                                rb,
++                                wln,
++                                ln,
++                                par,
++                                nk,
++                                NKT,
++                                kind0,
++                                grpw,
++                                sfb_stage,
++                                False,
++                                csf_a,
++                                csf_b,
++                            )
++
+                         if cutlass.const_expr(sfb_flat):
+-                            if tid < I32(nb16):
++                            lim = nb16 * (1 - skpa) if csf_on else nb16
++                            if tid < I32(lim):
+                                 wof = tid * 4
+                                 cgf = wof // 128
+                                 off = wof % 128
+-                                sbf = (
+-                                    sfb_exp
+-                                    + I64(n0 // 128) * (NKT * 128)
+-                                    + I64(s * nk + cgf) * 128
+-                                    + I64(off)
++                                blk16 = I64(n0 // 128) * (NKT * 128)
++                                col16 = I64(s * nk + cgf) * 128 + I64(off)
++                                dst16 = cgf * 128 + off + s * (nk * 128)
++                                if cutlass.const_expr(csf_on):
++                                    # A raw matrix's own prepared bytes are inside the
++                                    # container, at the word offset its descriptor names,
++                                    # and an encoded matrix this launch left undecoded is
++                                    # still in the prepared slab the donor addressed; the
++                                    # shared-memory destination is the same either way.
++                                    if _csf_raw(dw[4]):
++                                        _cp16seg(
++                                            cp16,
++                                            mBlobW,
++                                            sfb_w,
++                                            raw_a + blk16 + col16,
++                                            dst16,
++                                        )
++                                    else:
++                                        _cp16seg(
++                                            cp16,
++                                            mSFB,
++                                            sfb_w,
++                                            sfb_exp + blk16 + col16,
++                                            dst16,
++                                        )
++                                else:
++                                    _cp16seg(
++                                        cp16,
++                                        mSFB,
++                                        sfb_w,
++                                        sfb_exp + blk16 + col16,
++                                        dst16,
++                                    )
++                        elif cutlass.const_expr(fuse):
++                            if cutlass.const_expr(csf_a or csf_b):
++                                _csf_stage(
++                                    mBlob,
++                                    mBlobW,
++                                    sfb_b,
++                                    dw,
++                                    s,
++                                    s * nk,
++                                    rb,
++                                    wln,
++                                    ln,
++                                    par,
++                                    nk,
++                                    NKT,
++                                    kind0,
++                                    grpw,
++                                    sfb_stage,
++                                    True,
++                                    csf_a,
++                                    csf_b,
+                                 )
+-                                cute.copy(
+-                                    cp16,
+-                                    cute.make_tensor(
+-                                        _gp(mSFB, U32, sbf * 4, 16), cute.make_layout(4)
+-                                    ),
+-                                    cute.make_tensor(
+-                                        _sw(
+-                                            sfb_w.iterator,
+-                                            cgf * 128 + off + s * (nk * 128),
+-                                            16,
+-                                        ),
+-                                        cute.make_layout(4),
+-                                    ),
++                            if cutlass.const_expr(csf_c or csf_d):
++                                _csf_stage_tile(
++                                    mBlob,
++                                    mBlobW,
++                                    sfb_w,
++                                    dw,
++                                    s,
++                                    s * nk,
++                                    rb,
++                                    wln,
++                                    ln,
++                                    par,
++                                    nk,
++                                    NKT,
++                                    kind0,
++                                    trnd,
++                                    sfb_stage,
++                                    csf_c,
++                                    csf_d,
+                                 )
+-                        elif cutlass.const_expr(fuse):
++
+                             for it in cutlass.range_constexpr(reps_f):
+                                 fidx = (tid % nfuse) + it * NTHR
+                                 hh = fidx // (32 * nk)
+@@ -756,28 +1270,34 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+                                 # gate rows start at n0 and up rows at I + n0; each
+                                 # half has its own 64-row slot in its 128-row block
+                                 nrow = I32(n0) + hh * I
+-                                nblk = I64(nrow) // 128
+                                 hb8 = ((nrow % 128) // 64) * 2
+-                                sb = (
+-                                    sfb_exp
+-                                    + nblk * (NKT * 128)
+-                                    + I64(s * nk + cg) * 128
+-                                    + I64(cc * 4 + hb8)
+-                                )
+-                                cute.copy(
+-                                    cp8,
+-                                    cute.make_tensor(
+-                                        _gp(mSFB, U32, sb * 4, 8), cute.make_layout(2)
+-                                    ),
+-                                    cute.make_tensor(
+-                                        _sw(
+-                                            sfb_w.iterator,
+-                                            cg * 128 + cc * 4 + hh * 2 + s * (nk * 128),
+-                                            8,
+-                                        ),
+-                                        cute.make_layout(2),
+-                                    ),
+-                                )
++                                col = I64(s * nk + cg) * 128 + I64(cc * 4 + hb8)
++                                stock = sfb_exp + (I64(nrow) // 128) * (NKT * 128) + col
++                                if cutlass.const_expr(csf_on):
++                                    # One base per matrix of the fused pair, and the block
++                                    # index inside that matrix: the donor's ``nrow`` carries
++                                    # the kind offset, which for a raw half-segment of an
++                                    # encoded container belongs to the matrix's own rows.
++                                    # ``rb`` is it exactly, because the geometry gate
++                                    # requires an intermediate size that is a multiple of
++                                    # 128 and an even split of the prepared w13 grid.
++                                    take = (skpa + (skpb - skpa) * hh) == 0
++                                    raw = _csf_raw(dw[4]) + (
++                                        _csf_raw(dw[9]) - _csf_raw(dw[4])
++                                    ) * hh
++                                    sb = raw_a + (raw_b - raw_a) * hh + rb * (NKT * 128) + col
++                                else:
++                                    take = True
++                                    raw = 0
++                                    sb = stock
++                                dstw = cg * 128 + cc * 4 + hh * 2 + s * (nk * 128)
++                                if take:
++                                    # Raw bytes come from the container; encoded bytes this
++                                    # launch left undecoded come from the prepared slab.
++                                    if raw:
++                                        _cp8seg(cp8, mBlobW, sfb_w, sb, dstw)
++                                    else:
++                                        _cp8seg(cp8, mSFB, sfb_w, stock, dstw)
+                         else:
+                             for it in cutlass.range_constexpr(reps_b):
+                                 sidx = (tid % nsfb) + it * NTHR
+@@ -787,21 +1307,60 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+                                     (m % 32) * 4 + (m // 32) + cg * 128 + s * (nk * 128)
+                                 )
+                                 nrow = n0 + I32(m)
+-                                sb = (
+-                                    sfb_exp
+-                                    + I64(nrow // 128) * (NKT * 128)
+-                                    + I64(s * nk + cg) * 128
++                                col = (
++                                    I64(s * nk + cg) * 128
+                                     + I64((nrow % 32) * 4 + ((nrow // 32) % 4))
+                                 )
+-                                cute.copy(
+-                                    cp4,
+-                                    cute.make_tensor(
+-                                        _gp(mSFB, U32, sb * 4, 4), cute.make_layout(1)
+-                                    ),
+-                                    cute.make_tensor(
+-                                        sfb_w.iterator + dst, cute.make_layout(1)
+-                                    ),
+-                                )
++                                blk = I64(nrow // 128) * (NKT * 128)
++                                if cutlass.const_expr(csf_on):
++                                    # The same choice as the 8-byte and 16-byte sites: raw
++                                    # bytes live in the container, undecoded encoded bytes
++                                    # live in the prepared slab.
++                                    if _csf_raw(dw[4]):
++                                        cute.copy(
++                                            cp4,
++                                            cute.make_tensor(
++                                                _gp(
++                                                    mBlobW,
++                                                    U32,
++                                                    (raw_a + rb * (NKT * 128) + col) * 4,
++                                                    4,
++                                                ),
++                                                cute.make_layout(1),
++                                            ),
++                                            cute.make_tensor(
++                                                sfb_w.iterator + dst, cute.make_layout(1)
++                                            ),
++                                        )
++                                    else:
++                                        cute.copy(
++                                            cp4,
++                                            cute.make_tensor(
++                                                _gp(
++                                                    mSFB,
++                                                    U32,
++                                                    (sfb_exp + blk + col) * 4,
++                                                    4,
++                                                ),
++                                                cute.make_layout(1),
++                                            ),
++                                            cute.make_tensor(
++                                                sfb_w.iterator + dst, cute.make_layout(1)
++                                            ),
++                                        )
++                                else:
++                                    cute.copy(
++                                        cp4,
++                                        cute.make_tensor(
++                                            _gp(
++                                                mSFB, U32, (sfb_exp + blk + col) * 4, 4
++                                            ),
++                                            cute.make_layout(1),
++                                        ),
++                                        cute.make_tensor(
++                                            sfb_w.iterator + dst, cute.make_layout(1)
++                                        ),
++                                    )
+                     cute.arch.cp_async_commit_group()
+ 
+                 idt = thr_mma.partition_C(cute.make_identity_tensor((BM, BN)))
+@@ -819,6 +1378,24 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+                     if cutlass.const_expr(k_tiles > ST - 1):
+                         cute.arch.cp_async_wait_group(ST - 2)
+                         cute.arch.sync_threads()
++                    if cutlass.const_expr(dbg):
++                        # After the barrier that retires the stage's arrival, before
++                        # the refill overwrites the slot: the exact bytes the MMA is
++                        # about to read, for the raw and the compressed variant.
++                        _dbg_tile(
++                            mDbg,
++                            sfb_b,
++                            dbase,
++                            NT,
++                            k_tiles,
++                            sfb_stage,
++                            NTHR,
++                            kt,
++                            kt % ST,
++                            widx,
++                            ntile,
++                            tid,
++                        )
+                     nxt = kt + (ST - 1)
+                     if nxt < I32(k_tiles):
+                         nst = nxt % ST
+@@ -856,32 +1433,110 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+                             tBg[None, None, None, nxt],
+                             tBs[None, None, None, nst],
+                         )
++                        if cutlass.const_expr((csf_a or csf_b) and sfb_flat):
++                            _csf_stage(
++                                mBlob,
++                                mBlobW,
++                                sfb_b,
++                                dw,
++                                nst,
++                                nxt * nk,
++                                rb,
++                                wln,
++                                ln,
++                                par,
++                                nk,
++                                NKT,
++                                kind0,
++                                grpw,
++                                sfb_stage,
++                                False,
++                                csf_a,
++                                csf_b,
++                            )
++
+                         if cutlass.const_expr(sfb_flat):
+-                            if tid < I32(nb16):
++                            lim = nb16 * (1 - skpa) if csf_on else nb16
++                            if tid < I32(lim):
+                                 wof = tid * 4
+                                 cgf = wof // 128
+                                 off = wof % 128
+-                                sbf = (
+-                                    sfb_exp
+-                                    + I64(n0 // 128) * (NKT * 128)
+-                                    + I64(nxt * nk + cgf) * 128
+-                                    + I64(off)
++                                blk16 = I64(n0 // 128) * (NKT * 128)
++                                col16 = I64(nxt * nk + cgf) * 128 + I64(off)
++                                dst16 = cgf * 128 + off + nst * (nk * 128)
++                                if cutlass.const_expr(csf_on):
++                                    # A raw matrix's own prepared bytes are inside the
++                                    # container, at the word offset its descriptor names,
++                                    # and an encoded matrix this launch left undecoded is
++                                    # still in the prepared slab the donor addressed; the
++                                    # shared-memory destination is the same either way.
++                                    if _csf_raw(dw[4]):
++                                        _cp16seg(
++                                            cp16,
++                                            mBlobW,
++                                            sfb_w,
++                                            raw_a + blk16 + col16,
++                                            dst16,
++                                        )
++                                    else:
++                                        _cp16seg(
++                                            cp16,
++                                            mSFB,
++                                            sfb_w,
++                                            sfb_exp + blk16 + col16,
++                                            dst16,
++                                        )
++                                else:
++                                    _cp16seg(
++                                        cp16,
++                                        mSFB,
++                                        sfb_w,
++                                        sfb_exp + blk16 + col16,
++                                        dst16,
++                                    )
++                        elif cutlass.const_expr(fuse):
++                            if cutlass.const_expr(csf_a or csf_b):
++                                _csf_stage(
++                                    mBlob,
++                                    mBlobW,
++                                    sfb_b,
++                                    dw,
++                                    nst,
++                                    nxt * nk,
++                                    rb,
++                                    wln,
++                                    ln,
++                                    par,
++                                    nk,
++                                    NKT,
++                                    kind0,
++                                    grpw,
++                                    sfb_stage,
++                                    True,
++                                    csf_a,
++                                    csf_b,
+                                 )
+-                                cute.copy(
+-                                    cp16,
+-                                    cute.make_tensor(
+-                                        _gp(mSFB, U32, sbf * 4, 16), cute.make_layout(4)
+-                                    ),
+-                                    cute.make_tensor(
+-                                        _sw(
+-                                            sfb_w.iterator,
+-                                            cgf * 128 + off + nst * (nk * 128),
+-                                            16,
+-                                        ),
+-                                        cute.make_layout(4),
+-                                    ),
++                            if cutlass.const_expr(csf_c or csf_d):
++                                _csf_stage_tile(
++                                    mBlob,
++                                    mBlobW,
++                                    sfb_w,
++                                    dw,
++                                    nst,
++                                    nxt * nk,
++                                    rb,
++                                    wln,
++                                    ln,
++                                    par,
++                                    nk,
++                                    NKT,
++                                    kind0,
++                                    trnd,
++                                    sfb_stage,
++                                    csf_c,
++                                    csf_d,
+                                 )
+-                        elif cutlass.const_expr(fuse):
++
+                             for it in cutlass.range_constexpr(reps_f):
+                                 fidx = (tid % nfuse) + it * NTHR
+                                 hh = fidx // (32 * nk)
+@@ -890,31 +1545,34 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+                                 # gate rows start at n0 and up rows at I + n0; each
+                                 # half has its own 64-row slot in its 128-row block
+                                 nrow = I32(n0) + hh * I
+-                                nblk = I64(nrow) // 128
+                                 hb8 = ((nrow % 128) // 64) * 2
+-                                sb = (
+-                                    sfb_exp
+-                                    + nblk * (NKT * 128)
+-                                    + I64(nxt * nk + cg) * 128
+-                                    + I64(cc * 4 + hb8)
+-                                )
+-                                cute.copy(
+-                                    cp8,
+-                                    cute.make_tensor(
+-                                        _gp(mSFB, U32, sb * 4, 8), cute.make_layout(2)
+-                                    ),
+-                                    cute.make_tensor(
+-                                        _sw(
+-                                            sfb_w.iterator,
+-                                            cg * 128
+-                                            + cc * 4
+-                                            + hh * 2
+-                                            + nst * (nk * 128),
+-                                            8,
+-                                        ),
+-                                        cute.make_layout(2),
+-                                    ),
+-                                )
++                                col = I64(nxt * nk + cg) * 128 + I64(cc * 4 + hb8)
++                                stock = sfb_exp + (I64(nrow) // 128) * (NKT * 128) + col
++                                if cutlass.const_expr(csf_on):
++                                    # One base per matrix of the fused pair, and the block
++                                    # index inside that matrix: the donor's ``nrow`` carries
++                                    # the kind offset, which for a raw half-segment of an
++                                    # encoded container belongs to the matrix's own rows.
++                                    # ``rb`` is it exactly, because the geometry gate
++                                    # requires an intermediate size that is a multiple of
++                                    # 128 and an even split of the prepared w13 grid.
++                                    take = (skpa + (skpb - skpa) * hh) == 0
++                                    raw = _csf_raw(dw[4]) + (
++                                        _csf_raw(dw[9]) - _csf_raw(dw[4])
++                                    ) * hh
++                                    sb = raw_a + (raw_b - raw_a) * hh + rb * (NKT * 128) + col
++                                else:
++                                    take = True
++                                    raw = 0
++                                    sb = stock
++                                dstw = cg * 128 + cc * 4 + hh * 2 + nst * (nk * 128)
++                                if take:
++                                    # Raw bytes come from the container; encoded bytes this
++                                    # launch left undecoded come from the prepared slab.
++                                    if raw:
++                                        _cp8seg(cp8, mBlobW, sfb_w, sb, dstw)
++                                    else:
++                                        _cp8seg(cp8, mSFB, sfb_w, stock, dstw)
+                         else:
+                             for it in cutlass.range_constexpr(reps_b):
+                                 sidx = (tid % nsfb) + it * NTHR
+@@ -927,21 +1585,60 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+                                     + nst * (nk * 128)
+                                 )
+                                 nrow = n0 + I32(m)
+-                                sb = (
+-                                    sfb_exp
+-                                    + I64(nrow // 128) * (NKT * 128)
+-                                    + I64(nxt * nk + cg) * 128
++                                col = (
++                                    I64(nxt * nk + cg) * 128
+                                     + I64((nrow % 32) * 4 + ((nrow // 32) % 4))
+                                 )
+-                                cute.copy(
+-                                    cp4,
+-                                    cute.make_tensor(
+-                                        _gp(mSFB, U32, sb * 4, 4), cute.make_layout(1)
+-                                    ),
+-                                    cute.make_tensor(
+-                                        sfb_w.iterator + dst, cute.make_layout(1)
+-                                    ),
+-                                )
++                                blk = I64(nrow // 128) * (NKT * 128)
++                                if cutlass.const_expr(csf_on):
++                                    # The same choice as the 8-byte and 16-byte sites: raw
++                                    # bytes live in the container, undecoded encoded bytes
++                                    # live in the prepared slab.
++                                    if _csf_raw(dw[4]):
++                                        cute.copy(
++                                            cp4,
++                                            cute.make_tensor(
++                                                _gp(
++                                                    mBlobW,
++                                                    U32,
++                                                    (raw_a + rb * (NKT * 128) + col) * 4,
++                                                    4,
++                                                ),
++                                                cute.make_layout(1),
++                                            ),
++                                            cute.make_tensor(
++                                                sfb_w.iterator + dst, cute.make_layout(1)
++                                            ),
++                                        )
++                                    else:
++                                        cute.copy(
++                                            cp4,
++                                            cute.make_tensor(
++                                                _gp(
++                                                    mSFB,
++                                                    U32,
++                                                    (sfb_exp + blk + col) * 4,
++                                                    4,
++                                                ),
++                                                cute.make_layout(1),
++                                            ),
++                                            cute.make_tensor(
++                                                sfb_w.iterator + dst, cute.make_layout(1)
++                                            ),
++                                        )
++                                else:
++                                    cute.copy(
++                                        cp4,
++                                        cute.make_tensor(
++                                            _gp(
++                                                mSFB, U32, (sfb_exp + blk + col) * 4, 4
++                                            ),
++                                            cute.make_layout(1),
++                                        ),
++                                        cute.make_tensor(
++                                            sfb_w.iterator + dst, cute.make_layout(1)
++                                        ),
++                                    )
+                     cute.arch.cp_async_commit_group()
+                     st = kt % ST
+                     for kb in cutlass.range_constexpr(KB):
+@@ -1057,10 +1754,18 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+ 
+         return kern
+ 
++    # One capture buffer covers both grouped GEMMs: the second gets its own
++    # trailing region so the two staged tiles never share an index.
++    DBG_BYTES = [
++        NT1 * WMAX * (H // TK1) * (TK1 // 64) * 512,
++        NT2 * WMAX * (I // TK2) * (TK2 // 64) * 512,
++    ]
+     k_gemm1 = gemm_kernel(
+-        TK1, ST1, H, N13_PAD, N13, False, fuse=swiglu, gath=True, epad=EPI1
++        TK1, ST1, H, N13_PAD, N13, False, fuse=swiglu, gath=True, epad=EPI1, NT=NT1
++    )
++    k_gemm2 = gemm_kernel(
++        TK2, ST2, I, H, H, True, epad=EPI2, NT=NT2, dbase=DBG_BYTES[0]
+     )
+-    k_gemm2 = gemm_kernel(TK2, ST2, I, H, H, True, epad=EPI2)
+ 
+     @cute.jit
+     def prog(
+@@ -1089,57 +1794,76 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
+         mSf2W,
+         mSf2B,
+         mOut,
++        mBlob,
++        mBlobW,
++        mDesc,
++        mDbg,
+         stream: cuda.CUstream,
+     ):
+         npz = (NZ + NQ + NTHR - 1) // NTHR
+-        k_prep(mIds, mW, mPt, mPw, mWk, mMeta, mX, mA13, mAq1W, mSf1B, mOut).launch(
+-            grid=[1 + npz, 1, 1], block=[NTHR, 1, 1], stream=stream
+-        )
+-        k_gemm1(
+-            mAq1B,
+-            mSf1W,
+-            mW13,
+-            mW13sf,
+-            mW13gs,
+-            mA13,
+-            mWk,
+-            mMeta,
+-            mHb,
+-            mPw,
+-            mPt,
+-            mAq2W,
+-            mSf2B,
+-            mA2,
+-        ).launch(
+-            grid=[NT1, GY, 1],
+-            block=[NTHR, 1, 1],
+-            max_number_threads=[NTHR, 1, 1],
+-            min_blocks_per_mp=1,
+-            stream=stream,
+-        )
+-        if cutlass.const_expr(not swiglu):
++        # bit 2 of ``parts``: skip the routing kernel so an experiment can freeze one
++        # prepared work list and pair scatter under both arms (k_prep also zero-fills
++        # the output and quantizes the activations, which is why the arms that skip it
++        # reuse a workspace that already has them).
++        if cutlass.const_expr(parts & 4):
++            k_prep(mIds, mW, mPt, mPw, mWk, mMeta, mX, mA13, mAq1W, mSf1B, mOut).launch(
++                grid=[1 + npz, 1, 1], block=[NTHR, 1, 1], stream=stream
++            )
++        if cutlass.const_expr(parts & 1):
++            k_gemm1(
++                mAq1B,
++                mSf1W,
++                mW13,
++                mW13sf,
++                mW13gs,
++                mA13,
++                mWk,
++                mMeta,
++                mHb,
++                mPw,
++                mPt,
++                mAq2W,
++                mSf2B,
++                mA2,
++                mBlob,
++                mBlobW,
++                mDesc,
++                mDbg,
++            ).launch(
++                grid=[NT1, GY, 1],
++                block=[NTHR, 1, 1],
++                max_number_threads=[NTHR, 1, 1],
++                min_blocks_per_mp=1,
++                stream=stream,
++            )
++        if cutlass.const_expr(not swiglu and parts & 2):
+             na = (P * (I // 32) + NTHR - 1) // NTHR
+             k_act(mHb, mA2, mAq2W, mSf2B).launch(
+                 grid=[na, 1, 1], block=[NTHR, 1, 1], stream=stream
+             )
+-        k_gemm2(
+-            mAq2B,
+-            mSf2W,
+-            mW2,
+-            mW2sf,
+-            mW2gs,
+-            mA2,
+-            mWk,
+-            mMeta,
+-            mOut,
+-            mPw,
+-            mPt,
+-            mAq2W,
+-            mSf2B,
+-            mA2,
+-        ).launch(grid=[NT2, GY, 1], block=[NTHR, 1, 1], stream=stream)
+-
+-    return prog, dict(P=P, PA=PA, WMAX=WMAX)
++        if cutlass.const_expr(parts & 2):
++            k_gemm2(
++                mAq2B,
++                mSf2W,
++                mW2,
++                mW2sf,
++                mW2gs,
++                mA2,
++                mWk,
++                mMeta,
++                mOut,
++                mPw,
++                mPt,
++                mAq2W,
++                mSf2B,
++                mA2,
++                mBlob,
++                mBlobW,
++                mDesc,
++                mDbg,
++            ).launch(grid=[NT2, GY, 1], block=[NTHR, 1, 1], stream=stream)
++
++    return prog, dict(P=P, PA=PA, WMAX=WMAX, DBG=DBG_BYTES)
+ 
+ 
+ # Plans and compiled kernels only: scratch belongs to the caller (see
+@@ -1162,13 +1886,20 @@ def _check_shape(H: int, I: int, N13: int) -> None:
+         )
+ 
+ 
+-def _entry(T, H, I, N13, E, TOPK, dev):
++def _entry(T, H, I, N13, E, TOPK, dev, csf=0, dbg=0, parts=3):
++    """Compile plan for one (device, geometry, format, parts, capture) tuple.
++
++    The key carries the scale *format* and which multiplies are launched, never
++    the number of layers, how many experts share one container or how big that
++    container is: every layer of a model and every expert of a layer share one
++    compilation of the same (geometry, tactic, format) kernel.
++    """
+     _check_shape(H, I, N13)
+-    key = (dev, T, H, I, N13, E, TOPK)
++    key = (dev, T, H, I, N13, E, TOPK, csf, dbg, parts)
+     entry = _COMPILED.get(key)
+     if entry is None:
+         swiglu = N13 == 2 * I
+-        prog, meta = _build(T, H, I, N13, E, TOPK, swiglu)
++        prog, meta = _build(T, H, I, N13, E, TOPK, swiglu, csf, dbg, parts)
+         P, PA, WMAX = meta["P"], meta["PA"], meta["WMAX"]
+         shapes = (
+             ((P,), torch.int32),  # token of each expert-major pair
+@@ -1181,7 +1912,7 @@ def _entry(T, H, I, N13, E, TOPK, dev):
+             ((PA * (I // 2),), torch.uint8),  # NVFP4 intermediate
+             ((PA * (I // 16),), torch.uint8),  # its block scales
+         )
+-        entry = [prog, shapes, None]
++        entry = [prog, shapes, None, meta["DBG"]]
+         _COMPILED[key] = entry
+     return entry
+ 
+@@ -1194,14 +1925,18 @@ def allocate_workspace(
+     top_k: int,
+     is_gated: bool,
+     device: torch.device,
++    csf: int = 0,
++    dbg: int = 0,
++    parts: int = 7,
+ ) -> list[torch.Tensor]:
+-    """Scratch for one ``run_moe_w4a4`` token count.
++    """Scratch for one ``run_moe_csf`` token count; byte-identical to the donor's.
+ 
+     Every byte is rewritten from the inputs on each call, but a workspace must
+-    not be used by two launches that can run concurrently.
++    not be used by two launches that can run concurrently.  The container is a
++    weight-side input rather than scratch, so it needs no workspace slot.
+     """
+     N13 = intermediate_size * (2 if is_gated else 1)
+-    _, shapes, _ = _entry(
++    _, shapes, _, _ = _entry(
+         num_tokens,
+         hidden_size,
+         intermediate_size,
+@@ -1209,10 +1944,124 @@ def allocate_workspace(
+         num_experts,
+         top_k,
+         torch.device(device),
++        csf,
++        dbg,
++        parts,
+     )
+     return [torch.empty(shape, dtype=dtype, device=device) for shape, dtype in shapes]
+ 
+ 
++def capture_plan(
++    num_tokens: int,
++    hidden_size: int,
++    intermediate_size: int,
++    num_experts: int,
++    top_k: int,
++    is_gated: bool,
++) -> list[tuple[int, int, int, int]]:
++    """Capture layout of the ``dbg`` byte dump, one tuple per grouped GEMM.
++
++    ``(nt, wmax, k_tiles, stage_bytes)``: the kernel writes the staged scale tile
++    it is about to consume at ``((widx * nt + ntile) * k_tiles + kt) *
++    stage_bytes``, so a capture buffer needs ``nt * wmax * k_tiles * stage_bytes``
++    bytes per grouped GEMM.  What it writes is the swizzled shared-memory tile
++    itself, which is exactly what the raw and the compressed staging must agree
++    on; the index does not depend on the scale format.
++    """
++    N13 = intermediate_size * (2 if is_gated else 1)
++    BM, TK1, _, TK2, _, _, _ = tactics(
++        num_tokens, hidden_size, intermediate_size, N13, num_experts, top_k, is_gated
++    )
++    P = num_tokens * top_k
++    WMAX = min(num_experts, P) + (P + BM - 1) // BM
++    NT1 = (intermediate_size // 64) if is_gated else ((N13 + BN - 1) // BN)
++    NT2 = hidden_size // BN
++    return [
++        (
++            NT1,
++            WMAX,
++            hidden_size // TK1,
++            (TK1 // 64) * 512,
++            NT1 * WMAX * (hidden_size // TK1) * (TK1 // 64) * 512,
++        ),
++        (
++            NT2,
++            WMAX,
++            intermediate_size // TK2,
++            (TK2 // 64) * 512,
++            NT2 * WMAX * (intermediate_size // TK2) * (TK2 // 64) * 512,
++        ),
++    ]
++
++
++# The three launch controls the kernel always binds -- the container, its descriptor table
++# and the staged-byte dump -- for a launch that reads none of them. They are read-only,
++# device-resident and never written by a launch that did not ask for the dump, so they are
++# made once per device rather than per call: an allocation on the launch critical path is
++# exactly what the donor went to some trouble to avoid. Sizes match what the experiment
++# passed: a 16-byte blob (16-byte aligned, a multiple of 4 long, so its int32 alias is
++# legal) and a 4-word descriptor.
++_DUMMY_CONTROLS: dict = {}
++
++
++def donor_controls(dev, experts: int, blob, desc, capture):
++    """Stand in for whichever of the three launch controls the caller did not supply.
++
++    The packed decode launch supplies the container and its descriptor, and a debug launch
++    supplies its own capture buffer; whatever is missing comes from the per-device cache.
++    """
++    if blob is None or desc is None or capture is None:
++        key = (dev, int(experts))
++        entry = _DUMMY_CONTROLS.get(key)
++        if entry is None:
++            entry = (
++                torch.zeros(16, dtype=torch.uint8, device=dev),
++                torch.zeros(4, dtype=torch.int32, device=dev),
++                torch.zeros(16, dtype=torch.uint8, device=dev),
++            )
++            _DUMMY_CONTROLS[key] = entry
++        blob, desc, capture = (
++            entry[0] if blob is None else blob,
++            entry[1] if desc is None else desc,
++            entry[2] if capture is None else capture,
++        )
++    return blob, desc, capture
++
++
++# Launch-critical zeros for the arguments the donor leaves unset. The packed-scale path
++# needs five of them, and they are read-only, device-resident and never captured into a
++# graph — a launch only ever writes its own output tile and the counters it is given, so
++# a write to the zeros would not be observable here either way. They are made once per
++# device: an allocation on a launch critical path is exactly what the donor went to some
++# trouble to avoid.
++_DONOR_DUMMY: dict = {}
++
++
++def donor_dummies(dev, experts: int, scale_a_placeholder, capture):
++    """Return ``(w2_sf_off, w13_sf_off, w2_alpha, w13_alpha, capture)`` for one launch.
++
++    The first two are this layer's own prepared global-scale tensors, so the caller
++    supplies them; the three that are genuinely dummy come from the per-device cache.
++    """
++    key = (dev, int(experts))
++    entry = _DONOR_DUMMY.get(key)
++    if entry is None:
++        entry = (
++            torch.zeros(1, dtype=torch.float32, device=dev),
++            torch.ones(1, dtype=torch.float32, device=dev),
++            torch.zeros(experts, dtype=torch.int32, device=dev),
++        )
++        _DONOR_DUMMY[key] = entry
++    w2_alpha, w13_alpha, capture_fallback = entry
++    return (
++        scale_a_placeholder,
++        scale_a_placeholder,
++        w2_alpha,
++        w13_alpha,
++        capture if capture is not None else capture_fallback,
++    )
++
++
+ @torch.no_grad()
+ def run_moe_w4a4(
+     hidden_states: torch.Tensor,
+@@ -1228,8 +2077,28 @@ def run_moe_w4a4(
+     a2_gs: torch.Tensor,
+     out: torch.Tensor,
+     workspace: Optional[list[torch.Tensor]] = None,
++    *,
++    csf: int = 0,
++    blob: Optional[torch.Tensor] = None,
++    desc: Optional[torch.Tensor] = None,
++    capture: Optional[torch.Tensor] = None,
++    parts: int = 7,
+ ) -> torch.Tensor:
+-    """Routed-expert W4A4 MoE forward into ``out``.
++    """Routed-expert W4A4 MoE forward into ``out``, with a scale container.
++
++    The donor's contract, plus: ``csf`` is the bitmask of expert-scale staging to
++    enable (1 gate, 2 up, 4 down decode a physically ordered container, 8 gate / 16 up
++    decode a tile-ordered one; 0 keeps the donor's cp.async staging everywhere, 3
++    decodes only GEMM1's gate/up halves, 4 only GEMM2's, 24 only GEMM1's halves in tile
++    order), ``blob`` and ``desc`` are the container and its
++    descriptor table from ``codec.pack_matrices``, ``parts`` selects which grouped
++    GEMMs launch (bit 0 GEMM1, bit 1 GEMM2, bit 2 the routing and
++    activation-quantization kernel; 7 is the donor's sequence) and ``capture``,
++    when given, receives the staged scale bytes of every work item and K tile.
++    Routing is an ``atomicAdd`` scatter, so two launches of the same logical routes
++    can put a pair in a different slot: prepare once with bit 2 set, then drive the
++    arms with the rest cleared on the same workspace before comparing anything
++    downstream of it.
+ 
+     Args:
+         hidden_states: BF16 ``[T, H]``; quantized to NVFP4 inside the op.
+@@ -1248,9 +2117,23 @@ def run_moe_w4a4(
+         workspace: from ``allocate_workspace`` for this token count; a fresh
+             one is allocated when omitted.
+ 
+-    Requires ``H % 128 == 0`` and ``I % 64 == 0``. Kernels are specialized and
+-    cached per token count and geometry; the first call for a new shape
+-    compiles and must not run under CUDA graph capture.
++    Keyword additions, all defaulting to the donor's behaviour: ``csf`` is the
++    expert-scale staging mask (1 gate, 2 up and 4 down decode a physically ordered
++    container, 8 gate and 16 up a tile-ordered one; 0 keeps the donor's cp.async
++    staging everywhere), ``blob`` and ``desc`` are the container and its descriptor
++    table, ``capture`` asks for the ``dbg`` staged-byte dump (see ``capture_plan``)
++    and ``parts`` selects which multiplies launch (bit 0 GEMM1, bit 1 GEMM2, bit 2
++    routing and activation quantization; 7 is the donor's sequence).
++
++    Requires ``H % 128 == 0`` and ``I % 64 == 0``, and for a nonzero ``csf`` also
++    ``N13 == 2 * I``, ``I % 128 == 0`` and ``H % 128 == 0``: the two stagings CSF
++    implements. Kernels are specialized and cached per token count, geometry,
++    tactic, scale format, launched multiplies and capture flag -- never per layer, per
++    expert count or per container length -- and the first call for a new key compiles,
++    which must not happen under CUDA graph capture.  A matrix the container flags raw
++    is staged from its own prepared bytes *inside the container*, at the offset its
++    descriptor names, so a fallback costs that one matrix and no prepared scale slab
++    has to stay resident to catch it.
+     """
+     T, H = hidden_states.shape
+     E, N13, _ = w13.shape
+@@ -1262,14 +2145,50 @@ def run_moe_w4a4(
+         w2_sf.shape
+     ) != (E, pad(H, 128), pad(I // 16, 4)):
+         raise ValueError("w13_sf / w2_sf must be [E, pad128(rows), pad4(K/16)].")
+-    entry = _entry(T, H, I, N13, E, TOPK, dev)
+-    prog, shapes, compiled = entry
++    # The staged-byte dump is the caller's ask, read out of the caller's argument before
++    # anything stands in for it: a launch that did not ask for it compiles the donor's
++    # no-dump kernel, and one that did gets its own buffer rather than a placeholder.
++    dbg = 1 if capture is not None else 0
++    if csf:
++        if blob is None or desc is None:
++            raise ValueError(
++                "csf needs the packed container and its descriptor table"
++            )
++        if N13 != 2 * I or I % 128 or H % 128:
++            raise NotImplementedError(
++                "CSF staging implements the fused SwiGLU and flat-N down stagings only."
++            )
++        if blob.data_ptr() % 16 or blob.numel() % 4 or not blob.is_contiguous():
++            raise ValueError(
++                "csf blob must be a contiguous uint8 tensor, 16-byte aligned, with a "
++                f"length that is a multiple of 4; got {tuple(blob.shape)} {blob.dtype} "
++                f"at 0x{blob.data_ptr():x}"
++            )
++        if (
++            desc.data_ptr() % 16
++            or not desc.is_contiguous()
++            or desc.numel() < E * 3 * CSF_DESC
++        ):
++            raise ValueError(
++                f"csf desc must be a contiguous int32 table of at least "
++                f"{E * 3 * CSF_DESC} words, 16-byte aligned; got {tuple(desc.shape)} "
++                f"{desc.dtype}"
++            )
++    blob, desc, capture = donor_controls(dev, E, blob, desc, capture)
++    entry = _entry(T, H, I, N13, E, TOPK, dev, csf, dbg, parts)
++    prog, shapes, compiled, dbg_bytes = entry
+     if compiled is None and torch.cuda.is_current_stream_capturing():
+         raise RuntimeError(
+             "SM12x W4A4 MoE must be compiled for this shape before graph capture."
+         )
++    if dbg and capture.numel() < sum(dbg_bytes):
++        raise ValueError(
++            f"capture needs {sum(dbg_bytes)} bytes for this shape, got {capture.numel()}"
++        )
+     if workspace is None:
+-        workspace = allocate_workspace(T, H, I, E, TOPK, N13 == 2 * I, dev)
++        workspace = allocate_workspace(
++            T, H, I, E, TOPK, N13 == 2 * I, dev, csf, dbg, parts
++        )
+     elif [tuple(t.shape) for t in workspace] != [s for s, _ in shapes]:
+         raise ValueError("workspace was allocated for a different shape.")
+     pt, pw, wk, mt, aq1, sf1, hb, aq2, sf2 = workspace
+@@ -1300,9 +2219,32 @@ def run_moe_w4a4(
+         sf2.view(torch.int32),
+         sf2,
+         out,
++        blob.reshape(-1),
++        blob.view(torch.int32).reshape(-1),
++        desc.reshape(-1),
++        capture.reshape(-1),
+     )
+     if compiled is None:
+-        fake = [from_dlpack(t, assumed_align=16, enable_tvm_ffi=True) for t in args]
++        # The container, its word alias and the capture buffer are marked dynamic;
++        # the descriptor table's length follows from the expert count, which is in
++        # the key.  A static shape would bake the container's length into the
++        # compilation -- trace_check.py shows that it does -- which would either
++        # have to join the key (one compilation per layer's literal count, which is
++        # what the key is supposed to avoid) or silently misbind the next
++        # checkpoint.  All three are 1-D contiguous, as the marker requires.
++        tail = len(args) - 4  # the four added tensors, in prog's order
++        dynamic = (tail, tail + 1, tail + 3)  # blob bytes, blob words, capture
++        fake = []
++        for i, t in enumerate(args):
++            d = from_dlpack(t, assumed_align=16, enable_tvm_ffi=True)
++            # 16-byte alignment is divisibility 16 measured in bytes and 4 measured
++            # in the int32 alias; ask for 16 words and the real DLPack binder rejects
++            # the 16-byte dummy the raw control passes (check_binder in test_codec.py
++            # binds that very tensor)
++            div = 4 if i == tail + 1 else 16
++            fake.append(
++                d.mark_compact_shape_dynamic(0, divisibility=div) if i in dynamic else d
++            )
+         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+         compiled = cute.compile(prog, *fake, stream, options="--enable-tvm-ffi")
+         entry[2] = compiled
+diff --git a/flashinfer/fused_moe/runners.py b/flashinfer/fused_moe/runners.py
+index d1e08e5..9833d94 100644
+--- a/flashinfer/fused_moe/runners.py
++++ b/flashinfer/fused_moe/runners.py
+@@ -8757,10 +8757,56 @@ def _sm12x_nvfp4_activation_kwargs(activation: ActivationConfig) -> dict[str, An
+ # ---------------------------------------------------------------------------
+ 
+ 
++def _sm12x_csf_container(
++    view: dict[str, torch.Tensor], device: torch.device, runner: str
++) -> Optional[Any]:
++    """The packed expert-scale container a weight view offers, validated.
++
++    ``w1_scale``/``w2_scale`` stay the prepared tensors the donor's operators read.  A
++    layer that packed its scales adds ``w_scale_csf`` (the container object, which the
++    modular chain asks to expand itself) and the kernel arguments it hands to the
++    monolithic launch; the resident bytes must be on the launch device and the
++    descriptor must be able to describe every expert, because a container that does not
++    match the weights would silently stage the wrong scales rather than fail.
++    """
++    container = view.get("w_scale_csf")
++    if container is None:
++        return None
++    arguments = container.arguments()
++    if len(arguments) != 3 or len(arguments[1:]) != 2:
++        raise ValueError(
++            f"{runner}: a packed scale container must supply its mask, blob and "
++            f"descriptor, got {len(arguments)} arguments."
++        )
++    mask, blob, desc = arguments
++    experts = view["w1"].shape[0]
++    if not mask:
++        raise ValueError(
++            f"{runner}: {type(container).__name__} carries a zero format mask."
++        )
++    for name, tensor in (("blob", blob), ("descriptor", desc)):
++        if tensor.device != device or not tensor.is_contiguous():
++            raise ValueError(
++                f"{runner}: the packed scale {name} must be contiguous on {device}."
++            )
++    if desc.numel() < experts * 15:
++        raise ValueError(
++            f"{runner}: the packed scale descriptor holds {desc.numel()} words, which "
++            f"cannot describe {experts} experts at 5 words per projection."
++        )
++    return container
++
++
+ class _SM12xNvfp4Bf16Inputs(list):
+-    """Packed inputs padded to a token bucket; ``num_tokens`` is the real count."""
++    """Packed inputs padded to a token bucket; ``num_tokens`` is the real count.
++
++    ``csf`` carries the packed expert-scale container of the layer being launched, or
++    None: the view entries it came from are weight-side, so they travel with the
++    launch rather than being re-read from the pack at every branch of ``forward``.
++    """
+ 
+     num_tokens: int
++    csf: Any = None
+ 
+ 
+ class SM12xNvfp4Bf16Runner(MoERunner):
+@@ -9276,6 +9322,7 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+             [x.new_empty(x.shape), x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2]
+         )
+         packed.num_tokens = num_tokens
++        packed.csf = _sm12x_csf_container(view, self.device, type(self).__name__)
+         return packed
+ 
+     def forward(
+@@ -9289,12 +9336,42 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+         if tactic != -1:
+             raise ValueError(f"{type(self).__name__} supports only tactic -1.")
+         out, x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2 = inputs
++        csf = inputs.csf if isinstance(inputs, _SM12xNvfp4Bf16Inputs) else None
+         if self._use_native(x, ids):
++            if csf is not None:
++                # The stock modular operators take prepared scale tensors, so rewrite
++                # the container into the canonical views this launch was given right
++                # before enqueueing them.  The rewrite is bounded by the scratch's own
++                # workspace (the scan, table-output, gathered-literal and escape planes
++                # carved from it once), so the launch path asks the caching allocator for
++                # nothing and reads nothing back from the host: the same enqueue is legal
++                # eagerly, under capture and on replay.
++                csf.expand(s1, s2)
+             self._forward_native(inputs)
+         else:
+             workspace = self._workspace(x.shape[0], x.shape[1])
++            # The donor's positional order is the launch tensors and the workspace; the
++            # packed-scale arguments are keyword-only additions, so they travel as one
++            # keyword dict that an uncompressed launch leaves empty.
+             self._run(
+-                x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2, out, workspace
++                x,
++                ids,
++                topk_weights,
++                w1,
++                s1,
++                g1,
++                w2,
++                s2,
++                g2,
++                a1,
++                a2,
++                out,
++                workspace,
++                **(
++                    {}
++                    if csf is None
++                    else dict(zip(("csf", "blob", "desc"), csf.arguments()))
++                ),
+             )
+         return out[: getattr(inputs, "num_tokens", out.shape[0])]
+ 
+-- 
+2.56.1
+
+From 506ca00550b2cc06f6ae99d5ff60efa44b6aa573 Mon Sep 17 00:00:00 2001
+From: Penny <Pennyroyal@agentmail.to>
+Date: Tue, 8 Dec 2026 00:17:15 -0500
+Subject: [PATCH] Stage packed expert block scales in the modular SM12x W4A4
+ producers
+
+The packaged SM12x CuTe-DSL MoE already stages a packed expert-scale
+container inside the monolithic launch (moe_nvfp4_w4a4.py, csf/blob/desc
+on run_moe_w4a4); the modular prefill chain could only reach the packed
+bytes through the integration's whole-layer expansion, which rewrote the
+layer into the shared canonical scale scratch on every launch that asked
+for it. This gives the two modular arms the same staging in their own
+weight producers, so the dispatch that uses them reads the container
+directly:
+
+* the fused gate/up producer of the standard-grid FC1/act/Q1 kernel and
+  the down producer of the standard-grid FC2/finalize kernel decode the
+  current work tile's E4M3 block scales straight into the swizzled scale
+  stage their scale TMA used to fill, per (expert, matrix) at runtime,
+  for either stored order and for a matrix the packer flagged raw;
+* for those two dispatches the scale TMAs are not issued: one lane
+  expects the weight-only transaction count on the same single-arrival
+  b_full phase, the warp issues the donor's weight TMAs and decodes,
+  reconverges with a warp sync, and an elected lane releases the stage
+  with one arrive, so completion still needs both the software arrival
+  and every weight byte, the math warps keep their existing waits, and
+  the ring, the stage-reuse barrier and the epilogue alias wait are
+  untouched;
+* runners.SM12xNvfp4Runner.forward expands the container only for a
+  modular dispatch those producers do not cover (a swap-AB tile on
+  either arm keeps the expansion exactly as before), passes the
+  container to the two entry points as keyword-only additions otherwise,
+  and leaves the monolithic launch and every uncompressed layer exactly
+  as they were.
+
+The codec arithmetic is one shared pair of helpers in
+_moe_utils/sm12x_blockscaled_layout.py, beside the canonical scale
+layouts it addresses: csf_dw reads a matrix's five descriptor words and
+csf_group decodes one 32-scale group per lane -- the window base and its
+15 code values, four aligned code words walked in stream order so the
+literal pointer needs no ballot, the per-group uint8 start on top of the
+per-256-scale uint16 anchor folded from one uint32, and a raw matrix
+copied word-for-word from its own bytes at the offset its descriptor
+names, because the layer released the prepared slab that offset used to
+point into.
+---
+ .../_moe_utils/sm12x_blockscaled_layout.py    | 113 ++++++++
+ .../kernel_moe_fp4_fc1_act_q1.py              | 255 +++++++++++++++++-
+ .../kernel_moe_fp4_fc2_finalize.py            |  80 +++++-
+ .../blackwell_sm12x/moe_fp4_fc1_act_q1.py     | 113 +++++++-
+ .../blackwell_sm12x/moe_fp4_fc2_finalize.py   |  50 +++-
+ flashinfer/fused_moe/runners.py               |  73 +++--
+ 6 files changed, 658 insertions(+), 26 deletions(-)
+
+diff --git a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/sm12x_blockscaled_layout.py b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/sm12x_blockscaled_layout.py
+index 6c4f069a..ab468955 100644
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/sm12x_blockscaled_layout.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/sm12x_blockscaled_layout.py
+@@ -616,3 +616,116 @@ def rescale(acc, tmp, tCrSFA, tCrSFB, tscale_mn):
+     else:
+         acc.store(acc.load() + tmp.load() * tCrSFA.load() * tCrSFB.load())
+     tmp.fill(0.0)
++
++
++# --- packed expert block scales: modular W4A4 grouped-GEMM producer staging ------------
++#
++# The container, its per-(expert, projection) descriptor and the raw fallback are the
++# format of Pennyroyal's sm12x_csf integration (its module docstring and the packer
++# are python/sglang/srt/layers/moe/moe_runner/sm12x_csf.py); the packaged monolithic
++# donor kernel stages from that container in its cp.async body (moe_nvfp4_w4a4.py).
++# The helpers below are the same codec for the two modular arms: the FC1/act/Q1
++# gate/up producer and the FC2/finalize down producer reconstruct the current work
++# tile's scales into the existing swizzled staging tile, so a packed layer can launch
++# the modular chain without rewriting the layer into prepared bytes first. One lane
++# decodes one 32-byte group -- the four aligned code words of that group, walked in
++# stream order so the literal pointer needs no ballot and no population count -- and
++# the descriptor's fmt field picks both the byte source and the destination placement,
++# so one launch stages a container that mixes encoded and raw matrices, or either
++# group order, in a single pass. The destination words are the ones the arm's scale
++# TMA copy would have written for this stage, which is what lets the math warps keep
++# their existing ``b_full`` waits and the epilogue its existing aliasing wait.
++CSF_GROUP = 32  # scales per encoded group == one lane decode
++CSF_PHYS = 512  # bytes of one swizzled 128 rows x 4 scale columns block
++CSF_GROUPS = CSF_PHYS // CSF_GROUP  # 16 encoded groups per block
++CSF_ESC = 15  # code that reads an exact literal byte
++CSF_FMT_RAW = 0  # descriptor fmt field: the matrix keeps its own prepared bytes
++CSF_FMT = 1  # descriptor fmt field: decoded, groups in physical address order
++CSF_FMT_TILE = 2  # descriptor fmt field: decoded, groups in consuming-N-tile order
++CSF_RUN = 16  # bytes of one swizzled run
++CSF_SEG = 8  # scales per aligned segment == one packed lane word
++CSF_DESC_WORDS = 5  # descriptor words per (expert, matrix)
++
++
++@cute.jit
++def csf_dw(mDesc, ex, kind):
++    """The five container words of one ``(expert, matrix)``: the code, literal, anchor
++    and group-start region offsets, and the flags word (window base | fmt << 8 |
++    literal count << 16)."""
++    b = (ex * 3 + kind) * CSF_DESC_WORDS
++    return (
++        cutlass.Int32(mDesc[b]),
++        cutlass.Int32(mDesc[b + 1]),
++        cutlass.Int32(mDesc[b + 2]),
++        cutlass.Int32(mDesc[b + 3]),
++        cutlass.Int32(mDesc[b + 4]),
++    )
++
++
++@cute.jit
++def csf_group(mBlob, mBlobW, dw, sfb_w, base, gb, phys, tiled):
++    """Decode one 32-scale group of one matrix into this stage's swizzled scale tile.
++
++    ``mBlob``/``mBlobW`` are the container bytes and their uint32 alias, ``dw`` the five
++    descriptor words of the matrix this group belongs to, and ``sfb_w`` the flat uint32
++    view of the whole scale staging (all stages). ``gb`` is the group's index inside the
++    matrix's own encoded stream -- the caller folded the current stage's block base
++    ``n_block * (K / 64) + 2 * kt + j`` into it, so the anchor and start lookups stay
++    matrix-relative, which is also what a raw matrix's stored length is measured against.
++    ``base`` is the stage's word offset and ``phys``/``tiled`` the group's word offsets
++    inside the stage under the two orders: 8 consecutive words at ``phys`` when the
++    stream is the swizzled matrix in physical address order, and the two 8-byte halves
++    of every 16-byte run at ``tiled + q * 4`` when it is the consuming-N-tile order (the
++    run index and the parity half are the caller's decomposition of ``u``). A matrix the
++    packer flagged raw is copied word-for-word from its own prepared bytes at the offset
++    the descriptor's first word names -- the released prepared slab is not resident, so
++    that copy has no other source.
++    """
++    fmt = (dw[4] >> 8) & 0xF
++    if fmt == CSF_FMT_RAW:
++        src = (dw[0] >> 2) + gb * (CSF_GROUP // 4)
++        for w in cutlass.range_constexpr(CSF_GROUP // 4):  # 8 words, no decode
++            sfb_w[base + phys + w] = cutlass.Uint32(mBlobW[src + w])
++    else:
++        # one uint16 literal base per 256 scales, two of them per uint32 load, plus
++        # the group's uint8 start inside that block: the same fold both orders use
++        ptr = (
++            dw[1]
++            + cutlass.Int32(
++                (mBlobW[(dw[2] >> 2) + (gb >> 4)] >> (((gb >> 3) & 1) * 16)) & 0xFFFF
++            )
++            + cutlass.Int32(mBlob[dw[3] + gb])
++        )
++        wbase = dw[4] & 0xFF
++        at = (dw[0] >> 2) + gb * 4
++        for q in cutlass.range_constexpr(4):  # four code words, eight scales each
++            cd = mBlobW[at + q]
++            v0 = cutlass.Int32(0)
++            v1 = cutlass.Int32(0)
++            for half in (0, 1):  # two 32-bit answers per code word
++                v = cutlass.Int32(0)
++                for j in (0, 1):  # two code bytes per 32-bit answer
++                    cb = (cd >> (8 * (half * 2 + j))) & 0xFF
++                    c0 = cb & 0xF
++                    c1 = cb >> 4
++                    b0 = wbase + c0
++                    if c0 == CSF_ESC:
++                        # literals run contiguous in stream order, and this lane
++                        # owns a contiguous span of it, so the pointer just walks
++                        b0 = cutlass.Int32(mBlob[ptr]) & 0xFF
++                        ptr = ptr + 1
++                    b1 = wbase + c1
++                    if c1 == CSF_ESC:
++                        b1 = cutlass.Int32(mBlob[ptr]) & 0xFF
++                        ptr = ptr + 1
++                    v = v | ((b0 | (b1 << 8)) << (16 * j))
++                if half == 0:
++                    v0 = v
++                else:
++                    v1 = v
++            if fmt == CSF_FMT:
++                sfb_w[base + phys + q * 2] = cutlass.Uint32(v0)
++                sfb_w[base + phys + q * 2 + 1] = cutlass.Uint32(v1)
++            else:
++                sfb_w[base + tiled + q * (CSF_RUN // 4)] = cutlass.Uint32(v0)
++                sfb_w[base + tiled + q * (CSF_RUN // 4) + 1] = cutlass.Uint32(v1)
+diff --git a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py
+index 797d4f64..489c5b06 100644
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py
+@@ -41,8 +41,15 @@ from ._moe_utils.moe_kernel_builder import (
+     Sm12xUnaryGemmConfig,
+ )
+ from ._moe_utils.sm12x_blockscaled_layout import (
++    CSF_GROUPS,
++    CSF_GROUP,
++    CSF_PHYS,
++    CSF_RUN,
++    CSF_SEG,
+     Sm120SfConfigNvfp4,
+     compute_padded_offset,
++    csf_dw,
++    csf_group,
+ )
+ 
+ ATOM_MNK = (16, 8, 64)
+@@ -507,6 +514,161 @@ def copy_b_sfb_gate(
+     return stage, phase
+ 
+ 
++@cute.jit
++def copy_b_sfb_gate_csf(
++    tma_atom_b,
++    tBgB,
++    tBsB,
++    tGgG,
++    tGsG,
++    mBlob,
++    mBlobW,
++    mDesc,
++    sfb_w,
++    sfg_w,
++    tile,
++    b_full,
++    b_empty,
++    tx_bytes,
++    blocks_per_row,
++    stage_words,
++    k_tile_count,
++    ab_stages,
++    stage,
++    phase,
++):
++    """Packed-scale sibling of ``copy_b_sfb_gate`` for a container-bound launch.
++
++    The two weight TMAs are the donor's copies, unchanged, but they are now the only
++    transaction bytes the stage expects: the SFB and SFG copies are replaced by a
++    software decode into the same swizzled stage the TMAs would have written. Every
++    lane decodes one 32-scale group per matrix per stage -- the lane's group is one of
++    the block's 16, so the warp walks the stage's two 4-column blocks as it walks the
++    parity and run placement inside them, and the fused pair costs two group decodes
++    per lane -- the reconverged warp lets the elected lane release the stage, and the
++    phase completes only when the software arrival and every weight byte have both
++    landed. The descriptor's fmt word selects decode or raw-copy per matrix at runtime,
++    so mixed containers are staged in this one pass.
++    """
++    ln = cute.arch.lane_idx()
++    rb = tile.n_block
++    dwg = csf_dw(mDesc, tile.group, 0)  # gate
++    dwu = csf_dw(mDesc, tile.group, 1)  # up
++    j = (ln >> 4) & 1
++    u = ln & 15
++    gb = (rb * blocks_per_row + j) * CSF_GROUPS + u
++    phys = j * (CSF_PHYS // 4) + u * (CSF_GROUP // 4)
++    # one group = four 4-word segments, one 8-byte half of a 16-byte run each
++    tiled = (
++        j * (CSF_PHYS // 4)
++        + (u & 7) * 4 * (CSF_RUN // 4)
++        + (u >> 3) * (CSF_SEG // 4)
++    )
++    for kt in cutlass.range(0, k_tile_count):
++        cute.arch.mbarrier_wait(b_empty + stage, phase)
++        with cute.arch.elect_one():
++            cute.arch.mbarrier_expect_tx(b_full + stage, tx_bytes)
++        cute.copy(
++            tma_atom_b,
++            tBgB[(None, rb, kt, tile.group)],
++            tBsB[(None, stage)],
++            tma_bar_ptr=b_full + stage,
++        )
++        cute.copy(
++            tma_atom_b,
++            tGgG[(None, rb, kt, tile.group)],
++            tGsG[(None, stage)],
++            tma_bar_ptr=b_full + stage,
++        )
++        gbs = gb + 2 * kt * CSF_GROUPS  # the stage's two blocks follow the K stride
++        csf_group(
++            mBlob, mBlobW, dwg, sfb_w, stage * stage_words, gbs, phys, tiled
++        )
++        csf_group(
++            mBlob, mBlobW, dwu, sfg_w, stage * stage_words, gbs, phys, tiled
++        )
++        cute.arch.sync_warp()
++        with cute.arch.elect_one():
++            cute.arch.mbarrier_arrive(b_full + stage)
++        stage += 1
++        if stage == ab_stages:
++            stage = cutlass.Int32(0)
++            phase ^= 1
++    return stage, phase
++
++
++@cute.jit
++def copy_b_sfb_csf(
++    tma_atom_b,
++    tBgB,
++    tBsB,
++    mBlob,
++    mBlobW,
++    mDesc,
++    sfb_w,
++    tile,
++    b_full,
++    b_empty,
++    tx_bytes,
++    blocks_per_row,
++    stage_words,
++    k_tile_count,
++    ab_stages,
++    stage,
++    phase,
++    kind: cutlass.Constexpr,
++):
++    """Packed-scale sibling of the unary arm's ``copy_b_sfb``.
++
++    Same protocol as ``copy_b_sfb_gate_csf`` for a single matrix: one weight TMA, one
++    round of 32 lane-group decodes per stage, one warp-reconverged release. The kind
++    is a compile-time constant of the caller's arm (0 for an ungated FC1, 2 for the
++    down projection), so an encoded matrix decodes from its own stream and a raw one
++    copies from its own bytes, both into the stage the scale TMA would have filled.
++    """
++    ln = cute.arch.lane_idx()
++    rb = tile.n_block
++    dw = csf_dw(mDesc, tile.group, kind)
++    j = (ln >> 4) & 1
++    u = ln & 15
++    gb = (rb * blocks_per_row + j) * CSF_GROUPS + u
++    phys = j * (CSF_PHYS // 4) + u * (CSF_GROUP // 4)
++    # one group = four 4-word segments, one 8-byte half of a 16-byte run each
++    tiled = (
++        j * (CSF_PHYS // 4)
++        + (u & 7) * 4 * (CSF_RUN // 4)
++        + (u >> 3) * (CSF_SEG // 4)
++    )
++    for kt in cutlass.range(0, k_tile_count):
++        cute.arch.mbarrier_wait(b_empty + stage, phase)
++        with cute.arch.elect_one():
++            cute.arch.mbarrier_expect_tx(b_full + stage, tx_bytes)
++        cute.copy(
++            tma_atom_b,
++            tBgB[(None, rb, kt, tile.group)],
++            tBsB[(None, stage)],
++            tma_bar_ptr=b_full + stage,
++        )
++        csf_group(
++            mBlob,
++            mBlobW,
++            dw,
++            sfb_w,
++            stage * stage_words,
++            gb + 2 * kt * CSF_GROUPS,
++            phys,
++            tiled,
++        )
++        cute.arch.sync_warp()
++        with cute.arch.elect_one():
++            cute.arch.mbarrier_arrive(b_full + stage)
++        stage += 1
++        if stage == ab_stages:
++            stage = cutlass.Int32(0)
++            phase ^= 1
++    return stage, phase
++
++
+ @cute.jit
+ def mma(
+     tiledmma,
+@@ -624,10 +786,18 @@ def mma(
+ 
+ 
+ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+-    def __init__(self, cfg, grid_x, gather=False):
++    def __init__(self, cfg, grid_x, gather=False, packed=False):
+         self.cfg = cfg
+         self.grid_x = grid_x
+         self.gather = gather
++        self.packed = packed
++        assert not packed or cfg.gated, (
++            "the packed scale staging implements the fused gate/up producer; an "
++            "ungated FC1 launch expands its container instead"
++        )
++        assert not packed or cfg.TILE[1] == 128, (
++            "the packed scale staging reads one 128-row scale block per N tile"
++        )
+         self.mma = cfg.mma
+         self.sf = cfg.load_sf
+         self.num_math_warps = cfg.num_math_warps
+@@ -653,6 +823,9 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+         global_scale: cute.Tensor,
+         stream,
+         token_map=None,
++        gBlob_u8=None,
++        gBlob_w=None,
++        gDesc=None,
+     ):
+         cfg = self.cfg
+         assert self.gather == (token_map is not None)
+@@ -678,6 +851,15 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+         gW = cute.make_tensor(
+             gB_e.iterator, cute.make_layout((N2, K, E), stride=(K, 1, N2 * K))
+         )
++        if cutlass.const_expr(self.packed):
++            # The container and its descriptor ride the same dynamic-shape binding
++            # the monolithic packed launch uses: byte view, uint32 alias, int32
++            # descriptor words. A non-packed compilation binds the prepared-scale
++            # tensor it is already given, and its producer never looks at them.
++            assert gBlob_u8 is not None and gBlob_w is not None and gDesc is not None
++            mBlob, mBlobW, mDesc = gBlob_u8, gBlob_w, gDesc
++        else:
++            mBlob, mBlobW, mDesc = gSFB_u8, gSFB_u8, gSFB_u8
+         bm, bn, bk = cfg.TILE[0], cfg.TILE[1], cfg.TILE[2]
+         m_padded_sf = cute.size(gSFA_u8, mode=[0])
+         t_a, t_b = gA, gW
+@@ -755,6 +937,9 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+             cute.size_in_bytes(cfg.load_ab.b_dtype, b_stage)
+             + cute.size_in_bytes(cfg.load_sf.sf_dtype, sfb_stage)
+         ) * (2 if cutlass.const_expr(cfg.gated) else 1)
++        self.b_bytes = cute.size_in_bytes(cfg.load_ab.b_dtype, b_stage) * (
++            2 if cutlass.const_expr(cfg.gated) else 1
++        )
+ 
+         epi_full_bars = cfg.epi.num_full_barriers
+         epi_empty_bars = cfg.epi.num_empty_barriers
+@@ -830,6 +1015,9 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+             g2s_a,
+             tiled_copy_a,
+             g2s_sfa,
++            mBlob,
++            mBlobW,
++            mDesc,
+         ).launch(
+             grid=[self.grid_x, 1, 1],
+             block=[self.threads, 1, 1],
+@@ -869,6 +1057,9 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+         g2s_a,
+         tiled_copy_a,
+         g2s_sfa,
++        mBlob: cute.Tensor,
++        mBlobW: cute.Tensor,
++        mDesc: cute.Tensor,
+     ):
+         cfg = self.cfg
+         epi_full_bars = cfg.epi.num_full_barriers
+@@ -904,6 +1095,29 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+             sSFG = stg.sSFG.get_tensor(gate_sf_smem)
+         sSFA = stg.sSFA.get_tensor(sfa_smem)
+         sSFB = stg.sSFB.get_tensor(sfb_smem)
++        sfb_w = sfg_w = None
++        sfb_stage_words = 0
++        if cutlass.const_expr(self.packed):
++            # Flat uint32 windows on the whole scale staging: the swizzled gmem
++            # blocks land at their canonical byte offsets when the donor's scale
++            # TMA fills this tile, and the canonical layout is baked into strides
++            # rather than into a cute.Swizzle, so the decode can address those
++            # offsets directly -- and must, because the same layout is what the
++            # monolithic staging's captured byte dump was qualified against.
++            sfb_w = cute.make_tensor(
++                cute.recast_ptr(sSFB.iterator, dtype=cutlass.Uint32),
++                cute.make_layout(cute.cosize(sfb_smem)),
++            )
++            sfg_w = cute.make_tensor(
++                cute.recast_ptr(sSFG.iterator, dtype=cutlass.Uint32),
++                cute.make_layout(cute.cosize(gate_sf_smem)),
++            )
++            sfb_stage_words = (
++                cute.size_in_bytes(cfg.I32, cute.slice_(sfb_smem, (None, None, 0)))
++                // 4
++            )
++            assert sfb_stage_words == (sfb_tile_n * (bk // 16)) // 4
++            assert sfb_stage_words % (CSF_PHYS // 4) == 0
+         if cutlass.const_expr(cfg.epi.HAS_R2S):
+             if cutlass.const_expr(cfg.union_smem):
+                 sC_stages = cute.make_tensor(
+@@ -1116,7 +1330,31 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+                                 N,
+                             )
+                         )
+-                        wstage, wphase = copy_b_sfb_gate(
++                        if cutlass.const_expr(self.packed):
++                            wstage, wphase = copy_b_sfb_gate_csf(
++                                tma_atom_b,
++                                tBgB,
++                                tBsB,
++                                tGgG,
++                                tGsG,
++                                mBlob,
++                                mBlobW,
++                                mDesc,
++                                sfb_w,
++                                sfg_w,
++                                tile,
++                                b_full,
++                                b_empty,
++                                self.b_bytes,
++                                K // 64,
++                                sfb_stage_words,
++                                k_tile_count,
++                                cfg.ab_stage,
++                                wstage,
++                                wphase,
++                            )
++                        else:
++                            wstage, wphase = copy_b_sfb_gate(
+                             tma_atom_b,
+                             tma_atom_sfb,
+                             tBgB,
+@@ -2525,8 +2763,11 @@ def make_args(
+     token_map=None,
+     worklist=None,
+     workcount=None,
++    blob=None,
++    desc=None,
+ ):
+     assert (worklist is None) == (workcount is None)
++    assert (blob is None) == (desc is None)
+     b_scale = b_scale.view(torch.uint8).view(
+         int(b_q.shape[0]) * align(int(b_q.shape[1]), 128),
+         ceil_div(int(b_q.shape[2]) * 2, 16),
+@@ -2568,4 +2809,14 @@ def make_args(
+             from_dlpack(worklist, assumed_align=4).mark_layout_dynamic(),
+             from_dlpack(workcount, assumed_align=4).mark_layout_dynamic(),
+         )
++    if blob is not None:
++        # The container as the staging reads it: bytes, the uint32 alias for the
++        # code/anchor words, and the int32 descriptor. Every region offset the
++        # descriptor names is 16-byte aligned by the packer, so both bindings
++        # can promise the alignment the word loads ask for.
++        args += (
++            sf(blob.reshape(-1)),
++            sf(blob.view(torch.int32).reshape(-1)),
++            sf(desc.reshape(-1)),
++        )
+     return args
+diff --git a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py
+index 84a9ee1d..3c096c29 100644
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py
+@@ -36,9 +36,11 @@ from ._moe_utils.moe_kernel_builder import (
+     Sm12xGemmConfig,
+ )
+ from ._moe_utils.sm12x_blockscaled_layout import (
++    CSF_PHYS,
+     Sm120SfConfigNvfp4,
+     compute_padded_offset,
+ )
++from .kernel_moe_fp4_fc1_act_q1 import copy_b_sfb_csf
+ 
+ ATOM_MNK = (16, 8, 64)
+ 
+@@ -565,9 +567,13 @@ def mma_multistage(
+ 
+ 
+ class CuteDslSm120MoeNvfp4Fc2Finalize:
+-    def __init__(self, cfg, grid_x):
++    def __init__(self, cfg, grid_x, packed=False):
+         self.cfg = cfg
+         self.grid_x = grid_x
++        self.packed = packed
++        assert not packed or cfg.TILE[1] == 128, (
++            "the packed scale staging reads one 128-row scale block per N tile"
++        )
+         self.mma = cfg.mma
+         self.sf = cfg.load_sf
+         self.num_math_warps = cfg.num_math_warps
+@@ -592,6 +598,9 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
+         weight_global_scale: cute.Tensor,
+         input_global_scale: cute.Tensor,
+         stream,
++        gBlob_u8=None,
++        gBlob_w=None,
++        gDesc=None,
+     ):
+         cfg = self.cfg
+         tiledmma = cfg.mma.make_tiled_mma(cfg.TILE)
+@@ -607,6 +616,15 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
+         gW = cute.make_tensor(
+             gB_e.iterator, cute.make_layout((N, K, E), stride=(K, 1, N * K))
+         )
++        if cutlass.const_expr(self.packed):
++            # The container bindings and the rules they must follow are validated
++            # by the entry (and re-validated by the packaged runner on every
++            # launch); a non-packed compilation binds the prepared-scale tensor
++            # it is already given and never reads them.
++            assert gBlob_u8 is not None and gBlob_w is not None and gDesc is not None
++            mBlob, mBlobW, mDesc = gBlob_u8, gBlob_w, gDesc
++        else:
++            mBlob, mBlobW, mDesc = gSFB_u8, gSFB_u8, gSFB_u8
+         bm, bn, bk = cfg.TILE[0], cfg.TILE[1], cfg.TILE[2]
+         m_padded_sf = cute.size(gSFA_u8, mode=[0])
+         t_a, t_b = gA, gW
+@@ -660,6 +678,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
+         self.b_sfb_bytes = cute.size_in_bytes(
+             cfg.load_ab.b_dtype, b_stage
+         ) + cute.size_in_bytes(cfg.load_sf.sf_dtype, sfb_stage)
++        self.b_bytes = cute.size_in_bytes(cfg.load_ab.b_dtype, b_stage)
+ 
+         epi_empty_bars = cfg.epi.num_empty_barriers
+         epi_elems = cute.cosize(epi_smem) if cfg.owns_epi_smem else 0
+@@ -724,6 +743,9 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
+             sfa_smem,
+             sfb_smem,
+             epi_smem,
++            mBlob,
++            mBlobW,
++            mDesc,
+         ).launch(
+             grid=[self.grid_x, 1, 1],
+             block=[self.threads, 1, 1],
+@@ -757,6 +779,9 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
+         sfa_smem,
+         sfb_smem,
+         epi_smem,
++        mBlob: cute.Tensor,
++        mBlobW: cute.Tensor,
++        mDesc: cute.Tensor,
+     ):
+         cfg = self.cfg
+         epi_empty_bars = cfg.epi.num_empty_barriers
+@@ -781,6 +806,24 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
+         sB = stg.sB.get_tensor(b_smem.outer, swizzle=b_smem.inner)
+         sSFA = stg.sSFA.get_tensor(sfa_smem)
+         sSFB = stg.sSFB.get_tensor(sfb_smem)
++        sfb_w = None
++        sfb_stage_words = 0
++        if cutlass.const_expr(self.packed):
++            # Flat uint32 window on the whole scale staging: the swizzled gmem
++            # blocks land at their canonical byte offsets when the donor's scale
++            # TMA fills this tile, and the canonical layout is baked into strides
++            # rather than a cute.Swizzle, so the decode addresses those offsets
++            # directly -- the same staging the monolithic container path writes.
++            sfb_w = cute.make_tensor(
++                cute.recast_ptr(sSFB.iterator, dtype=cutlass.Uint32),
++                cute.make_layout(cute.cosize(sfb_smem)),
++            )
++            sfb_stage_words = (
++                cute.size_in_bytes(cfg.I32, cute.slice_(sfb_smem, (None, None, 0)))
++                // 4
++            )
++            assert sfb_stage_words == (sfb_tile_n * (bk // 16)) // 4
++            assert sfb_stage_words % (CSF_PHYS // 4) == 0
+         if cutlass.const_expr(cfg.union_smem):
+             sC_stages = cute.make_tensor(
+                 cute.recast_ptr(stg.sA.data_ptr(), dtype=cfg.epi.out_dtype), epi_smem
+@@ -906,7 +949,29 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
+                         cfg.TILE,
+                         sfb_tile_n,
+                     )
+-                    wstage, wphase = copy_b_sfb(
++                    if cutlass.const_expr(self.packed):
++                        wstage, wphase = copy_b_sfb_csf(
++                            tma_atom_b,
++                            tBgB,
++                            tBsB,
++                            mBlob,
++                            mBlobW,
++                            mDesc,
++                            sfb_w,
++                            tile,
++                            b_full,
++                            b_empty,
++                            self.b_bytes,
++                            K // 64,
++                            sfb_stage_words,
++                            k_tile_count,
++                            cfg.ab_stage,
++                            wstage,
++                            wphase,
++                            2,
++                        )
++                    else:
++                        wstage, wphase = copy_b_sfb(
+                         tma_atom_b,
+                         tma_atom_sfb,
+                         tBgB,
+@@ -1260,6 +1325,8 @@ def make_args(
+     *,
+     worklist=None,
+     workcount=None,
++    blob=None,
++    desc=None,
+ ):
+     sf = lambda tensor: from_dlpack(
+         tensor.contiguous(), assumed_align=16
+@@ -1294,4 +1361,13 @@ def make_args(
+             from_dlpack(worklist, assumed_align=4).mark_layout_dynamic(),
+             from_dlpack(workcount, assumed_align=4).mark_layout_dynamic(),
+         )
++    if blob is not None:
++        # The container as the down producer's staging reads it: bytes, the
++        # uint32 alias, and the int32 descriptor (see the FC1 arm's make_args).
++        assert desc is not None
++        args += (
++            sf(blob.reshape(-1)),
++            sf(blob.view(torch.int32).reshape(-1)),
++            sf(desc.reshape(-1)),
++        )
+     return args
+diff --git a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py
+index 712a7106..18ec1231 100644
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py
+@@ -55,6 +55,26 @@ def _uses_fused_gated_tile(tile, activation):
+     return tuple(tile[:2]) == (8, 64) and activation is not ActivationType.Relu2
+ 
+ 
++def packed_support(tile, activation):
++    """Why a tile cannot stage packed expert scales in its own producer, or None.
++
++    The container-bound producer exists for the fused gate/up arm of the standard-grid
++    FC1 kernel only: the swap-AB decode kernel addresses weight scales through plain
++    cp.async point copies (there is no scale TMA to replace and no per-stage producer
++    warp to decode in), and a 64-wide N tile reads a half block per stage, which the
++    staging's block arithmetic does not implement. An expansion into prepared bytes
++    still serves either. The caller must hold this on the same dispatch decision it
++    uses to pass or withhold the container.
++    """
++    if is_swapab(tile):
++        return "the swap-AB decode producer has no scale staging"
++    if tile[1] != 128:
++        return "the packed staging reads one 128-row scale block per N tile"
++    if activation is ActivationType.Relu2:
++        return "the ungated FC1 producer keeps the scale TMA"
++    return None
++
++
+ def select_kernel(tile, *, activation=ActivationType.Swiglu, k=None):
+     if is_swapab(tile):
+         if _uses_fused_gated_tile(tile, activation):
+@@ -135,6 +155,7 @@ class CuteDslSm120GroupedNvfp4Fc1ActQ1Op:
+         situ_beta=SITU_BETA,
+         situ_linear_beta=SITU_LINEAR_BETA,
+         gather=False,
++        csf=0,
+     ):
+         if not self.can_implement(
+             n=n,
+@@ -150,8 +171,16 @@ class CuteDslSm120GroupedNvfp4Fc1ActQ1Op:
+                 f"tile={tuple(tile)} epi={epi} activation={activation} "
+                 f"out_dtype={out_dtype}"
+             )
++        if csf:
++            reason = packed_support(tuple(tile), activation)
++            if reason is not None:
++                raise TypeError(
++                    f"{type(self).__name__}: packed expert scales ({reason}): "
++                    f"tile={tuple(tile)} activation={activation}"
++                )
+         self.n, self.k = n, k
+         self.tile, self.out_dtype = tuple(tile), out_dtype
++        self.csf = bool(csf)
+         self.activation, self.enable_pdl = activation, enable_pdl
+         self.gather = gather
+         self.swiglu_limit = swiglu_limit
+@@ -269,7 +298,9 @@ class CuteDslSm120GroupedNvfp4Fc1ActQ1Op:
+ 
+     def build(self, grid_x: int):
+         kernel_type, _ = select_kernel(self.tile)
+-        return kernel_type(self.cfg, grid_x, gather=self.gather)
++        if is_swapab(self.tile):
++            return kernel_type(self.cfg, grid_x, gather=self.gather)
++        return kernel_type(self.cfg, grid_x, gather=self.gather, packed=self.csf)
+ 
+     def get_grid_size(self, total_rows: int, num_experts: int, num_sms: int):
+         if not is_swapab(self.tile):
+@@ -308,6 +339,7 @@ def _op(
+     situ_beta=SITU_BETA,
+     situ_linear_beta=SITU_LINEAR_BETA,
+     gather=False,
++    csf=0,
+ ):
+     return CuteDslSm120GroupedNvfp4Fc1ActQ1Op(
+         n=n,
+@@ -321,6 +353,7 @@ def _op(
+         situ_beta=situ_beta,
+         situ_linear_beta=situ_linear_beta,
+         gather=gather,
++        csf=csf,
+     )
+ 
+ 
+@@ -340,6 +373,7 @@ def compiled_kernel(sample_args, *, op, grid_x: int, sm_version: str):
+         grid_x,
+         sm_version,
+         sample_args[1].shape[0] == 1,
++        op.csf,
+     )
+     if _uses_fused_gated_tile(op.tile, op.activation):
+         key += (op.k,)
+@@ -502,6 +536,52 @@ def _normalize_swiglu_limit(activation: ActivationType, swiglu_limit):
+     return swiglu_limit
+ 
+ 
++def _validate_container(
++    blob: torch.Tensor | None,
++    desc: torch.Tensor | None,
++    experts: int,
++    arm: str,
++    device: torch.device,
++):
++    """The container binding a packed launch may take: the rules, spelled once.
++
++    The packaged runner re-validates every launch, and the load that built the
++    container verified it against the prepared bytes it replaced; these are the
++    shape facts the kernel's own address arithmetic assumes, not a re-derivation
++    of the codec. The two tensors must live on the launching device: the staging
++    dereferences them from the producer warps, and an aligned container on another
++    device (or off-device) would fail as a wild read, not as a refusal.
++    """
++    if blob is None or desc is None:
++        raise ValueError(f"a packed {arm} launch needs the container and its descriptor")
++    if blob.device != device or desc.device != device:
++        raise ValueError(
++            f"a packed {arm} launch needs the container and its descriptor on "
++            f"{device}; got {blob.device} and {desc.device}"
++        )
++    if (
++        blob.dtype is not torch.uint8
++        or not blob.is_contiguous()
++        or blob.data_ptr() % 16
++        or blob.numel() % 4
++    ):
++        raise ValueError(
++            f"a packed {arm} launch needs a contiguous uint8 container, 16-byte "
++            f"aligned and a multiple of 4 bytes; got {blob.dtype} at "
++            f"0x{blob.data_ptr():x}"
++        )
++    if (
++        desc.dtype is not torch.int32
++        or not desc.is_contiguous()
++        or desc.data_ptr() % 16
++        or desc.numel() < experts * 15
++    ):
++        raise ValueError(
++            f"a packed {arm} launch needs a contiguous int32 descriptor of at "
++            f"least {experts * 15} words; got {desc.dtype} with {desc.numel()}"
++        )
++
++
+ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
+     a_q,
+     a_scale,
+@@ -526,6 +606,9 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
+     token_map: torch.Tensor | None = None,
+     worklist: torch.Tensor | None = None,
+     workcount: torch.Tensor | None = None,
++    csf: int = 0,
++    blob: torch.Tensor | None = None,
++    desc: torch.Tensor | None = None,
+ ):
+     _validate_inputs(
+         a_q,
+@@ -550,6 +633,11 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
+         assert not enable_pdl or (out_q is not None and out_sf is not None), (
+             "PDL requires caller-owned out_q and out_sf"
+         )
++        packed = bool(csf)
++        if packed:
++            _validate_container(
++                blob, desc, int(b_q.shape[0]), "FC1", a_q.device
++            )
+         props = torch.cuda.get_device_properties(a_q.device)
+         grid_x = props.multi_processor_count
+         sm_version = f"sm_{props.major}{props.minor}"
+@@ -565,7 +653,11 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
+         )
+         if gather:
+             inputs += (token_map,)
+-        if tile is None and tune is not False:
++        if tile is None and tune is not False and not packed:
++            # A packed launch keeps the deterministic heuristic below: the tuner
++            # ranks tactics against the prepared-scale views this dispatch does
++            # not read (and which a packed layer never expands), and a swap-AB
++            # pick would land on the one tile the staging refuses.
+             chosen = None
+             if MOE_AUTOTUNE_ENABLED():
+                 with autotune():
+@@ -609,6 +701,7 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
+             situ_beta,
+             situ_linear_beta,
+             gather=gather,
++            csf=1 if packed else 0,
+         )
+         sf_shape = out_sf_shape(total_rows, n, int(b_q.shape[0]))
+         q = (
+@@ -656,6 +749,8 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
+             token_map=token_map,
+             worklist=worklist,
+             workcount=workcount,
++            blob=blob if packed else None,
++            desc=desc if packed else None,
+         )
+         grid_x = op.get_grid_size(total_rows, int(b_q.shape[0]), grid_x)
+         compiled_kernel(args, op=op, grid_x=grid_x, sm_version=sm_version)(*args)
+@@ -682,6 +777,9 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
+     situ_linear_beta: float = SITU_LINEAR_BETA,
+     out_q: torch.Tensor | None = None,
+     out_sf: torch.Tensor | None = None,
++    csf: int = 0,
++    blob: torch.Tensor | None = None,
++    desc: torch.Tensor | None = None,
+ ):
+     from ....quantization import fp4_quantize
+     from . import moe_fp4_q0_route_triton as route
+@@ -690,6 +788,8 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
+         raise TypeError("b_q must be 3D uint8-packed FP4")
+     experts = int(b_q.shape[0])
+     route._validate(x, topk_ids, topk_weights, experts, input_global_scale)
++    if csf:
++        _validate_container(blob, desc, experts, "FC1", x.device)
+     with torch.cuda.device(x.device):
+         if topk_ids.numel() == 0:
+             raise ValueError("topk_ids must contain at least one route")
+@@ -713,6 +813,10 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
+         else:
+             tile = tuple(tile)
+             gather = tile[0] != 128
++        if csf:
++            reason = packed_support(tile, activation)
++            if reason is not None:
++                raise TypeError(f"packed FC1 cannot use tile {tile}: {reason}")
+         _op(
+             n,
+             k,
+@@ -760,6 +864,8 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
+             global_scale,
+             out_q,
+             out_sf,
++            blob,
++            desc,
+         )
+         if any(
+             route._overlaps(value, source)
+@@ -824,6 +930,9 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
+             token_map=token_map if gather else None,
+             worklist=workspace.worklist if decode else None,
+             workcount=workspace.workcount if decode else None,
++            csf=csf,
++            blob=blob,
++            desc=desc,
+         )
+         return offsets, token_map, token_weights, q, sf
+ 
+diff --git a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py
+index ff3e6a0a..3de52c82 100644
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py
+@@ -46,6 +46,7 @@ from .kernel_moe_fp4_fc2_finalize import (
+     make_cfg,
+     make_decode_cfg,
+ )
++from .moe_fp4_fc1_act_q1 import _validate_container
+ 
+ TILES = ((128, 128), (64, 128), (32, 128), (8, 128))
+ BK = 128
+@@ -72,14 +73,39 @@ class CuteDslSm120GroupedNvfp4Fc2FinalizeOp:
+     TILES = TILES
+ 
+     def __init__(
+-        self, n: int, k: int, tile, epi: EpiMethod = DEFAULT_EPI, enable_pdl=False
++        self,
++        n: int,
++        k: int,
++        tile,
++        epi: EpiMethod = DEFAULT_EPI,
++        enable_pdl=False,
++        csf=0,
+     ):
+         if not self.can_implement(n=n, k=k, tile=tile, epi=epi):
+             raise TypeError(
+                 f"{type(self).__name__}: unsupported n={n} k={k} tile={tuple(tile)} "
+                 f"epi={epi}"
+             )
++        if csf:
++            if is_swapab(tuple(tile)):
++                raise TypeError(
++                    f"{type(self).__name__}: packed expert scales are staged by the "
++                    f"standard-grid down producer, not by the swap-AB decode tile "
++                    f"{tuple(tile)}"
++                )
++            if k % BK:
++                raise TypeError(
++                    f"{type(self).__name__}: a packed FC2 needs the K extent to be "
++                    f"a multiple of the {BK}-element K tile (got k={k}): the "
++                    "staging decodes both 512-byte scale blocks of every K stage, "
++                    "so a partial tile would read past this matrix into its "
++                    "neighbour (the packer's row-block base and the expander's "
++                    "byte-exact check do not cover that read). Stock's 64-aligned "
++                    "K stays on the scale TMA, which bounds the box by the real "
++                    "extent."
++                )
+         self.n, self.k, self.tile = n, k, tuple(tile)
++        self.csf = bool(csf)
+         self.epi, self.enable_pdl = epi, enable_pdl
+         self.ab_stage = resolve_stage(self.tile, epi)
+         self.tactic = (self.tile[0], self.tile[1], epi)
+@@ -121,7 +147,9 @@ class CuteDslSm120GroupedNvfp4Fc2FinalizeOp:
+ 
+     def build(self, grid_x: int):
+         kernel_type, _ = select_kernel(self.tile)
+-        return kernel_type(self.cfg, grid_x)
++        if is_swapab(self.tile):
++            return kernel_type(self.cfg, grid_x)
++        return kernel_type(self.cfg, grid_x, packed=self.csf)
+ 
+     def get_grid_size(self, total_rows: int, num_experts: int, num_sms: int):
+         if not is_swapab(self.tile):
+@@ -152,7 +180,7 @@ def compiled_kernel(
+     grid_x: int,
+     sm_version: str,
+ ):
+-    key = (op.tactic, op.enable_pdl, grid_x, sm_version)
++    key = (op.tactic, op.enable_pdl, grid_x, sm_version, op.csf)
+     hit = _COMPILED.get(key)
+     if hit is None:
+         hit = cute.compile(op.build(grid_x), *sample_args)
+@@ -271,6 +299,9 @@ def cute_dsl_sm12x_fc2_finalize_nvfp4(
+     out: torch.Tensor | None = None,
+     worklist: torch.Tensor | None = None,
+     workcount: torch.Tensor | None = None,
++    csf: int = 0,
++    blob: torch.Tensor | None = None,
++    desc: torch.Tensor | None = None,
+ ):
+     assert not enable_pdl or out is not None, "PDL requires caller-owned out"
+     _validate_inputs(
+@@ -287,6 +318,9 @@ def cute_dsl_sm12x_fc2_finalize_nvfp4(
+     )
+     with torch.cuda.device(a_q.device):
+         n, k = int(b_q.shape[1]), int(b_q.shape[2]) * 2
++        packed = bool(csf)
++        if packed:
++            _validate_container(blob, desc, int(b_q.shape[0]), "FC2", a_q.device)
+         props = torch.cuda.get_device_properties(a_q.device)
+         num_sms, sm_version = (
+             props.multi_processor_count,
+@@ -304,7 +338,9 @@ def cute_dsl_sm12x_fc2_finalize_nvfp4(
+             input_global_scale,
+             num_tokens,
+         )
+-        if tile is None and tune is not False:
++        if tile is None and tune is not False and not packed:
++            # A packed launch keeps the deterministic heuristic below, for the
++            # same reason the FC1 entry skips the tuner when container-bound.
+             chosen = None
+             if MOE_AUTOTUNE_ENABLED():
+                 with autotune():
+@@ -326,7 +362,9 @@ def cute_dsl_sm12x_fc2_finalize_nvfp4(
+                 num_experts=int(b_q.shape[0]),
+                 num_sms=num_sms,
+             )
+-        op = CuteDslSm120GroupedNvfp4Fc2FinalizeOp(n, k, tuple(tile), epi, enable_pdl)
++        op = CuteDslSm120GroupedNvfp4Fc2FinalizeOp(
++            n, k, tuple(tile), epi, enable_pdl, csf=1 if packed else 0
++        )
+         grid_x = op.get_grid_size(int(a_q.shape[0]), int(b_q.shape[0]), num_sms)
+         if out is None:
+             out = torch.zeros(num_tokens, n, dtype=torch.bfloat16, device=a_q.device)
+@@ -356,6 +394,8 @@ def cute_dsl_sm12x_fc2_finalize_nvfp4(
+             op.cfg.TILE,
+             worklist=worklist,
+             workcount=workcount,
++            blob=blob if packed else None,
++            desc=desc if packed else None,
+         )
+         compiled_kernel(args, op=op, grid_x=grid_x, sm_version=sm_version)(*args)
+         return out
+diff --git a/flashinfer/fused_moe/runners.py b/flashinfer/fused_moe/runners.py
+index 9833d946..fb154a04 100644
+--- a/flashinfer/fused_moe/runners.py
++++ b/flashinfer/fused_moe/runners.py
+@@ -8763,11 +8763,13 @@ def _sm12x_csf_container(
+     """The packed expert-scale container a weight view offers, validated.
+ 
+     ``w1_scale``/``w2_scale`` stay the prepared tensors the donor's operators read.  A
+-    layer that packed its scales adds ``w_scale_csf`` (the container object, which the
+-    modular chain asks to expand itself) and the kernel arguments it hands to the
+-    monolithic launch; the resident bytes must be on the launch device and the
+-    descriptor must be able to describe every expert, because a container that does not
+-    match the weights would silently stage the wrong scales rather than fail.
++    layer that packed its scales adds ``w_scale_csf`` (the container object: either
++    expanded into those prepared views before a modular dispatch whose producers cannot
++    stage it, or handed to the staging producers and the monolithic launch as container
++    arguments) and the kernel arguments it hands to the launches; the resident bytes must
++    be on the launch device and the descriptor must be able to describe every expert,
++    because a container that does not match the weights would silently stage the wrong
++    scales rather than fail.
+     """
+     container = view.get("w_scale_csf")
+     if container is None:
+@@ -9194,11 +9196,44 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+         self._native_workspaces[key] = scratch
+         return scratch
+ 
+-    def _forward_native(self, inputs: List[torch.Tensor]) -> None:
++    def _packed_modular(self, x: torch.Tensor, ids: torch.Tensor) -> bool:
++        """Whether the native chain can stage this layer's container itself.
++
++        The two modular arms gained a producer-side staging of the packed expert
++        scales: the fused gate/up producer of the standard-grid FC1 kernel and the
++        down producer of the standard-grid FC2 kernel decode the current tile's
++        scales straight into the swizzled stage their scale TMA used to fill, so a
++        launch with one of those tile pairs needs no whole-layer expansion first.
++        The swap-AB decode arms address weight scales with plain cp.async point
++        copies -- no scale TMA, no per-stage producer to decode in -- so an
++        expansion into prepared bytes still fronts them, exactly as before. The
++        tile pair is the same one the workspace below caches for the launch, and
++        the container's format/order pairing was verified on the host when the
++        layer packed (``dispatch_check``), so this is host shape arithmetic only.
++        """
++        if not self.config.activation.is_gated:
++            return False
++        _, _, _, fc1_tile, fc2_tile, _ = self._native_workspace(x, ids)
++        return not (
++            self._fc1_module.is_swapab(fc1_tile)
++            or self._fc2_module.is_swapab(fc2_tile)
++        )
++
++    def _forward_native(
++        self, inputs: List[torch.Tensor], csf: Optional[Any] = None
++    ) -> None:
+         out, x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2 = inputs
+         with torch.cuda.device(x.device):
+             workspace, q, sf, fc1_tile, fc2_tile, work = self._native_workspace(x, ids)
+             enable_pdl = self.config.execution.enable_pdl is not False
++            # The container rides as keyword-only additions to the donor's entry
++            # points, exactly as it does on the monolithic launch; without one the
++            # operators read ``s1``/``s2`` as prepared bytes.
++            packed = (
++                {}
++                if csf is None
++                else dict(zip(("csf", "blob", "desc"), csf.arguments()))
++            )
+             out.zero_()
+             offsets, token_map, route_weights, q, sf = (
+                 self._fc1_module.cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
+@@ -9216,6 +9251,7 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+                     out_q=q,
+                     out_sf=sf,
+                     **_sm12x_nvfp4_activation_kwargs(self.config.activation),
++                    **packed,
+                 )
+             )
+             work_args = {}
+@@ -9246,6 +9282,7 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+                 enable_pdl=enable_pdl,
+                 out=out,
+                 **work_args,
++                **packed,
+             )
+ 
+     def _activation_global_scale(
+@@ -9338,16 +9375,22 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+         out, x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2 = inputs
+         csf = inputs.csf if isinstance(inputs, _SM12xNvfp4Bf16Inputs) else None
+         if self._use_native(x, ids):
+-            if csf is not None:
+-                # The stock modular operators take prepared scale tensors, so rewrite
+-                # the container into the canonical views this launch was given right
+-                # before enqueueing them.  The rewrite is bounded by the scratch's own
+-                # workspace (the scan, table-output, gathered-literal and escape planes
+-                # carved from it once), so the launch path asks the caching allocator for
+-                # nothing and reads nothing back from the host: the same enqueue is legal
+-                # eagerly, under capture and on replay.
++            packed = csf is not None and self._packed_modular(x, ids)
++            if csf is not None and not packed:
++                # A modular dispatch the staging does not cover (a swap-AB tile on
++                # either arm): the stock modular operators take prepared scale
++                # tensors, so rewrite the container into the canonical views this
++                # launch was given right before enqueueing them. The rewrite is
++                # bounded by the scratch's own workspace (the scan, table-output,
++                # gathered-literal and escape planes carved from it once), so the
++                # launch path asks the caching allocator for nothing and reads
++                # nothing back from the host: the same enqueue is legal eagerly,
++                # under capture and on replay. A covered dispatch skips this: its
++                # producers decode the tile they are about to read, and the shared
++                # scratch keeps the bytes of whichever layer expanded last -- stale
++                # to nobody, because no kernel of this launch reads it.
+                 csf.expand(s1, s2)
+-            self._forward_native(inputs)
++            self._forward_native(inputs, csf=csf if packed else None)
+         else:
+             workspace = self._workspace(x.shape[0], x.shape[1])
+             # The donor's positional order is the launch tensors and the workspace; the
+-- 
+2.56.1
+
+From 11edf86706bcffe9923abc8414993d23d5c4885a Mon Sep 17 00:00:00 2001
+From: Penny <Pennyroyal@agentmail.to>
+Date: Sat, 5 Dec 2026 10:11:12 -0500
+Subject: [PATCH] Accept stand-in expert-scale bindings for a fully packed
+ SM12x launch
+
+The packed-scale staging reads a layer's expert block scales out of the
+container, and a matrix the packer flagged raw out of its own bytes inside
+that container, so on a launch whose mask decodes every projection in the
+order the container stored them, nothing reads the layer's prepared scale
+tensor any more. The serving integration kept handing it one anyway -- the
+shared canonical scale scratch, which is the 150 MiB of prepared bytes the
+container exists to release -- because the view validation, the launch
+bindings and the scale TMA descriptor all still demanded the full slab. That
+is why the scratch had to outlive the load.
+
+A covering launch may now be handed a 16-byte stand-in in place of either
+prepared scale tensor, which is what a layer that gave its scale parameters up
+publishes. Which launches may do that is proved, not guessed: the mask's bits
+say which *projections* decode, never whether the order a projection decodes
+is the order its matrices were *stored* in, and ``_build`` reads a matrix this
+launch does not decode out of the prepared slab -- so mask 7 against a
+tile-ordered container (config 28's bytes) would read straight past a
+placeholder. The nibbles that answer the question live behind the descriptor,
+on the device, so the caller carries the answer:
+
+* ``run_moe_w4a4`` gains ``csf_verified``, the mask the caller checked the
+  container's stored orders against. A stand-in is accepted only when that
+  names this launch's mask and the mask covers every projection; every other
+  call -- ``csf=0``, every partial mask, every unlicensed call -- keeps the
+  donor's exact-shape rule and its full-slab fallback. The two scale arguments
+  are bound dynamically only under that flag, and the flag joins the compile
+  key, so a kernel whose scale lengths are baked in is never handed 16 bytes.
+* the two modular arms bind their ``b_scale`` argument flat when a container
+  is present instead of reshaping it to the slab's element count, and their
+  entry validators accept a 16-byte, 16-aligned stand-in in place of the
+  canonical 5D/3D shape check. They need no proof of their own: both staging
+  producers decode either stored order at runtime and issue no scale TMA.
+* those producers build no scale TMA descriptor at all when compiled
+  container-bound: they were the only readers of the prepared slab, the
+  packed dispatch issues no scale TMA, and a descriptor over a layout that is
+  not resident is a fake full-scale allocation wearing an ABI. The partition
+  helpers return nothing for the scale pair on that compilation, exactly as
+  the gather arm already returns nothing for the A pair;
+* ``SM12xNvfp4Runner`` answers the load-time version of its own per-launch
+  ``_packed_modular`` question -- ``_packed_modular_always(hidden_size)`` --
+  so a packed layer can find out before giving up the scratch whether any
+  modular dispatch this process can reach lands on a producer that reads
+  expanded scales. Under the default policy it cannot: ``_use_native`` sends
+  a swap-AB FC1 tile to the monolithic kernel, and a standard-grid FC1 forces
+  a standard-grid FC2 at every token count and SM count, because FC2's
+  swap-AB bounds are strictly easier to satisfy -- and with at least as many
+  down-projection blocks as gate/up blocks its grid cannot be the smaller
+  one, so if it meets the small-grid bound the gate/up grid meets it too and
+  FC1 goes swap-AB first. A forced native chain (explicit PDL, SiTU, clamped
+  SwiGLU) does answer yes, and keeps the expansion and the scratch as before.
+* ``_sm12x_csf_container`` still accepts the established three-item carrier
+  -- mask, blob, descriptor -- because that is what every packed layer that
+  keeps its prepared slab, and every carrier written before this existed,
+  supplies; it takes an optional fourth item as the licence and refuses one
+  whose proof names another mask than it launches, so the fact is checked
+  where the container is in hand rather than first at the launch, and adding
+  the licence costs an existing integration nothing.
+
+Routing, weight traffic, the staged scale bytes, the barriers and every stock
+launch are untouched: an uncompressed layer, a partially packed launch and an
+expanded modular dispatch all still read the prepared bytes they always read.
+---
+ .../kernel_moe_fp4_fc1_act_q1.py              | 70 ++++++++-----
+ .../kernel_moe_fp4_fc2_finalize.py            | 55 +++++++----
+ .../blackwell_sm12x/moe_fp4_fc1_act_q1.py     | 17 +++-
+ .../blackwell_sm12x/moe_fp4_fc2_finalize.py   | 15 ++-
+ .../blackwell_sm12x/moe_nvfp4_w4a4.py         | 85 +++++++++++++---
+ flashinfer/fused_moe/runners.py               | 97 ++++++++++++++++---
+ 6 files changed, 268 insertions(+), 71 deletions(-)
+
+diff --git a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py
+index 489c5b06..15ea2399 100644
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py
+@@ -400,6 +400,7 @@ def make_b_sfb_gate_partitions(
+     tile_mnk,
+     tile,
+     n_gate_off,
++    packed=False,
+ ):
+     cta_layout = cute.make_layout(1)
+     gB_nkl = cute.local_tile(
+@@ -410,14 +411,6 @@ def make_b_sfb_gate_partitions(
+         cute.slice_(tile_mnk, (0, None, None)),
+         (None, None, None),
+     )
+-    gSFB_nkl = cute.local_tile(
+-        tma_tensor_sfb, (tile_mnk[1], cute.size(sSFB, mode=[1])), (None, None, None)
+-    )
+-    gSFG_nkl = cute.local_tile(
+-        cute.domain_offset((n_gate_off, 0, 0), tma_tensor_sfb),
+-        (tile_mnk[1], cute.size(sSFG, mode=[1])),
+-        (None, None, None),
+-    )
+     tBsB, tBgB = cpasync.tma_partition(
+         tma_atom_b,
+         cutlass.Int32(0),
+@@ -432,6 +425,18 @@ def make_b_sfb_gate_partitions(
+         cute.group_modes(sG, 0, 2),
+         cute.group_modes(gG_nkl, 0, 2),
+     )
++    if cutlass.const_expr(packed):
++        # The producer decodes both scale tiles itself: a container-bound launch builds no
++        # scale TMA at all, so there is nothing here to partition (see ``__call__``).
++        return tBsB, tBgB, tGsG, tGgG, None, None, None, None
++    gSFB_nkl = cute.local_tile(
++        tma_tensor_sfb, (tile_mnk[1], cute.size(sSFB, mode=[1])), (None, None, None)
++    )
++    gSFG_nkl = cute.local_tile(
++        cute.domain_offset((n_gate_off, 0, 0), tma_tensor_sfb),
++        (tile_mnk[1], cute.size(sSFG, mode=[1])),
++        (None, None, None),
++    )
+     tBsSFB, tBgSFB = cpasync.tma_partition(
+         tma_atom_sfb,
+         cutlass.Int32(0),
+@@ -869,10 +874,16 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+                 cute.recast_ptr(gSFA_u8.iterator, dtype=cfg.load_sf.sf_dtype),
+                 cfg.load_sf.deduce_sfa_layout(m_padded_sf, K, 1),
+             )
+-        gSFB = cute.make_tensor(
+-            cute.recast_ptr(gSFB_u8.iterator, dtype=cfg.load_sf.sf_dtype),
+-            cfg.load_sf.deduce_sfb_layout(N2, K, E),
+-        )
++        gSFB = None
++        if cutlass.const_expr(not self.packed):
++            # Only the scale TMA reads the prepared slab, and a container-bound launch
++            # issues no scale TMA at all: its producer decodes into the stage the TMA used
++            # to fill.  The descriptor would need the whole slab's layout, which is what a
++            # packed layer gave up, so neither the tensor nor the atom is built.
++            gSFB = cute.make_tensor(
++                cute.recast_ptr(gSFB_u8.iterator, dtype=cfg.load_sf.sf_dtype),
++                cfg.load_sf.deduce_sfb_layout(N2, K, E),
++            )
+         a_layout = utils.LayoutEnum.from_tensor(t_a)
+         b_layout = utils.LayoutEnum.from_tensor(t_b)
+         a_smem = cfg.load_ab.make_smem_layout_a()
+@@ -922,14 +933,17 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+         tma_atom_b, tma_tensor_b = cpasync.make_tiled_tma_atom(
+             cpasync.CopyBulkTensorTileG2SOp(), t_b, b_stage, (bn, bk), num_multicast=1
+         )
+-        tma_atom_sfb, tma_tensor_sfb = cpasync.make_tiled_tma_atom(
+-            cpasync.CopyBulkTensorTileG2SOp(),
+-            gSFB,
+-            sfb_stage,
+-            cfg.load_sf.sfb_tiler(cfg.TILE),
+-            num_multicast=1,
+-            internal_type=cfg.I16,
+-        )
++        if cutlass.const_expr(self.packed):
++            tma_atom_sfb, tma_tensor_sfb = None, None
++        else:
++            tma_atom_sfb, tma_tensor_sfb = cpasync.make_tiled_tma_atom(
++                cpasync.CopyBulkTensorTileG2SOp(),
++                gSFB,
++                sfb_stage,
++                cfg.load_sf.sfb_tiler(cfg.TILE),
++                num_multicast=1,
++                internal_type=cfg.I16,
++            )
+         self.a_sfa_bytes = cute.size_in_bytes(
+             cfg.load_ab.a_dtype, a_stage
+         ) + cute.size_in_bytes(cfg.load_sf.sf_dtype, sfa_stage)
+@@ -1328,6 +1342,7 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
+                                 cfg.TILE,
+                                 tile,
+                                 N,
++                                self.packed,
+                             )
+                         )
+                         if cutlass.const_expr(self.packed):
+@@ -2768,10 +2783,17 @@ def make_args(
+ ):
+     assert (worklist is None) == (workcount is None)
+     assert (blob is None) == (desc is None)
+-    b_scale = b_scale.view(torch.uint8).view(
+-        int(b_q.shape[0]) * align(int(b_q.shape[1]), 128),
+-        ceil_div(int(b_q.shape[2]) * 2, 16),
+-    )
++    if blob is None:
++        b_scale = b_scale.view(torch.uint8).view(
++            int(b_q.shape[0]) * align(int(b_q.shape[1]), 128),
++            ceil_div(int(b_q.shape[2]) * 2, 16),
++        )
++    else:
++        # Container-bound: the producer decodes the expert scales, so this binding is the
++        # stand-in a packed layer publishes.  Bind it as it comes -- the kernel takes only
++        # its address, and deduces its own scale layout from the weights -- which is what
++        # lets the layer keep 16 bytes instead of the whole prepared slab.
++        b_scale = b_scale.view(torch.uint8).reshape(-1)
+     sf = lambda tensor: from_dlpack(
+         tensor.contiguous(), assumed_align=16
+     ).mark_layout_dynamic()
+diff --git a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py
+index 3c096c29..b0dd0670 100644
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py
+@@ -168,14 +168,12 @@ def make_b_sfb_partitions(
+     sSFB,
+     tile_mnk,
+     sfb_tile_n,
++    packed=False,
+ ):
+     cta_layout = cute.make_layout(1)
+     gB_nkl = cute.local_tile(
+         tma_tensor_b, cute.slice_(tile_mnk, (0, None, None)), (None, None, None)
+     )
+-    gSFB_nkl = cute.local_tile(
+-        tma_tensor_sfb, (sfb_tile_n, cute.size(sSFB, mode=[1])), (None, None, None)
+-    )
+     tBsB, tBgB = cpasync.tma_partition(
+         tma_atom_b,
+         cutlass.Int32(0),
+@@ -183,6 +181,13 @@ def make_b_sfb_partitions(
+         cute.group_modes(sB, 0, 2),
+         cute.group_modes(gB_nkl, 0, 2),
+     )
++    if cutlass.const_expr(packed):
++        # The down producer decodes the scale tile itself: a container-bound launch builds
++        # no scale TMA, so there is nothing here to partition (see ``__call__``).
++        return tBsB, tBgB, None, None
++    gSFB_nkl = cute.local_tile(
++        tma_tensor_sfb, (sfb_tile_n, cute.size(sSFB, mode=[1])), (None, None, None)
++    )
+     tBsSFB, tBgSFB = cpasync.tma_partition(
+         tma_atom_sfb,
+         cutlass.Int32(0),
+@@ -632,10 +637,15 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
+             cute.recast_ptr(gSFA_u8.iterator, dtype=cfg.load_sf.sf_dtype),
+             cfg.load_sf.deduce_sfa_layout(m_padded_sf, K, 1),
+         )
+-        gSFB = cute.make_tensor(
+-            cute.recast_ptr(gSFB_u8.iterator, dtype=cfg.load_sf.sf_dtype),
+-            cfg.load_sf.deduce_sfb_layout(N, K, E),
+-        )
++        gSFB = None
++        if cutlass.const_expr(not self.packed):
++            # As on the FC1 arm: the scale TMA is the only reader of the prepared slab, a
++            # container-bound launch issues no scale TMA, and the descriptor would need the
++            # slab's layout -- the bytes a packed layer gave up -- so nothing is built.
++            gSFB = cute.make_tensor(
++                cute.recast_ptr(gSFB_u8.iterator, dtype=cfg.load_sf.sf_dtype),
++                cfg.load_sf.deduce_sfb_layout(N, K, E),
++            )
+         a_layout = utils.LayoutEnum.from_tensor(t_a)
+         b_layout = utils.LayoutEnum.from_tensor(t_b)
+         a_smem = cfg.load_ab.make_smem_layout_a()
+@@ -664,14 +674,17 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
+         tma_atom_b, tma_tensor_b = cpasync.make_tiled_tma_atom(
+             cpasync.CopyBulkTensorTileG2SOp(), t_b, b_stage, (bn, bk), num_multicast=1
+         )
+-        tma_atom_sfb, tma_tensor_sfb = cpasync.make_tiled_tma_atom(
+-            cpasync.CopyBulkTensorTileG2SOp(),
+-            gSFB,
+-            sfb_stage,
+-            cfg.load_sf.sfb_tiler(cfg.TILE),
+-            num_multicast=1,
+-            internal_type=cfg.I16,
+-        )
++        if cutlass.const_expr(self.packed):
++            tma_atom_sfb, tma_tensor_sfb = None, None
++        else:
++            tma_atom_sfb, tma_tensor_sfb = cpasync.make_tiled_tma_atom(
++                cpasync.CopyBulkTensorTileG2SOp(),
++                gSFB,
++                sfb_stage,
++                cfg.load_sf.sfb_tiler(cfg.TILE),
++                num_multicast=1,
++                internal_type=cfg.I16,
++            )
+         self.a_sfa_bytes = cute.size_in_bytes(
+             cfg.load_ab.a_dtype, a_stage
+         ) + cute.size_in_bytes(cfg.load_sf.sf_dtype, sfa_stage)
+@@ -948,6 +961,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
+                         sSFB,
+                         cfg.TILE,
+                         sfb_tile_n,
++                        self.packed,
+                     )
+                     if cutlass.const_expr(self.packed):
+                         wstage, wphase = copy_b_sfb_csf(
+@@ -1340,9 +1354,14 @@ def make_args(
+         )
+     )
+     assert (worklist is None) == (workcount is None)
+-    b_scale = b_scale.view(torch.uint8).view(
+-        int(b_q.shape[0]) * int(b_q.shape[1]), ceil_div(int(b_q.shape[2]) * 2, 16)
+-    )
++    if blob is None:
++        b_scale = b_scale.view(torch.uint8).view(
++            int(b_q.shape[0]) * int(b_q.shape[1]), ceil_div(int(b_q.shape[2]) * 2, 16)
++        )
++    else:
++        # Container-bound: bind the prepared-scale stand-in as it comes (see the FC1 arm's
++        # make_args) instead of demanding the element count of a slab that is not there.
++        b_scale = b_scale.view(torch.uint8).reshape(-1)
+     args = (
+         from_dlpack(a_q).mark_layout_dynamic(),
+         from_dlpack(b_q).mark_layout_dynamic(),
+diff --git a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py
+index 18ec1231..60d33a84 100644
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py
+@@ -452,6 +452,7 @@ def _validate_inputs(
+     global_scale,
+     activation=ActivationType.Swiglu,
+     token_map=None,
++    packed=False,
+ ):
+     tensors = (
+         a_q,
+@@ -512,8 +513,19 @@ def _validate_inputs(
+     )
+     if tuple(a_scale.shape) != want_a_scale:
+         raise ValueError(f"a_scale shape must be {want_a_scale}")
+-    if tuple(b_scale.shape) not in want_b_scale:
+-        raise ValueError("b_scale must be a canonical 5D or 3D weight scale view")
++    if not packed:
++        if tuple(b_scale.shape) not in want_b_scale:
++            raise ValueError("b_scale must be a canonical 5D or 3D weight scale view")
++    elif b_scale.numel() < 16 or b_scale.data_ptr() % 16:
++        # A container-bound launch decodes its expert scales in the producer, so the
++        # prepared-scale entry may be the 16-byte stand-in a packed layer publishes.  It
++        # is still bound into the kernel, which takes only its address (the scale layout
++        # is deduced from the weights, and no scale TMA is built), so the stand-in owes
++        # the binder the same 16-byte alignment a real slab does.
++        raise ValueError(
++            "a packed FC1 launch needs a prepared-scale stand-in of at least 16 bytes, "
++            f"16-byte aligned; got {tuple(b_scale.shape)} at 0x{b_scale.data_ptr():x}"
++        )
+     if token_map is not None:
+         if n2 % (64 if activation is ActivationType.Relu2 else 256):
+             raise ValueError(
+@@ -621,6 +633,7 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
+         global_scale,
+         activation,
+         token_map,
++        packed=bool(csf),
+     )
+     with torch.cuda.device(a_q.device):
+         swiglu_limit = _normalize_swiglu_limit(activation, swiglu_limit)
+diff --git a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py
+index 3de52c82..44e2dcc8 100644
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py
+@@ -222,6 +222,7 @@ def _validate_inputs(
+     weight_global_scale,
+     input_global_scale,
+     num_tokens,
++    packed=False,
+ ):
+     tensors = (
+         a_q,
+@@ -276,8 +277,17 @@ def _validate_inputs(
+     want_b_scale = ((e, ceil_div(n, 128), ceil_div(cols, 4), 32, 16), (e, n, cols))
+     if tuple(a_scale.shape) != want_a_scale:
+         raise ValueError(f"a_scale shape must be {want_a_scale}")
+-    if tuple(b_scale.shape) not in want_b_scale:
+-        raise ValueError("b_scale must be a canonical 5D or 3D weight scale view")
++    if not packed:
++        if tuple(b_scale.shape) not in want_b_scale:
++            raise ValueError("b_scale must be a canonical 5D or 3D weight scale view")
++    elif b_scale.numel() < 16 or b_scale.data_ptr() % 16:
++        # The packed down producer decodes its expert scales, so the prepared-scale entry
++        # may be the 16-byte stand-in a packed layer publishes (see the FC1 arm's copy of
++        # this rule, which the packaged entry points share).
++        raise ValueError(
++            "a packed FC2 launch needs a prepared-scale stand-in of at least 16 bytes, "
++            f"16-byte aligned; got {tuple(b_scale.shape)} at 0x{b_scale.data_ptr():x}"
++        )
+ 
+ 
+ def cute_dsl_sm12x_fc2_finalize_nvfp4(
+@@ -315,6 +325,7 @@ def cute_dsl_sm12x_fc2_finalize_nvfp4(
+         weight_global_scale,
+         input_global_scale,
+         num_tokens,
++        packed=bool(csf),
+     )
+     with torch.cuda.device(a_q.device):
+         n, k = int(b_q.shape[1]), int(b_q.shape[2]) * 2
+diff --git a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py
+index 7985cff2..8bfea879 100644
+--- a/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py
++++ b/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py
+@@ -285,6 +285,27 @@ def _cp8seg(cp_atom, mSFB, sfb_w, sb, dstw):
+     )
+ 
+ 
++def _csf_covers_scales(csf):
++    """Whether one launch mask enables a staging bit for every projection.
++
++    A matrix the packer flagged raw comes from its own bytes inside the container, so the
++    only reason this mask has anything to do with the prepared scale slab is an *encoded*
++    matrix whose stored order this launch does not decode: ``_build`` computes ``skpa``/
++    ``skpb`` from the descriptor's format nibble ANDed with the bit for the order it decodes,
++    and a row that fails that test falls back to the donor's cp.async out of the prepared
++    slab. So the bits say which *projections* decode, never whether the order a projection
++    decodes is the order its matrices were *stored* in -- and a mask that misses the pairing
++    reads the slab even though every bit is set (mask 7 against a tile-ordered container is
++    the example). Only the loader that packed the bytes can know the pairing, which is why
++    ``run_moe_w4a4`` takes that answer as ``csf_verified`` rather than guessing it here.
++    """
++    return int(
++        bool(csf & ((1 << CSF_GATE) | (1 << CSF_GATE_TILE)))
++        and bool(csf & ((1 << CSF_UP) | (1 << CSF_UP_TILE)))
++        and bool(csf & (1 << CSF_DOWN))
++    )
++
++
+ def _csf_raw(flags):
+     """1 when the matrix is stored raw (format word FMT_RAW, i.e. zero), 0 when encoded.
+ 
+@@ -1886,16 +1907,19 @@ def _check_shape(H: int, I: int, N13: int) -> None:
+         )
+ 
+ 
+-def _entry(T, H, I, N13, E, TOPK, dev, csf=0, dbg=0, parts=3):
++def _entry(T, H, I, N13, E, TOPK, dev, csf=0, dbg=0, parts=3, standin=0):
+     """Compile plan for one (device, geometry, format, parts, capture) tuple.
+ 
+     The key carries the scale *format* and which multiplies are launched, never
+     the number of layers, how many experts share one container or how big that
+     container is: every layer of a model and every expert of a layer share one
+-    compilation of the same (geometry, tactic, format) kernel.
++    compilation of the same (geometry, tactic, format) kernel.  It carries the
++    stand-in flag too, because that flag decides whether the two prepared-scale
++    arguments are bound with a static length or a dynamic one -- a kernel compiled
++    against a slab's baked-in length must not be handed a 16-byte stand-in.
+     """
+     _check_shape(H, I, N13)
+-    key = (dev, T, H, I, N13, E, TOPK, csf, dbg, parts)
++    key = (dev, T, H, I, N13, E, TOPK, csf, dbg, parts, bool(standin))
+     entry = _COMPILED.get(key)
+     if entry is None:
+         swiglu = N13 == 2 * I
+@@ -2081,6 +2105,7 @@ def run_moe_w4a4(
+     csf: int = 0,
+     blob: Optional[torch.Tensor] = None,
+     desc: Optional[torch.Tensor] = None,
++    csf_verified: int = 0,
+     capture: Optional[torch.Tensor] = None,
+     parts: int = 7,
+ ) -> torch.Tensor:
+@@ -2107,7 +2132,9 @@ def run_moe_w4a4(
+         topk_weights: FP32 ``[T, TOPK]`` router weights.
+         w13: uint8 ``[E, N13, H/2]``; ``N13 == 2*I`` is SwiGLU with gate rows
+             first, ``N13 == I`` is ReLU2.
+-        w13_sf: E4M3 ``[E, pad128(N13), pad4(H/16)]`` 128x4-swizzled scales.
++        w13_sf: E4M3 ``[E, pad128(N13), pad4(H/16)]`` 128x4-swizzled scales.  For a mask
++            that decodes every projection this may be a 16-byte stand-in instead, which is
++            all a packed layer still publishes (see ``_csf_covers_scales``).
+         w13_gs: FP32 ``[E]`` global scales.
+         w2, w2_sf, w2_gs: the same for the ``[E, H, I/2]`` down projection.
+         a13_gs: FP32 one-element activation global scale of the GEMM1 input
+@@ -2121,7 +2148,10 @@ def run_moe_w4a4(
+     expert-scale staging mask (1 gate, 2 up and 4 down decode a physically ordered
+     container, 8 gate and 16 up a tile-ordered one; 0 keeps the donor's cp.async
+     staging everywhere), ``blob`` and ``desc`` are the container and its descriptor
+-    table, ``capture`` asks for the ``dbg`` staged-byte dump (see ``capture_plan``)
++    table, ``csf_verified`` is the mask the caller checked the container's stored orders
++    against and the only thing that lets ``w13_sf``/``w2_sf`` be stand-ins (it must equal
++    ``csf`` and cover every projection; 0, the default, demands the prepared slabs),
++    ``capture`` asks for the ``dbg`` staged-byte dump (see ``capture_plan``)
+     and ``parts`` selects which multiplies launch (bit 0 GEMM1, bit 1 GEMM2, bit 2
+     routing and activation quantization; 7 is the donor's sequence).
+ 
+@@ -2141,10 +2171,37 @@ def run_moe_w4a4(
+     TOPK = topk_ids.shape[1]
+     dev = hidden_states.device
+     pad = lambda n, m: (n + m - 1) // m * m  # noqa: E731
+-    if tuple(w13_sf.shape) != (E, pad(N13, 128), pad(H // 16, 4)) or tuple(
+-        w2_sf.shape
+-    ) != (E, pad(H, 128), pad(I // 16, 4)):
+-        raise ValueError("w13_sf / w2_sf must be [E, pad128(rows), pad4(K/16)].")
++    # A 16-byte stand-in for a prepared scale slab is legal only on a path that can never
++    # read it -- every projection decodes *and* the caller checked the container's stored
++    # orders against that same mask -- because an order-incompatible mask falls through to
++    # the donor's cp.async out of those bytes. ``csf_verified`` is the mask the caller
++    # proved, not a re-derivation: the nibbles that would answer it live behind the
++    # descriptor on the device, and reading them back per launch is the thing this avoids.
++    # Zero (every stock and every partial-mask call) keeps the donor's exact-shape rule.
++    wants = (
++        (E, pad(N13, 128), pad(H // 16, 4)),
++        (E, pad(H, 128), pad(I // 16, 4)),
++    )
++    standin = bool(csf_verified)
++    if standin and (csf_verified != csf or not _csf_covers_scales(csf)):
++        raise ValueError(
++            f"csf_verified={csf_verified} proves the stored orders of another mask than "
++            f"csf={csf}, or of a mask that leaves a projection to the donor's cp.async "
++            "staging: either way an encoded matrix would be read out of the prepared slab, "
++            f"so a {tuple(w13_sf.shape)} stand-in is not enough. Hand this launch its "
++            "prepared scale tensors."
++        )
++    for sf, want in zip((w13_sf, w2_sf), wants):
++        if tuple(sf.shape) == want:
++            continue
++        if (
++            not standin
++            or not sf.is_contiguous()
++            or sf.numel() < 16
++            or sf.numel() % 4
++            or sf.data_ptr() % 16
++        ):
++            raise ValueError("w13_sf / w2_sf must be [E, pad128(rows), pad4(K/16)].")
+     # The staged-byte dump is the caller's ask, read out of the caller's argument before
+     # anything stands in for it: a launch that did not ask for it compiles the donor's
+     # no-dump kernel, and one that did gets its own buffer rather than a placeholder.
+@@ -2175,7 +2232,7 @@ def run_moe_w4a4(
+                 f"{desc.dtype}"
+             )
+     blob, desc, capture = donor_controls(dev, E, blob, desc, capture)
+-    entry = _entry(T, H, I, N13, E, TOPK, dev, csf, dbg, parts)
++    entry = _entry(T, H, I, N13, E, TOPK, dev, csf, dbg, parts, standin)
+     prog, shapes, compiled, dbg_bytes = entry
+     if compiled is None and torch.cuda.is_current_stream_capturing():
+         raise RuntimeError(
+@@ -2232,8 +2289,14 @@ def run_moe_w4a4(
+         # have to join the key (one compilation per layer's literal count, which is
+         # what the key is supposed to avoid) or silently misbind the next
+         # checkpoint.  All three are 1-D contiguous, as the marker requires.
++        # A stand-in binding adds the two scale arguments: a layer that released its
++        # prepared slab hands 16 bytes and one that kept it hands the slab, so neither
++        # length may be baked in (the kernel takes only the address).  Under every other
++        # call the donor's static bindings stay exactly as they were.
+         tail = len(args) - 4  # the four added tensors, in prog's order
+         dynamic = (tail, tail + 1, tail + 3)  # blob bytes, blob words, capture
++        if standin:
++            dynamic += (4, 7)  # w13_sf, w2_sf
+         fake = []
+         for i, t in enumerate(args):
+             d = from_dlpack(t, assumed_align=16, enable_tvm_ffi=True)
+@@ -2241,7 +2304,7 @@ def run_moe_w4a4(
+             # in the int32 alias; ask for 16 words and the real DLPack binder rejects
+             # the 16-byte dummy the raw control passes (check_binder in test_codec.py
+             # binds that very tensor)
+-            div = 4 if i == tail + 1 else 16
++            div = 4 if i in dynamic and i in (tail + 1, 4, 7) else 16
+             fake.append(
+                 d.mark_compact_shape_dynamic(0, divisibility=div) if i in dynamic else d
+             )
+diff --git a/flashinfer/fused_moe/runners.py b/flashinfer/fused_moe/runners.py
+index fb154a04..56875cbe 100644
+--- a/flashinfer/fused_moe/runners.py
++++ b/flashinfer/fused_moe/runners.py
+@@ -8766,26 +8766,40 @@ def _sm12x_csf_container(
+     layer that packed its scales adds ``w_scale_csf`` (the container object: either
+     expanded into those prepared views before a modular dispatch whose producers cannot
+     stage it, or handed to the staging producers and the monolithic launch as container
+-    arguments) and the kernel arguments it hands to the launches; the resident bytes must
+-    be on the launch device and the descriptor must be able to describe every expert,
+-    because a container that does not match the weights would silently stage the wrong
+-    scales rather than fail.
++    arguments). The established three-item carrier -- mask, blob, descriptor -- is the
++    full-slab protocol and stays valid as it was: it carries no proof, so it is handed no
++    stand-in. A carrier that has given its prepared slab up attaches a fourth item, the
++    mask it proved its stored orders against, and only that launch may bind the stand-ins
++    (see ``_canonical_weights`` and ``run_moe_w4a4``). The proof travels with the
++    descriptor rather than being re-derived here because the format nibbles that would
++    answer it live behind the descriptor on the device. The resident bytes must be on the
++    launch device and the descriptor must be able to describe every expert, because a
++    container that does not match the weights would silently stage the wrong scales rather
++    than fail.
+     """
+     container = view.get("w_scale_csf")
+     if container is None:
+         return None
+     arguments = container.arguments()
+-    if len(arguments) != 3 or len(arguments[1:]) != 2:
++    if len(arguments) not in (3, 4) or len(arguments[1:3]) != 2:
+         raise ValueError(
+-            f"{runner}: a packed scale container must supply its mask, blob and "
+-            f"descriptor, got {len(arguments)} arguments."
++            f"{runner}: a packed scale container supplies its mask, blob and descriptor, "
++            f"plus a verified mask where it holds no prepared slab, got {len(arguments)} "
++            "arguments."
+         )
+-    mask, blob, desc = arguments
++    mask, blob, desc = arguments[:3]
++    verified = arguments[3] if len(arguments) == 4 else 0
+     experts = view["w1"].shape[0]
+     if not mask:
+         raise ValueError(
+             f"{runner}: {type(container).__name__} carries a zero format mask."
+         )
++    if verified and int(verified) != int(mask):
++        raise ValueError(
++            f"{runner}: {type(container).__name__} proves the stored orders of mask "
++            f"{verified} but launches mask {mask}, so an encoded matrix could only be read "
++            "out of the prepared slab this layer does not hold."
++        )
+     for name, tensor in (("blob", blob), ("descriptor", desc)):
+         if tensor.device != device or not tensor.is_contiguous():
+             raise ValueError(
+@@ -8830,6 +8844,9 @@ class SM12xNvfp4Bf16Runner(MoERunner):
+         ReLU2,
+     )
+     supports_expert_parallelism = False
++    # Whether this backend can stage expert scales out of a packed container, which is
++    # what lets a weight view name a stand-in instead of the prepared scale slab.
++    _packed_scale_views = False
+ 
+     def __init__(self, config: MoEConfig, device: torch.device):
+         super().__init__()
+@@ -8942,21 +8959,33 @@ class SM12xNvfp4Bf16Runner(MoERunner):
+                     f"{tensor.dtype} {tuple(tensor.shape)}."
+                 )
+         # The cuTile view stores 128x4-swizzled scales as [E, rows/128, K/64, 32, 16];
+-        # the kernel reads the same bytes as [E, pad128(rows), pad4(K/16)].
++        # the kernel reads the same bytes as [E, pad128(rows), pad4(K/16)].  A layer that
++        # packed its scales publishes ``w_scale_csf`` and gives up those bytes: its
++        # launches stage the scales from the container, so the two scale entries are a
++        # stand-in of 16 bytes -- the alignment and word count the launch bindings promise
++        # -- and nothing reads a value out of them.  A view with the full prepared slab
++        # still binds as before, which is what an expanded dispatch reads.
++        packed = self._packed_scale_views and view.get("w_scale_csf") is not None
+         scales = []
+         for key, tensor, rows, k in (
+             ("w1_scale", s1, w1_rows, hidden_size),
+             ("w2_scale", s2, hidden_size, inter),
+         ):
+             shape = (experts, pad(rows, 128), pad(k // 16, 4))
+-            if tensor.dtype is not torch.float8_e4m3fn or tensor.numel() != (
+-                shape[0] * shape[1] * shape[2]
++            stand_in = (
++                packed
++                and tensor.numel() != shape[0] * shape[1] * shape[2]
++                and tensor.numel() >= 16
++                and tensor.data_ptr() % 16 == 0
++            )
++            if tensor.dtype is not torch.float8_e4m3fn or not (
++                stand_in or tensor.numel() == shape[0] * shape[1] * shape[2]
+             ):
+                 raise ValueError(
+                     f"{self.backend_key}: {key} must hold 128x4-swizzled E4M3 "
+                     f"scales for {shape}, got {tensor.dtype} {tuple(tensor.shape)}."
+                 )
+-            scales.append(tensor.view(shape))
++            scales.append(tensor if stand_in else tensor.view(shape))
+         for tensor in (w1, w2, g1, g2, *scales):
+             if tensor.device != self.device or not tensor.is_contiguous():
+                 raise ValueError(
+@@ -9045,6 +9074,7 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+     weight_view_keys = (backend_key, "cutile_nvfp4")
+     supported_quant_variants = ((QuantFormat.NVFP4, QuantFormat.NVFP4),)
+     supported_activation_classes = (SwiGLU, SiTU, ReLU2)
++    _packed_scale_views = True
+ 
+     def __init__(self, config: MoEConfig, device: torch.device):
+         super().__init__(config, device)
+@@ -9219,6 +9249,37 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+             or self._fc2_module.is_swapab(fc2_tile)
+         )
+ 
++    def _packed_modular_always(self, hidden_size: int) -> bool:
++        """Whether every modular dispatch this runner can reach stages its own scales.
++
++        ``_packed_modular`` answers that for one launch; this answers it at load time, of
++        every launch, so a packed layer can decide whether the canonical scale scratch it
++        was verified against has to outlive the load.  Two facts make the answer yes:
++
++        * nothing forces the chain.  ``_use_native`` returns the monolithic kernel whenever
++          the FC1 heuristic picks a swap-AB tile, so under the default policy a modular
++          dispatch always arrives with a standard-grid FC1;
++        * a standard-grid FC1 forces a standard-grid FC2, at any token count and any SM
++          count.  Both come from the same arithmetic in ``_moe_utils.heuristic``: an FC2
++          swap-AB pick needs either ``m_per_expert <= 16`` (and 16 <= 32, FC1's own swap-AB
++          bound) or fewer than ``num_sms / 2`` 32-row tiles and no more than ``num_sms``
++          8-row tiles -- and each arm's tile count is its expert's ``ceil(n / 128)`` N tiles
++          times a shared M-tile count, so with at least as many down-projection blocks as
++          gate/up blocks the FC2 grid cannot be the smaller one: if it satisfies that
++          small-grid bound, the gate/up grid satisfies it too, and FC1 goes swap-AB first.
++
++        A swap-AB FC1 tile is 64 wide besides, which ``packed_support`` refuses for the
++        same reason.  So an uncovered modular dispatch needs a forced chain --
++        ``_requires_native``: an explicit PDL request, SiTU, or a clamped SwiGLU -- and
++        that configuration keeps the whole-layer expansion exactly as before.
++        """
++        if self._requires_native() or not self.config.activation.is_gated:
++            return False
++        inter = self.config.experts.intermediate_size
++        if inter % 128:
++            return False
++        return round_up(hidden_size, 128) >= round_up(inter, 128)
++
+     def _forward_native(
+         self, inputs: List[torch.Tensor], csf: Optional[Any] = None
+     ) -> None:
+@@ -9228,7 +9289,10 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+             enable_pdl = self.config.execution.enable_pdl is not False
+             # The container rides as keyword-only additions to the donor's entry
+             # points, exactly as it does on the monolithic launch; without one the
+-            # operators read ``s1``/``s2`` as prepared bytes.
++            # operators read ``s1``/``s2`` as prepared bytes. The zip stops at three on
++            # purpose: both staging producers decode either stored order and build no
++            # scale TMA, so nothing on this arm can read a prepared-scale stand-in and the
++            # verified-mask proof the monolithic launch needs is not asked of them.
+             packed = (
+                 {}
+                 if csf is None
+@@ -9413,7 +9477,12 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+                 **(
+                     {}
+                     if csf is None
+-                    else dict(zip(("csf", "blob", "desc"), csf.arguments()))
++                    else dict(
++                        zip(
++                            ("csf", "blob", "desc", "csf_verified"),
++                            csf.arguments(),
++                        )
++                    )
+                 ),
+             )
+         return out[: getattr(inputs, "num_tokens", out.shape[0])]
+-- 
+2.56.1
+

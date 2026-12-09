@@ -5,8 +5,16 @@ SM120/SM121 (GeForce Blackwell), and the Flash-Next recipe selects it by name:
 ``configs/pennyroyal/serve-flash-next-frspec.sh`` passes
 ``--moe-runner-backend flashinfer_sm12x_nvfp4``, while
 ``--moe-runner-backend flashinfer_cutlass`` stays available for the matched
-same-version control.  Generic ``auto`` resolution is unchanged.  FlashInfer ships it as the
-``sm12x_nvfp4`` backend of its unified MoE API
+same-version control.  Generic ``auto`` resolution is unchanged.
+
+Two startup selectors reach this one runner, and they differ in exactly one
+representation: ``flashinfer_sm12x_nvfp4`` serves the donor's *prepared* FP8
+expert block scales, and ``flashinfer_sm12x_nvfp4_penny`` serves the same numbers
+from the lossless packed container (:mod:`.sm12x_csf`).  Both names land here --
+one class, one fused func, one FlashInfer key -- and packing is the only thing
+the Penny name does differently.
+
+FlashInfer ships it as the ``sm12x_nvfp4`` backend of its unified MoE API
 (:class:`flashinfer.fused_moe.SM12xNvfp4Config` plus
 ``fused_moe.runners.SM12xNvfp4Runner``); the trtllm-gen NVFP4 MoE kernels that
 every other Blackwell path uses are SM100-only and cannot run here.
@@ -46,6 +54,7 @@ every captured batch size before capturing it, which is what warms them.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -60,6 +69,11 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
     register_fused_func,
+)
+from sglang.srt.layers.moe.moe_runner.sm12x_csf import (
+    CSF_LAUNCH,
+    ScaleGeometry,
+    Sm12xCompressedScales,
 )
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
@@ -76,6 +90,8 @@ if TYPE_CHECKING:
 
 # FlashInfer's own key for this backend; also the weight-view key.
 BACKEND_KEY = "sm12x_nvfp4"
+
+logger = logging.getLogger(__name__)
 
 # The activations this runner can quantize: the kernel implements SwiGLU with
 # its default scalars (an optional finite limit selects the modular operators)
@@ -279,6 +295,11 @@ class Sm12xNvfp4Experts:
     pack: Any = field(default=None, repr=False)
     activation_pack: Any = field(default=None, repr=False)
     max_num_tokens: int = 0
+    # This layer's packed block scales, or None when it keeps the donor's prepared
+    # tensors.  When set, ``view["w1_scale"]``/``["w2_scale"]`` are the canonical
+    # regions of the process's shared scale scratch and the layer's registered
+    # ``w13_weight_scale``/``w2_weight_scale`` no longer hold them.
+    scales: Optional[Sm12xCompressedScales] = field(default=None, repr=False)
     _scales: tuple = field(default=(), repr=False)
     # Buckets a CUDA graph recorded: their scratch is referenced by replayed
     # launches and must outlive this process' eager traffic.
@@ -348,8 +369,14 @@ class Sm12xNvfp4Experts:
         hidden_size: int,
         intermediate_size: int,
         runner_config: MoeRunnerConfig,
-    ) -> None:
+        compress: bool = False,
+    ) -> Optional[str]:
         """Publish the donor's view onto the layer's own resident storage.
+
+        Returns the reason this layer could *not* be packed when ``compress`` was asked
+        for and the packer declined it, and None otherwise; a declined layer is left
+        exactly as the unmodified backend leaves it, so the answer is a line in the
+        startup log rather than a failed launch.
 
         ``SM12xNvfp4Config.prepare_weights`` is the only supported route to the
         layout this kernel reads: it takes the packed weights and *linear* E4M3
@@ -386,7 +413,7 @@ class Sm12xNvfp4Experts:
             source_format="modelopt",
             device=w13_weight.device,
         )
-        swizzled = {}
+        prepared = {}
         for name, param, key, rows, columns in (
             (
                 "w13_weight_scale",
@@ -412,13 +439,39 @@ class Sm12xNvfp4Experts:
                     f"{_pad(rows, 128) * _pad(columns // 16, 4)} and the loaded "
                     f"parameter holds {param.numel()}"
                 )
-            # Same bytes, the donor's own shape (its swizzled grid, or the linear
-            # one off-device); the runner re-views them for the MMA itself.
-            param.data.view(tensor.shape).copy_(tensor)
-            swizzled[key] = param.data.view(tensor.shape)
+            prepared[key] = tensor
         w13_weight.data.copy_(donor["w1"])
         w2_weight.data.copy_(donor["w2"])
 
+        declined = None
+        if compress:
+            declined = self._pack_scales(
+                prepared,
+                geometry=ScaleGeometry(
+                    experts=num_local_experts,
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                ),
+                device=w13_weight.device,
+            )
+        if self.scales is None:
+            # The incumbent path: write the donor's bytes back into the registered
+            # parameters and let the view alias that storage.
+            swizzled = {}
+            for key, tensor in prepared.items():
+                param = w13_weight_scale if key == "w1_scale" else w2_weight_scale
+                param.data.view(tensor.shape).copy_(tensor)
+                swizzled[key] = param.data.view(tensor.shape)
+        else:
+            # The packed layer publishes its scale view: either the process's canonical
+            # scale scratch, which the modular chain rewrites and reads, or the stand-in a
+            # load that needed the scratch only to verify the container gave back.  Either
+            # way the monolithic launch decodes from the container and never reads these
+            # bytes, and the layer itself holds nothing but the container.
+            swizzled = {
+                "w1_scale": self.scales.views[True],
+                "w2_scale": self.scales.views[False],
+            }
         if self._scales:
             resident_g1, resident_g2, resident_a1, resident_a2 = self._scales
         else:
@@ -446,16 +499,70 @@ class Sm12xNvfp4Experts:
             "w1_input_global_scale": resident_a1,
             "w2_input_global_scale": resident_a2,
         }
+        if self.scales is not None:
+            # What the packaged runner hands to the monolithic launch, and what the
+            # modular chain asks to rebuild the two scale views it was given.
+            view["w_scale_csf"] = self.scales
         if self.pack is None:
             self.pack = api["MoEWeightPack"]()
             self.view = view
             self.activation_pack = api["MoEActivationPack"]
         else:
             # Reload: keep one pack object and one view dict, so the runner, its
-            # captured workspaces and the pointers any graph recorded all stay.
+            # captured workspaces and the pointers any graph recorded all stay.  The
+            # scale views are the same scratch regions, and a re-packed layer updates
+            # them in place because they are derived from the same singleton.
             self.view.clear()
             self.view.update(view)
         self.pack.prepare_for(BACKEND_KEY, self.view)
+        return declined
+
+    def _pack_scales(
+        self, prepared: dict, *, geometry: ScaleGeometry, device: torch.device
+    ) -> Optional[str]:
+        """Compress this layer's prepared scales, or explain why it is not profitable.
+
+        The bytes are the donor's own swizzled result -- the same ones the incumbent
+        path would have copied into the registered parameters -- so the encode happens
+        once per layer, after the gate/up reorder, and the layer's prepared tensors can
+        be released as soon as it returns.  Nothing here aliases them: the container
+        owns its bytes.
+        """
+        if self.scales is not None:
+            return None  # a reload keeps the container it already published
+        w13_sf = prepared["w1_scale"].view(torch.uint8)
+        w2_sf = prepared["w2_scale"].view(torch.uint8)
+        scales = Sm12xCompressedScales.pack(
+            geom=geometry, w13_sf=w13_sf, w2_sf=w2_sf, device=device
+        )
+        if scales is None:
+            return (
+                "the container would not be smaller than the prepared scales, so the "
+                "layer keeps them registered"
+            )
+        reason = scales.dispatch_check(CSF_LAUNCH)
+        if reason is not None:
+            raise ValueError(
+                f"flashinfer_sm12x_nvfp4_penny cannot pack this layer: {reason}"
+            )
+        # Prove the container, while the bytes it was made from are still resident: a
+        # packed layer that did not round-trip here would otherwise serve a different
+        # model than the one that was loaded, silently.
+        scales.expand_into(verify_against=(w13_sf, w2_sf))
+        if not _scale_scratch_is_needed(self.runner, geometry):
+            # The covered route: the packed decode launch and both modular staging
+            # producers read the container, and no dispatch this runner can reach lands on
+            # an operator that reads expanded scales, so the byte-exact check above was the
+            # scratch's last reader.  Give it up: the layer publishes a 16-byte stand-in as
+            # its prepared views and the end of the weight load returns the whole
+            # allocation, before the KV pool is sized.
+            scales.release_scratch()
+        self.scales = scales
+        logger.info(
+            "flashinfer_sm12x_nvfp4_penny packed this layer's expert block scales: %s",
+            scales.report(),
+        )
+        return None
 
     def forward(
         self,
@@ -542,6 +649,25 @@ class Sm12xNvfp4Experts:
             return self.runner.forward(inputs, tactic=-1)
 
 
+def _scale_scratch_is_needed(runner, geometry: ScaleGeometry) -> bool:
+    """Whether a launch of ``runner`` could still ask a packed layer to expand its scales.
+
+    The packaged runner answers for its own dispatch policy -- a forced modular chain may
+    land on either swap-AB producer, and an FC1 tile the staging refuses may only be fed by
+    an expansion -- because the tile pair a forward uses is the runner's arithmetic, not this
+    file's.  A package that cannot answer keeps the scratch, which is what the mode did
+    before the question was asked: correct, resident, and one log line short of the release.
+    """
+    always = getattr(runner, "_packed_modular_always", None)
+    if always is None:
+        logger.debug(
+            "the installed FlashInfer cannot answer whether its modular chain always stages "
+            "the container, so this layer keeps the canonical scale scratch resident"
+        )
+        return True
+    return not always(geometry.hidden_size)
+
+
 def _activation_config(api: dict, runner_config: MoeRunnerConfig):
     if runner_config.is_gated:
         if runner_config.activation not in _GATED_ACTIVATIONS:
@@ -568,6 +694,9 @@ class FlashInferSm12xNvfp4MoeQuantInfo(MoeQuantInfo):
     experts: Sm12xNvfp4Experts
 
 
+# One implementation behind both selectors: the pool is keyed on the name the
+# launch chose, so the family registers itself twice and dispatches identically.
+@register_fused_func("none", "flashinfer_sm12x_nvfp4_penny")
 @register_fused_func("none", "flashinfer_sm12x_nvfp4")
 def fused_experts_none_to_flashinfer_sm12x_nvfp4(
     dispatch_output: StandardDispatchOutput,

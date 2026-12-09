@@ -48,17 +48,24 @@ RUNTIME_IMPORT_ERROR = None
 try:
     from sglang.srt.arg_groups import overrides
     from sglang.srt.layers.moe.moe_runner import flashinfer_sm12x_nvfp4 as sm12x
+    from sglang.srt.layers.moe.moe_runner import sm12x_csf as csf
     from sglang.srt.layers.moe.utils import MoeRunnerBackend
     from sglang.srt.layers.quantization.modelopt_quant import (
         ModelOptNvFp4FusedMoEMethod,
     )
 except Exception as error:  # pragma: no cover - an incomplete dev environment
-    overrides = sm12x = MoeRunnerBackend = ModelOptNvFp4FusedMoEMethod = None
+    overrides = sm12x = csf = MoeRunnerBackend = None
+    ModelOptNvFp4FusedMoEMethod = None
     RUNTIME_IMPORT_ERROR = error
 
 needs_runtime = pytest.mark.skipif(
     overrides is None, reason=f"sglang.srt is not importable: {RUNTIME_IMPORT_ERROR}"
 )
+
+#: Short name for the packed selector below, so a check reads as one question: does the
+#: Penny name behave like the kernel it is, and differ only in the scale format.
+csf_id = "flashinfer_sm12x_nvfp4_penny"
+prepared_id = "flashinfer_sm12x_nvfp4"
 
 
 def view(**fields):
@@ -149,10 +156,220 @@ def test_generic_auto_resolution_is_left_alone(monkeypatch):
     assert (
         resolved(monkeypatch, True, quantization="mxfp4") == "auto"
     ), "the rule is keyed to the ModelOpt NVFP4 representation"
+    for named in ("flashinfer_sm12x_nvfp4", "flashinfer_sm12x_nvfp4_penny"):
+        assert (
+            resolved(monkeypatch, True, moe_runner_backend=named) == named
+        ), "an explicit selector survives resolution untouched"
+
+
+@needs_runtime
+def test_the_two_selector_ids_mean_one_representation_each():
+    """Parsed and effective IDs, and the one site the family splits on.
+
+    ``flashinfer_sm12x_nvfp4`` is the prepared scale format and
+    ``flashinfer_sm12x_nvfp4_penny`` is the packed one: both parse, both are
+    admitted by ``--moe-runner-backend``, both report the SM12x kernel family, and
+    only the second reports the Penny selector.  The packing gate is the whole
+    difference, so a call site that asked the family predicate before would not
+    have to change, and one that asks the Penny predicate cannot pack a prepared
+    launch by accident.
+    """
+    from sglang.srt.server_args import MOE_RUNNER_BACKEND_CHOICES
+
+    assert MoeRunnerBackend.FLASHINFER_SM12X_NVFP4.value == "flashinfer_sm12x_nvfp4"
+    assert MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY.value == (
+        "flashinfer_sm12x_nvfp4_penny"
+    )
+    for name in (MoeRunnerBackend.FLASHINFER_SM12X_NVFP4.value, csf_id):
+        assert name in MOE_RUNNER_BACKEND_CHOICES, name
+        backend = MoeRunnerBackend(name)
+        assert backend.is_flashinfer_sm12x_nvfp4(), name
+        assert backend.is_flashinfer_sm12x_nvfp4_penny() == (name == csf_id), name
+        # The gate ModelOpt asks, on the id the launch carries, and the strings the
+        # startup refusals and the launcher's migration message name.
+        assert backend.is_flashinfer_sm12x_nvfp4_penny() == (name == csf_id), name
+        assert csf.PACKED_SCALE_SELECTOR == csf_id
+        assert csf.PREPARED_SCALE_SELECTOR == prepared_id
+    for name in ("flashinfer_cutlass", "flashinfer_trtllm", "triton"):
+        assert not MoeRunnerBackend(name).is_flashinfer_sm12x_nvfp4()
+        assert not MoeRunnerBackend(name).is_flashinfer_sm12x_nvfp4_penny()
+
+
+@needs_runtime
+def test_the_penny_selector_dispatches_the_one_fused_implementation():
+    """One runner, one fused func, registered under both names.
+
+    The pool is keyed on the selector string, so a second registration of the same
+    function is what "shares the existing runner and kernel implementation" means
+    here: the two MoeRunner objects must reach the identical callable, and neither
+    may need a runner core (the kernel quantizes and finalizes by itself).
+    """
+    from sglang.srt.layers.moe.moe_runner.base import FusedOpPool, MoeRunnerConfig
+    from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
+
+    prepared = MoeRunner(
+        MoeRunnerBackend.FLASHINFER_SM12X_NVFP4,
+        MoeRunnerConfig(activation="silu", is_gated=True),
+    )
+    penny = MoeRunner(
+        MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY,
+        MoeRunnerConfig(activation="silu", is_gated=True),
+    )
+    assert prepared.runner_core is None and penny.runner_core is None
+    assert prepared.fused_func is not None
     assert (
-        resolved(monkeypatch, True, moe_runner_backend="flashinfer_sm12x_nvfp4")
-        == "flashinfer_sm12x_nvfp4"
-    ), "the recipe's explicit value survives resolution untouched"
+        penny.fused_func
+        is prepared.fused_func
+        is (sm12x.fused_experts_none_to_flashinfer_sm12x_nvfp4)
+    )
+    assert FusedOpPool.get_fused_func("none", csf_id) is prepared.fused_func
+    # The compiled format keeps the donor's own key, distinct from the public
+    # selector: the CuTe cache identity and the weight-view key do not fork just
+    # because an operator asked for the packed representation.
+    assert sm12x.BACKEND_KEY == "sm12x_nvfp4"
+
+
+@needs_runtime
+def test_the_mxfp8_rule_overrides_the_family_as_it_always_did(monkeypatch):
+    """The rename added no quantization matrix, so an unservable name keeps its warning.
+
+    This pass has always resolved a backend it cannot serve into its own default behind a
+    warning, and both names of ours are treated like every other name in that rule. The
+    packed selector's requirements -- a ModelOpt NVFP4 checkpoint, one device, a scratch no
+    second holder is waiting for -- are refused by the launcher and by the loader preflight,
+    which are the places that know the topology and have the checkpoint in hand, and a
+    target that reached those with an unservable quantization is refused there by name.
+    """
+    for name in (
+        csf.PACKED_SCALE_SELECTOR,
+        csf.PREPARED_SCALE_SELECTOR,
+        "flashinfer_mxfp4",
+        "triton",
+    ):
+        assert (
+            resolved(
+                monkeypatch,
+                sm120=False,
+                quantization="mxfp8",
+                moe_runner_backend=name,
+            )
+            == "flashinfer_trtllm"
+        ), name
+    assert (
+        resolved(monkeypatch, sm120=False, quantization="mxfp8") == "flashinfer_trtllm"
+    )
+
+
+@needs_runtime
+@pytest.mark.parametrize(
+    "arguments, refusal",
+    [
+        pytest.param(["--moe-runner-backend", csf_id], None, id="packed, TP1"),
+        pytest.param(
+            ["--speculative-moe-runner-backend", "cutlass"], None, id="draft, cutlass"
+        ),
+        pytest.param(
+            ["--speculative-moe-runner-backend", prepared_id],
+            None,
+            id="draft, the family's other name",
+        ),
+        pytest.param([], None, id="nothing named"),
+        pytest.param(
+            ["--moe-runner-backend", prepared_id, "--tp-size", "2"],
+            None,
+            id="prepared above one device stays the route it was",
+        ),
+        # A packed target above one device survives argument resolution -- the topology
+        # answer is the launcher's, and the loader preflight's with the device count in
+        # hand -- and keeps its name into both, rather than being rewritten here.
+        pytest.param(
+            ["--moe-runner-backend", csf_id, "--tp-size", "2"],
+            None,
+            id="packed above one device is refused by the loader, not by argparse",
+        ),
+        pytest.param(
+            ["--speculative-moe-runner-backend", csf_id],
+            "draft",
+            id="a draft asked to pack",
+        ),
+    ],
+)
+def test_the_launch_refuses_a_scale_selection_it_cannot_carries(arguments, refusal):
+    """The normal entry path takes the names and refuses the one request made of it.
+
+    argparse and ``ServerArgs`` are the same choice list, so a launch typed at a shell and a
+    launch assembled in Python reach the runner with the same string. What resolution itself
+    refuses is a draft asked to pack: packing is the target model's selection, and a draft
+    with that name would find no packed weights and fall through to another runner without
+    ever being asked. The rest of the request's rules belong to the launcher (topology,
+    before a server exists) and to the loader preflight (the checkpoint and the topology this
+    model has), which is where the prepared name keeps the topologies it has and auto is
+    still resolved by the platform rules exactly as they were.
+    """
+    from sglang.srt.server_args import (
+        MOE_RUNNER_BACKEND_CHOICES,
+        ServerArgs,
+        prepare_server_args,
+    )
+
+    assert (
+        csf_id in MOE_RUNNER_BACKEND_CHOICES
+    ), "a first-class backend, not a hidden one"
+    parser = __import__("argparse").ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    # The CLI accepts the name for both arguments: the refusal is the one resolution guard,
+    # so a launch assembled from kwargs and one typed at a shell are answered together.
+    parser.parse_args(["--model-path", "m", "--speculative-moe-runner-backend", csf_id])
+
+    def resolve():
+        args = prepare_server_args(["--model-path", "dummy", *arguments])
+        args.resolve_once()
+        return args
+
+    if refusal is None:
+        args = resolve()
+        # Each argument keeps the name it was given, and the two are separate selections:
+        # a runner named for the draft says nothing about the target's. A launch that named
+        # neither is left to the platform rules exactly as they were -- the draft's own
+        # default is resolved where the draft is built, not here.
+        for flag, resolved_value, unset in (
+            ("--moe-runner-backend", args.moe_runner_backend, "auto"),
+            (
+                "--speculative-moe-runner-backend",
+                args.speculative_moe_runner_backend,
+                None,
+            ),
+        ):
+            expected = (
+                arguments[arguments.index(flag) + 1] if flag in arguments else unset
+            )
+            assert resolved_value == expected, flag
+    else:
+        with pytest.raises(ValueError, match=re.escape(refusal)):
+            resolve()
+
+
+@needs_runtime
+def test_the_penny_target_keeps_the_unquantized_draft_on_cutlass():
+    """The maintained target/draft split is the family's, not one selector's."""
+
+    def default(target, spec=None):
+        return overrides._speculative_moe_runner_default(
+            SimpleNamespace(
+                moe_runner_backend=target, speculative_moe_runner_backend=spec
+            )
+        )
+
+    assert default(csf.PACKED_SCALE_SELECTOR) == {
+        "speculative_moe_runner_backend": "flashinfer_cutlass"
+    }
+    assert default(csf.PACKED_SCALE_SELECTOR, "triton") == {}
+    assert default(csf.PREPARED_SCALE_SELECTOR) == {
+        "speculative_moe_runner_backend": "flashinfer_cutlass"
+    }
+    assert default("flashinfer_trtllm") == {
+        "speculative_moe_runner_backend": "flashinfer_trtllm"
+    }
 
 
 @needs_runtime

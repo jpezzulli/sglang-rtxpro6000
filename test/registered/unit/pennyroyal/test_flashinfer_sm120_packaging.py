@@ -66,6 +66,24 @@ COMPAT_ACCEPTED_SHA256 = (
     "a8c8945ed2c8a5ede9026127f5f923a27bb206ca532c12bed48c22e3df0f1ae8"
 )
 COMPAT_COMMIT = "c84ae2ff261d08bb212f5d72867185876d9d71e7"
+# The packed SM12x expert block scales (config 28 of the sm12x_csf experiment),
+# the modular-prefill producer staging that decodes the same container (message 2), and
+# the stand-in prepared-scale bindings that make the scratch startup-only (message 3).
+CSF = "patches/sm12x-csf-source.patch"
+CSF_COMMIT = "5b43debbe2819b80851f1ba308ddb27d41e292a4"
+CSF_MODULAR_COMMIT = "506ca00550b2cc06f6ae99d5ff60efa44b6aa573"
+CSF_STAND_IN_COMMIT = "11edf86706bcffe9923abc8414993d23d5c4885a"
+CSF_REVISION = "19ec240100aba8b94c27df7e6f0604ceca740cc0"
+CSF_PATHS = (
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py",
+    "flashinfer/fused_moe/runners.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc1_act_q1.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc1_act_q1.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_fp4_fc2_finalize.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_fp4_fc2_finalize.py",
+    "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/sm12x_blockscaled_layout.py",
+)
+CSF_STOCK_MOE_SHA = "b91b043293176c7cb1e8833c1a86a0197f2d81416071fcbbb34b6b019812127f"
 
 
 def installer(*, shared_libraries=False):
@@ -256,6 +274,14 @@ def test_carried_mailboxes_are_the_accepted_source():
             # Declared in the manifest for what it is: a local build guard.
             "lineage": ["not an upstream FlashInfer change"],
         },
+        CSF: {
+            "commits": [CSF_COMMIT, CSF_MODULAR_COMMIT, CSF_STAND_IN_COMMIT],
+            "paths": list(CSF_PATHS),
+            "author": "Penny <Pennyroyal@agentmail.to>",
+            "root": "..",
+            # Config 28 of the sm12x_csf experiment, kept as the provenance line.
+            "lineage": [CSF_REVISION, "not an upstream FlashInfer change"],
+        },
     }
     by_name = {entry["patch"]: entry for entry in source["patches"]}
     assert set(by_name) == set(expected)
@@ -283,6 +309,43 @@ def test_carried_mailboxes_are_the_accepted_source():
     # Scope guards: the accepted input is the six production files, nothing else.
     assert len(by_name["patches/moe-source.patch"]["files"]) == 2
     assert len(by_name["patches/gdn-source.patch"]["files"]) == 4
+    # The packed expert-scale staging is ours, on the donor's Python MoE files: it
+    # carries the experiment's revision as provenance, applies to the wheel's own stock
+    # sources, touches no C++ header (so the fingerprinted AOT inputs do not move with
+    # it), and must ship the helper its changed entry point calls.
+    csf_entry = by_name[CSF]
+    csf_mailbox = (PACKAGE_DIR / CSF).read_text()
+    assert "csrc" not in csf_mailbox, "no AOT build input moves with a Python staging"
+    # The entry point binds three launch controls and must ship the helper that supplies
+    # the ones a stock launch does not pass; a call with no definition applies cleanly,
+    # matches its digest and fails only when the first launch unpacks it.
+    assert (
+        csf_mailbox.count("+def donor_controls(") == 1
+    ), "the entry's helper must ship"
+    # Counted over the added lines only, because a later hunk shows that one call as
+    # context: the entry point binds its launch controls through the helper exactly once.
+    csf_added = "\n".join(
+        line[1:]
+        for line in csf_mailbox.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    )
+    assert csf_added.count("donor_controls(dev, E, blob, desc, capture)") == 1
+    assert "+def _csf_raw(" in csf_mailbox, "the raw/encoded source choice must ship"
+    # The third message's own rules: the coverage test (which cannot be the whole answer),
+    # the licence that stands in for it, and the load-time dispatch question that lets the
+    # scratch go.
+    assert "+def _csf_covers_scales(" in csf_mailbox, "the coverage rule must ship"
+    assert "csf_verified" in csf_added, "the stand-in licence must ship"
+    assert (
+        "+    def _packed_modular_always(" in csf_mailbox
+    ), "the load-time coverage question must ship"
+    assert (
+        csf_mailbox.count("+        if cutlass.const_expr(self.packed):") >= 2
+    ), "both staging producers must skip their scale TMA"
+    csf_files = {spec["path"]: spec for spec in csf_entry["files"]}
+    assert (
+        csf_files[CSF_PATHS[0]]["stock_sha256"] == CSF_STOCK_MOE_SHA
+    ), "stock preimage"
     compat = by_name[COMPAT]
     guard = compat["files"][0]
     assert guard["stock_sha256"] == COMPAT_STOCK_SHA256, guard

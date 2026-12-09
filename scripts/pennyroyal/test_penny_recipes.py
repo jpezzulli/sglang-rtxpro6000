@@ -10,6 +10,7 @@ before an ordinary user discovers it at a server boot.
 """
 
 import hashlib
+import shlex
 import sys
 import unittest
 from pathlib import Path
@@ -304,6 +305,60 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             self._resolve_execution("2", {})["runner"], "flashinfer_cutlass"
         )
 
+    def test_the_scale_format_is_the_selector_alone(self):
+        """One operator choice at startup, and it is the name that reaches the server.
+
+        The packed representation is the Penny selector and the prepared one is the family's
+        other name; there is no second switch, and the private flag the selector replaces is
+        not read, translated or consumed by the shared helper (so the recipe and its mounted
+        copy cannot drift) -- an operator who still exports it gets the launch that variable
+        always produced on its own. The incumbent default stays the prepared selector, an
+        explicit packed choice above TP1 refuses rather than being quietly rewritten to the
+        kernel that topology would have used, and the prepared name above TP1 is passed
+        through untouched because it is not the selection with a scratch rule.
+        """
+        penny = {"PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4_penny"}
+        resolved = self._resolve_execution("1", penny)
+        self.assertEqual(resolved["runner"], penny["PENNY_MOE_RUNNER_BACKEND"])
+        self.assertEqual(resolved["status"], "0")
+        # Above TP1 the packed name refuses a sharded MoE, so naming it is a refusal at the
+        # launcher rather than a silent substitution. The family's other name is the
+        # incumbent selection at whatever topology its own rules allow, and any kernel named
+        # by hand is the operator's own control: both reach the server untouched.
+        above = self._resolve_execution("2", penny)
+        self.assertNotEqual(above["status"], "0")
+        self.assertIn("TP_SIZE=1", above["stderr"])
+        # The refusal is the return, not a rewrite: the name the operator gave is the name
+        # left in the environment, and a launch that ignored the failure would be given a
+        # selector the recipe has no packed path for.
+        self.assertEqual(above["runner"], penny["PENNY_MOE_RUNNER_BACKEND"])
+        for name in ("flashinfer_sm12x_nvfp4", "flashinfer_cutlass"):
+            self.assertEqual(
+                self._resolve_execution("2", {"PENNY_MOE_RUNNER_BACKEND": name})[
+                    "runner"
+                ],
+                name,
+            )
+        # Nobody chose anything: the topology decides, which is the launch that ran before
+        # the selector existed, in either direction.
+        self.assertEqual(
+            self._resolve_execution("1", {})["runner"], "flashinfer_sm12x_nvfp4"
+        )
+        self.assertEqual(
+            self._resolve_execution("2", {})["runner"], "flashinfer_cutlass"
+        )
+        # And the retired flag is inert in every spelling, off included: it selects nothing,
+        # it prints nothing, and it is left in the environment for whatever still reads it.
+        for retired in ("1", "true", "TRUE", "Yes", "y", "0", "false", "no", "n", ""):
+            with self.subTest(retired=retired):
+                got = self._resolve_execution(
+                    "1", {"SGLANG_SM12X_COMPRESSED_EXPERT_SCALES": retired}
+                )
+                self.assertEqual(got["runner"], "flashinfer_sm12x_nvfp4")
+                self.assertEqual(got["retired"], retired)
+                self.assertEqual(got["status"], "0")
+                self.assertNotIn("retired", got["stderr"])
+
     def test_the_plain_next_launcher_leaves_the_runner_to_auto(self):
         # The Fast Startup alternative is the existing alternate CUTLASS path: it
         # names no runner and lets SM120 auto-resolution pick flashinfer_cutlass, so
@@ -331,71 +386,82 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         "QWEN_A_MQA_DEC_GRP",
     )
 
+    @staticmethod
+    def _wide(resolved: dict[str, str]) -> dict[str, str]:
+        """Only the wide-verify levers, so the runner pair can travel with them."""
+        return {
+            name: resolved[name]
+            for name in (
+                "QWEN_J_WIDE_FP8LIN",
+                "QWEN_EP_HC_WIDE",
+                "QWEN_I_WIDE_LMHEAD",
+                "QWEN_A_MQA_DEC_GRP",
+            )
+        }
+
     def _resolve_execution(self, tp: str, preset: dict[str, str]) -> dict[str, str]:
         """Run both selectors and report the flags plus the chosen runner value.
 
         A flag the helper left out of the environment is reported as __absent__ (a
-        topology with no qualified default), not as an empty string.
+        topology with no qualified default), not as an empty string. The runner and the
+        retired packing flag are reported the same way: what the server would be handed,
+        after the helper has honoured, refused or taken no notice of what it was given.
         """
         import subprocess
 
         helper = CONFIGS / "qfn-execution.sh"
         self.assertTrue(helper.is_file(), f"execution helper missing: {helper}")
         names = " ".join(self.WIDE_FLAGS)
+        cleared = (
+            *self.WIDE_FLAGS,
+            "PENNY_MOE_RUNNER_BACKEND",
+            "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES",
+        )
         prelude = "; ".join(
-            [f"unset {name}" for name in self.WIDE_FLAGS]
-            + [f"export {name}={value}" for name, value in preset.items()]
+            [f"unset {name}" for name in cleared]
+            + [f"export {name}={shlex.quote(value)}" for name, value in preset.items()]
         )
         script = (
             f'{prelude}; source "{helper}" && '
             f"pennyroyal_select_wide_verify {tp} && "
-            f"pennyroyal_frspec_moe_runner {tp} && "
+            f"pennyroyal_frspec_moe_runner {tp}; local_status=$?; "
             "for name in " + names + '; do printf "%s=%s " "$name" '
             '"${!name-__absent__}"; done; '
-            'printf "runner=%s" "$PENNY_MOE_RUNNER_BACKEND"; echo'
+            'printf "runner=%s " "${PENNY_MOE_RUNNER_BACKEND-__absent__}"; '
+            'printf "retired=%s " "${SGLANG_SM12X_COMPRESSED_EXPERT_SCALES-__absent__}"; '
+            'printf "status=%s\n" "$local_status"'
         )
-        out = subprocess.run(
+        run = subprocess.run(
             ["bash", "-c", script, "bash"],
             capture_output=True,
             text=True,
             check=True,
-        ).stdout.split()
-        resolved = dict(pair.split("=", 1) for pair in out)
+        )
+        resolved = dict(pair.split("=", 1) for pair in run.stdout.split())
         result = {name: resolved[name] for name in self.WIDE_FLAGS}
         result["runner"] = resolved["runner"]
+        result["retired"] = resolved["retired"]
+        result["status"] = resolved["status"]
+        result["stderr"] = run.stderr
         return result
 
     def test_the_wide_verify_paths_are_a_tp1_default_honoring_operator_control(self):
         qualified = {name: "1" for name in self.WIDE_FLAGS}
         # Supported single-GPU QFN launch: the qualified paths default on.
         self.assertEqual(
-            {
-                k: v
-                for k, v in self._resolve_execution("1", {}).items()
-                if k != "runner"
-            },
+            self._wide(self._resolve_execution("1", {})),
             qualified,
         )
         # An operator's own value is never overwritten, in either direction.
         resolved = self._resolve_execution(
             "1", {"QWEN_J_WIDE_FP8LIN": "0", "QWEN_A_MQA_DEC_GRP": "1"}
         )
-        self.assertEqual(
-            {k: v for k, v in resolved.items() if k != "runner"},
-            {**qualified, "QWEN_J_WIDE_FP8LIN": "0"},
-        )
+        self.assertEqual(self._wide(resolved), {**qualified, "QWEN_J_WIDE_FP8LIN": "0"})
         # TP2 has no 3.2 serving confirmation: no wide flag is exported, so the
         # runtime keeps its untouched-shape fallback rather than a TP1-only default
         # landing on an unsupported topology (the runner still resolves, to cutlass).
         absent = {name: "__absent__" for name in self.WIDE_FLAGS}
-        self.assertEqual(
-            {
-                k: v
-                for k, v in self._resolve_execution("2", {}).items()
-                if k != "runner"
-            },
-            absent,
-        )
+        self.assertEqual(self._wide(self._resolve_execution("2", {})), absent)
 
     def test_the_non_frspec_alternative_stays_explicit(self):
         for launcher in PLAIN_LAUNCHERS:

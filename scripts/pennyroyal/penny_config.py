@@ -113,6 +113,14 @@ CONTAINER_PASSTHROUGH_KEYS = (
     "PENNY_REASONING_EFFORT",
     "NCCL_P2P_DISABLE",
     "FLASHINFER_GDN_FP16_ACCUM_MMA",
+    # The Flash-Next target MoE expert-scale selection. It belongs to the container
+    # environment for the same reason the GDN override does: the mounted startup script
+    # names it only as the default it honours (the shared qfn-execution.sh helper reads it
+    # before deriving --moe-runner-backend), so a saved or inherited value has to be
+    # forwarded or the operator's one selection quietly becomes the recipe's default. The
+    # private packing flag this selector replaced is retired: not saved, not forwarded,
+    # and read by nothing in the runtime.
+    "PENNY_MOE_RUNNER_BACKEND",
 )
 # Settings that only mean something while the disk tier is mounted, so a
 # generated launch with the tier off does not carry them at all.
@@ -2220,7 +2228,10 @@ def _forward_runtime_env(text: str, plan: Plan) -> str:
     keys = [
         key
         for key in CONTAINER_PASSTHROUGH_KEYS
-        if plan.env.get(key)
+        # A key the plan carries at all is written, blank included: a saved blank is the
+        # operator deciding that the caller's shell does not get a vote, and a truthy test
+        # here would drop it and let the template's ambient forwarding win instead.
+        if key in plan.env
         and not (key in DISK_ONLY_KEYS and plan.env.get("NIXL", "on") == "off")
     ]
     lines = [f"  -e {shlex.quote(f'{key}={plan.env[key]}')}" for key in keys]

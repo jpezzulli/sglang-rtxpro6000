@@ -109,6 +109,7 @@ class MoeRunnerBackend(Enum):
     FLASHINFER_MXFP4 = "flashinfer_mxfp4"
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
     FLASHINFER_SM12X_NVFP4 = "flashinfer_sm12x_nvfp4"
+    FLASHINFER_SM12X_NVFP4_PENNY = "flashinfer_sm12x_nvfp4_penny"
     CUTLASS = "cutlass"
     MARLIN = "marlin"
     HUMMING = "humming"
@@ -157,8 +158,22 @@ class MoeRunnerBackend(Enum):
     def is_flashinfer_sm12x_nvfp4(self):
         # The CuTe-DSL NVFP4 experts FlashInfer added for SM120/SM121; named
         # after that backend's own key, and separate from flashinfer_cutlass so
-        # the CUTLASS kernel stays reachable as an explicit control.
-        return self == MoeRunnerBackend.FLASHINFER_SM12X_NVFP4
+        # the CUTLASS kernel stays reachable as an explicit control.  The Penny
+        # name is the same kernel and the same weight view -- it shares every
+        # site here, exactly as experimental_sgl_trtllm shares the trtllm prep;
+        # the one divergent site (whether a layer packs its expert block scales)
+        # checks is_flashinfer_sm12x_nvfp4_penny().
+        return self in (
+            MoeRunnerBackend.FLASHINFER_SM12X_NVFP4,
+            MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY,
+        )
+
+    def is_flashinfer_sm12x_nvfp4_penny(self):
+        # The operator-visible name of the lossless packed FP8 expert block
+        # scales (see moe_runner/sm12x_csf.py).  flashinfer_sm12x_nvfp4 means
+        # the donor's prepared scales, so the two IDs name one representation
+        # each and the launch carries exactly one of them.
+        return self == MoeRunnerBackend.FLASHINFER_SM12X_NVFP4_PENNY
 
     def is_flashinfer_mxfp4(self):
         return self == MoeRunnerBackend.FLASHINFER_MXFP4

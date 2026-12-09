@@ -51,6 +51,32 @@ def _unsupported_derived_weight_cache_error() -> Optional[str]:
     return None
 
 
+def _packed_scale_rejection(model: Any, op: str) -> Optional[str]:
+    """Reject every hot mutation a packed-derivation layer cannot survive.
+
+    A layer that packed its expert block scales at load time
+    (``--moe-runner-backend flashinfer_sm12x_nvfp4_penny``) holds placeholders where the
+    parameters used to be, so *no* update path can be replayed onto it -- not a filtered
+    reload, not a full one, not a tensor, broadcast or IPC write.  The answer is reached
+    before any allocation, before any collective, before ``model_config.model_path``
+    moves and before any graph recapture, because a rejected update has to leave the
+    engine exactly as it was.
+    """
+    for _, module in model.named_modules():
+        reject = getattr(
+            getattr(module, "quant_method", None),
+            "rejects_weight_update",
+            None,
+        )
+        if callable(reject):
+            reason = reject(module, op)
+            # A reason is a sentence. A duck-typed or mocked quant method that answers
+            # something else is not a refusal, and must not be read as one.
+            if isinstance(reason, str) and reason:
+                return reason
+    return None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WeightUpdater:
     tp_rank: int
@@ -222,6 +248,9 @@ class WeightUpdater:
         error = _unsupported_derived_weight_cache_error()
         if error is not None:
             return False, error
+        error = _packed_scale_rejection(self.get_model(), "update_weights_from_disk")
+        if error is not None:
+            return False, error
         error = self._filtered_update_rejection(
             weight_name_filter, "update_weights_from_disk"
         )
@@ -315,6 +344,11 @@ class WeightUpdater:
         """
         self._assert_weight_cache_inactive("update_weights_from_distributed")
         error = _unsupported_derived_weight_cache_error()
+        if error is not None:
+            return False, error
+        error = _packed_scale_rejection(
+            self.get_model(), "update_weights_from_distributed"
+        )
         if error is not None:
             return False, error
         error = self._expert_mutation_rejection(
@@ -412,6 +446,14 @@ class WeightUpdater:
         error = _unsupported_derived_weight_cache_error()
         if error is not None:
             return False, error
+        # Asked first: a refusal must not consume the update, read the flattened
+        # bucket's already-on-device buffer, or leave the process monkey-patched.
+        suffix = " (flattened bucket)" if load_format == "flattened_bucket" else ""
+        error = _packed_scale_rejection(
+            self.get_model(), "update_weights_from_tensor" + suffix
+        )
+        if error is not None:
+            return False, error
 
         monkey_patch_torch_reductions()
         self._assert_weight_cache_inactive("update_weights_from_tensor")
@@ -488,6 +530,9 @@ class WeightUpdater:
         """Update weights from IPC for checkpoint-engine integration."""
         self._assert_weight_cache_inactive("update_weights_from_ipc")
         error = _unsupported_derived_weight_cache_error()
+        if error is not None:
+            return False, error
+        error = _packed_scale_rejection(self.get_model(), "update_weights_from_ipc")
         if error is not None:
             return False, error
 

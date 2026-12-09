@@ -344,7 +344,7 @@ bundled in this wheel.
 
 `scripts/pennyroyal/flashinfer/install.py` is the one packaging step behind both
 sequences above and the container image build. It takes the released
-`flashinfer_python-0.7.5.post1` wheel sources, applies two already accepted
+`flashinfer_python-0.7.5.post1` wheel sources, applies three already accepted
 patches plus one build-only compatibility guard, and builds the SM120 CUTLASS
 fused-MoE module from the result:
 
@@ -352,6 +352,7 @@ fused-MoE module from the result:
 |---|---|---|
 | `patches/moe-source.patch` | Three commits through `2a4d8d3a9501bf3b3fe3b78d7c6bad38bfc76064`; two C++ headers | Penny `<Pennyroyal@agentmail.to>`, port of the `aiueo52/flash-next-rtxpro6000` donor patches at `524af49abcca` and `e0fa9fa9fc3c` |
 | `patches/gdn-source.patch` | `0b0ba4c2b18173303b46dd8ec381735e1615b313`; four Python files | aa24aa `<2496788660@qq.com>`, upstream FlashInfer #6227 |
+| `patches/sm12x-csf-source.patch` | `d11654410b2d3a09c61754b3808f356a4439b142`; the two Python files of the SM12x CuTe-DSL W4A4 MoE | Penny `<Pennyroyal@agentmail.to>`, local to this packaging (config 28 of the `sm12x_csf` experiment); not an upstream change |
 | `patches/asan-include-compat.patch` | `c84ae2ff261d08bb212f5d72867185876d9d71e7`; one stock `.cu` file | Penny `<Pennyroyal@agentmail.to>`, local to this packaging; not an upstream change |
 
 Each mailbox keeps its original author, date, subject and commit message; the
@@ -359,7 +360,8 @@ diff payload moved with the pin, and `accepted-sources.json` records what had to
 change in each one. Only the install paths are otherwise adapted. The
 MoE mailbox names the `csrc/` tree of the FlashInfer source repository, which
 the wheel ships as `flashinfer/data/csrc`, and the GDN mailbox names the
-importable `flashinfer/` package. All three are rebased onto stock 0.7.5.post1
+importable `flashinfer/` package, and the SM12x MoE mailbox the same package's
+`fused_moe/` tree. All four are rebased onto stock 0.7.5.post1
 sources (FlashInfer base `61f84d72101563f78f51598dc4d9d82c24197055`, wheel
 `flashinfer_python-0.7.5.post1-py3-none-any.whl`, SHA-256
 `aadc64681cca35e1ef4e0471a46ec49190a5e32f15d74b48b06bd2972ed5dd61`); the GDN
@@ -368,7 +370,9 @@ why.
 `accepted-sources.json` records the digest of every file before and after the
 patch, which is how the step tells stock, accepted and unexpected source apart
 and why a repeat run is a no-op instead of a double patch. The module is
-compiled with `FLASHINFER_CUDA_ARCH_LIST=12.0f` -- `TORCH_CUDA_ARCH_LIST` alone
+compiled with `FLASHINFER_CUDA_ARCH_LIST=12.0f` (the SM12x MoE mailbox changes no
+build input: its CuTe-DSL kernels are compiled by the runtime on first use, so an
+update that only changes it needs the source step, not a new `.so`) -- `TORCH_CUDA_ARCH_LIST` alone
 is ignored here -- through the JIT spec's own Ninja build, and installed at
 `flashinfer/data/aot/fused_moe_120/fused_moe_120.so` inside the package, the
 first place FlashInfer looks. The stock provider wheels can stay for the other

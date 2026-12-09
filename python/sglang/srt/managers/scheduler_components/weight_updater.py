@@ -45,6 +45,45 @@ from sglang.srt.managers.io_struct import (
 logger = logging.getLogger(__name__)
 
 
+def _packed_scale_rejection(self: SchedulerWeightUpdaterManager, op: str) -> str | None:
+    """Refuse a hot update of a launch whose target scales were packed at load time.
+
+    This is the common entry: every request form -- disk (filtered and not), the tensor
+    endpoint including its flattened-bucket encoding, the distributed broadcast and the
+    checkpoint-engine IPC path -- is routed here, to the target worker and the draft
+    worker together.  The refusal therefore has to be reached before either of them is
+    asked, because the tensor path deserializes CUDA IPC handles and writes the *draft*
+    first: guarded only at the target's own updater, a rejected update would still have
+    moved the draft's weights and left the pair describing different models.
+
+    Both models are asked, so the uncompressed NEXTN draft of a packed target is refused
+    with the same answer as the target: in this startup-only mode there is no update that
+    could keep one without the other.
+    """
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        _packed_scale_rejection as _reject_model,
+    )
+
+    models = []
+    for worker in (self.tp_worker, self.draft_worker):
+        if worker is None:
+            continue
+        # A worker that does not expose a model to walk (a test double, or a worker
+        # variant whose model is not reachable from here) has nothing to report at this
+        # entry; the target's own updater still refuses the write it cannot serve.
+        runner = getattr(worker, "model_runner", None) or _get_draft_model_runner(
+            worker
+        )
+        model = getattr(runner, "model", None) if runner is not None else None
+        if model is not None:
+            models.append(model)
+    for model in models:
+        reason = _reject_model(model, op)
+        if reason:
+            return reason
+    return None
+
+
 def _get_draft_model_runner(draft_worker):
     # DFlash / FrozenKVMTP workers expose draft_model_runner directly
     runner = getattr(draft_worker, "draft_model_runner", None)
@@ -113,6 +152,12 @@ class SchedulerWeightUpdaterManager:
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
         with self._observe_weight_load("disk"):
+            reason = _packed_scale_rejection(self, "update_weights_from_disk")
+            if reason is not None:
+                logger.error(reason)
+                return UpdateWeightFromDiskReqOutput(
+                    success=False, message=reason, num_paused_requests=0
+                )
             success, message = self.tp_worker.update_weights_from_disk(recv_req)
             tp_success = success
             if success and self.draft_worker is not None:
@@ -146,6 +191,12 @@ class SchedulerWeightUpdaterManager:
     ) -> Tuple[bool, str]:
         """Update the online model parameter."""
         with self._observe_weight_load("distributed"):
+            reason = _packed_scale_rejection(self, "update_weights_from_distributed")
+            if reason is not None:
+                logger.error(reason)
+                return UpdateWeightsFromDistributedReqOutput(
+                    success=False, message=reason
+                )
             success, message = self.tp_worker.update_weights_from_distributed(recv_req)
             if success:
                 self.flush_cache_after_weight_update(recv_req)
@@ -159,6 +210,13 @@ class SchedulerWeightUpdaterManager:
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors."""
         with self._observe_weight_load("tensor"):
+            # Before the tensors are deserialized: an IPC handle opened for a refused
+            # update is somebody else's pinned memory until the producer notices.
+            reason = _packed_scale_rejection(self, "update_weights_from_tensor")
+            if reason is not None:
+                logger.error(reason)
+                torch.distributed.barrier(group=self.tp_cpu_group)
+                return UpdateWeightsFromTensorReqOutput(success=False, message=reason)
             if recv_req.disable_draft_model:
                 worker = self.tp_worker
             else:
@@ -175,6 +233,11 @@ class SchedulerWeightUpdaterManager:
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
         with self._observe_weight_load("ipc"):
+            reason = _packed_scale_rejection(self, "update_weights_from_ipc")
+            if reason is not None:
+                logger.error(reason)
+                torch.distributed.barrier(group=self.tp_cpu_group)
+                return UpdateWeightsFromIPCReqOutput(success=False, message=reason)
             success, message = self.tp_worker.update_weights_from_ipc(recv_req)
             tp_success = success
             if success and self.draft_worker is not None:

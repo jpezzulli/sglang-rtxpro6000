@@ -1,7 +1,15 @@
 services:
   pennyroyal:
+    # The published default is the release this file was qualified against, and an image
+    # only carries the launch code it was built with: the expert-scale selector below is
+    # read by the launch code of this source (docker build here), not by an older tag.
     image: ${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0}
-    command: ["${PENNYROYAL_PROFILE:-next}"]
+    # The marker is how that difference can be raised at all on this route: a bare
+    # `docker compose up` runs the image's own startup code, so nothing newer is in a
+    # position to object. Naming a selector asks the image to prove it reads one, an
+    # image without the selector rejects the unknown argument, and a launch that names
+    # no selector gets exactly the command line it always got.
+    command: "${PENNYROYAL_PROFILE:-next} ${PENNY_MOE_RUNNER_BACKEND:+--moe-scale-selector}"
     user: "${USER_ID:-1000}:${GROUP_ID:-1000}"
     init: true
     restart: "no"
@@ -83,9 +91,18 @@ services:
       # works there), so it cannot leak into other profiles. Empty keeps the
       # recipe's per-topology default (True at TP1, False above).
       PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF: ${PYTORCH_CUDA_ALLOC_CONF:-}
-      # Accepted private override of the patched FlashInfer SM12x GDN prefill
-      # kernels. Empty keeps the Next startup files' qualified default (1); 0
-      # opts out. The 27b profile uses Triton GDN and does not read it.
+      # The Flash-Next target MoE expert-scale selection, one name at startup:
+      # flashinfer_sm12x_nvfp4 (the qualified default, the donor's prepared FP8
+      # block scales) or flashinfer_sm12x_nvfp4_penny (the lossless packed
+      # container the decode kernel reads in place). Empty lets the startup file
+      # choose from TP_SIZE, which is SM12x at TP1 and the incumbent CUTLASS
+      # kernel above it. The name is the only input this choice has: the private
+      # packing flag it replaces is retired, read by neither the startup code nor
+      # the server, and it is no longer forwarded here. It also needs the newer
+      # image above -- naming a selector is what puts --moe-scale-selector on the
+      # command line, and an image without the selector rejects that argument
+      # rather than quietly resolving its own default.
+      PENNY_MOE_RUNNER_BACKEND: ${PENNY_MOE_RUNNER_BACKEND:-}
       FLASHINFER_GDN_FP16_ACCUM_MMA: ${FLASHINFER_GDN_FP16_ACCUM_MMA:-}
       # Capacity pair: unset means "the selected profile's recipe decides", so
       # next-dflash2 gets its qualified 6/36 and the NEXTN recipes keep 4/24.
