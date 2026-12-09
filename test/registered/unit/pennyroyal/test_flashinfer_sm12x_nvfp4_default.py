@@ -65,6 +65,7 @@ needs_runtime = pytest.mark.skipif(
 #: Short name for the packed selector below, so a check reads as one question: does the
 #: Penny name behave like the kernel it is, and differ only in the scale format.
 csf_id = "flashinfer_sm12x_nvfp4_penny"
+prepared_id = "flashinfer_sm12x_nvfp4"
 
 
 def view(**fields):
@@ -188,7 +189,7 @@ def test_the_two_selector_ids_mean_one_representation_each():
         # startup refusals and the launcher's migration message name.
         assert backend.is_flashinfer_sm12x_nvfp4_penny() == (name == csf_id), name
         assert csf.PACKED_SCALE_SELECTOR == csf_id
-        assert csf.PREPARED_SCALE_SELECTOR == "flashinfer_sm12x_nvfp4"
+        assert csf.PREPARED_SCALE_SELECTOR == prepared_id
     for name in ("flashinfer_cutlass", "flashinfer_trtllm", "triton"):
         assert not MoeRunnerBackend(name).is_flashinfer_sm12x_nvfp4()
         assert not MoeRunnerBackend(name).is_flashinfer_sm12x_nvfp4_penny()
@@ -268,13 +269,13 @@ def test_the_mxfp8_rule_overrides_the_family_as_it_always_did(monkeypatch):
             ["--speculative-moe-runner-backend", "cutlass"], None, id="draft, cutlass"
         ),
         pytest.param(
-            ["--speculative-moe-runner-backend", csf.PREPARED_SCALE_SELECTOR],
+            ["--speculative-moe-runner-backend", prepared_id],
             None,
             id="draft, the family's other name",
         ),
         pytest.param([], None, id="nothing named"),
         pytest.param(
-            ["--moe-runner-backend", csf.PREPARED_SCALE_SELECTOR, "--tp-size", "2"],
+            ["--moe-runner-backend", prepared_id, "--tp-size", "2"],
             None,
             id="prepared above one device stays the route it was",
         ),
