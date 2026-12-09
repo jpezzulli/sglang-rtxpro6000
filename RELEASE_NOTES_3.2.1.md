@@ -28,5 +28,6 @@ Use the launch files that match your image. For native installs, follow the buil
 - [#220](https://github.com/jpezzulli/sglang-rtxpro6000/pull/220) Parallel tokenization and 3.2.1 release version
 - [#221](https://github.com/jpezzulli/sglang-rtxpro6000/pull/221) Single-GPU packed defaults and setup — Pennyroyal implemented the default and tested saved backend choices.
 - [#222](https://github.com/jpezzulli/sglang-rtxpro6000/pull/222) Release notes and qualification
+- [#223](https://github.com/jpezzulli/sglang-rtxpro6000/pull/223) Remove the superseded two-GPU test invitation
 
 </details>
