@@ -269,7 +269,7 @@ For Flash-Next, confirm:
   slots for the optional C6 profile, with zero intermediate speculative SSM;
 - FlashInfer GDN decode/prefill, WY output-only verification, and a separate accepted-state recovery replay;
 - QSA sparse decode through FlashInfer XQA, JIT top-k on the reference geometry, and native-MTP index sharing;
-- FlashInfer SM12x NVFP4 target MoE on TP1 with FR-Spec, or CUTLASS for plain NEXTN and the TP2 fallback. The native NEXTN head uses BF16 CUTLASS experts;
+- FlashInfer SM12x NVFP4 target MoE by default on FR-Spec TP1 and TP2. Plain NEXTN uses CUTLASS, which is also available as a TP2 override. The native NEXTN head uses BF16 CUTLASS experts;
 - recovery graphs for batch sizes 1-4 by default, or 1-6 with C6; and
 - attached KV, Mamba/PLE, and QSA HiCache pools.
 
@@ -496,9 +496,9 @@ token-pool capacity; we are still evaluating performance across concurrency
 levels. The model card's own numbers were taken against the official FP8 target
 on one GB300 at block 4, so they still say nothing about this NVFP4, SM120,
 six-request stack — read your resolved token pool and request admission in the
-startup output on your first boot. TP1 is the qualified default; TP2 is expected
-to work; it has not been tested on two-GPU hardware, and the launcher's device
-guard still refuses a TP size the visible GPUs cannot serve.
+startup output on your first boot. TP1 is the qualified default. The TP2 defaults
+come from community runs of `v3.2.0-tp2-test`. Two-GPU qualification of 3.2.1
+remains open.
 
 ## CPU, model-GPU, or secondary-GPU media preprocessing
 
@@ -616,7 +616,7 @@ starting a recipe; unset or empty keeps the default medium. The recipes
 build `--default-chat-template-kwargs` from that single value, the server
 never reads the variable, and an invalid tier stops the launch.
 
-Two-GPU startup, graph capture, and serving await community confirmation in 3.2. For native, set `TP_SIZE=2` and expose both inference GPUs. With the container launch script, also pass `--gpu 0,1`. With Compose, reserve both GPU IDs in its device reservation. A dedicated media GPU requires a third visible device. [Container guide](docker/pennyroyal/README.md) · [TP2 tracking](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
+For TP2, set `TP_SIZE=2` and expose both inference GPUs. `TP_SIZE` does not grant GPU access. Pass `--gpu 0,1` to the container launcher or set `device_ids: ["0", "1"]` in the Compose device reservation. A dedicated media GPU requires a third visible device. [Container guide](docker/pennyroyal/README.md) · [TP2 tracking](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
 
 <!-- Compatibility anchors for earlier versions of this guide. -->
 <a id="run-qwen38-with-sglang-on-one-rtx-pro-6000-blackwell"></a>
