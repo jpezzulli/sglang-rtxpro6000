@@ -1780,10 +1780,14 @@ def _topology_issues(plan: Plan, environ: dict[str, str]) -> None:
     # check above says so), and a preprocessor outside the model ranks is one
     # device more rather than one of the ranks.
     pinned = PROFILE_PINNED_KEYS.get(plan.config.profile, {}).get("TP_SIZE", "")
-    wanted = pinned or plan.env.get("TP_SIZE", "")
+    wanted = plan.env.get("TP_SIZE", "")
+    if plan.origins.get("TP_SIZE") != "generated launch files":
+        # Native recipes and fresh saves supply a default. A generated startup
+        # passes its literal assignment (including an invalid blank) to its guard.
+        wanted = pinned or wanted or "1"
     try:
         rank_count = validate_value(
-            specs_for(plan.config.mode)["TP_SIZE"], wanted or "1", "launch settings"
+            specs_for(plan.config.mode)["TP_SIZE"], wanted, "launch settings"
         )
         tp = int(rank_count)
     except (ConfigError, ValueError):

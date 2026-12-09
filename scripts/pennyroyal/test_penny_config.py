@@ -2169,9 +2169,11 @@ class ContainerPlanTests(FixtureMixin):
         startup = Path(values["LAUNCH_DIR"]) / "config" / pc.STARTUP_BY_PROFILE["next"]
         text = startup.read_text()
         self.assertIn("TP_SIZE=2\n", text)
-        startup.write_text(text.replace("TP_SIZE=2\n", "TP_SIZE=01\n", 1))
-        existing = self.container_plan(values)
-        for plan in (native, container, existing):
+        plans = [native, container]
+        for literal in ("01", ""):
+            startup.write_text(text.replace("TP_SIZE=2\n", f"TP_SIZE={literal}\n", 1))
+            plans.append(self.container_plan(values))
+        for plan in plans:
             with self.subTest(source=plan.config.source, mode=plan.config.mode):
                 self.assertTrue(
                     any(e.key == "TP_SIZE" and not e.overridable for e in plan.errors),
