@@ -42,6 +42,10 @@
 # and SERVED_MODEL_NAME below plus the five execution-path opt-ins the Flash-Next
 # startup files read (PENNY_MOE_RUNNER_BACKEND and the four QWEN_* wide levers), each
 # only when the caller exports it, the allocator override under a private handoff name so it
+
+# from the container environment. This example forwards only PYTORCH_CUDA_ALLOC_CONF,
+# SERVED_MODEL_NAME and TOKENIZERS_PARALLELISM below (and only when the caller exports them), the first
+# under a private handoff name so it
 # cannot leak into other container profiles; a WSL2 or any host can request
 # expandable_segments:False without editing the startup file, and an unset or empty
 # value adds no argument so the launch is unchanged. A nonempty SERVED_MODEL_NAME
@@ -190,6 +194,15 @@ for opt_in in PENNY_MOE_RUNNER_BACKEND QWEN_J_WIDE_FP8LIN QWEN_EP_HC_WIDE \
     docker_args+=(-e "$opt_in=${!opt_in}")
   fi
 done
+
+# Forward an explicit tokenizer-parallelism opt-in the same way: one -e pair, and
+# only when the caller exported it, so an ordinary launch is unchanged and an
+# unset value keeps the startup files' qualified false. This is the knob the
+# long-chat parallel prompt encoder needs (tokenizers' rayon pool), and the host
+# boundary is where a container operator sets it without editing the mounted file.
+if [[ -n "${TOKENIZERS_PARALLELISM:-}" ]]; then
+  docker_args+=(-e "TOKENIZERS_PARALLELISM=$TOKENIZERS_PARALLELISM")
+fi
 
 # Mount the script's directory, not the file, and keep every custom location
 # working the same way: its own directory lands on /config (or /nixl-config).

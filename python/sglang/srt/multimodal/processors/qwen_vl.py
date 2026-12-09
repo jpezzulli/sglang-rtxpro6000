@@ -331,6 +331,16 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     artifact_modality = Modality.IMAGE
 
     supports_transformers_backend = True
+    # Flash-Next NVFP4, the one maintained Qwen profile and the only architecture
+    # qualified for the opt-in. Its recipes never submit to the fork-based
+    # `cpu_executor` (all CPU work here runs on the io and processor thread pools),
+    # so an explicit TOKENIZERS_PARALLELISM=true can never be inherited by a forked
+    # worker. Every other architecture that reaches this processor keeps the forced
+    # false: the deprecated 27B target, the subclasses with their own architecture
+    # (PaddleOCR, POINTS, InternS1) and any future Qwen vision route.
+    tokenizer_parallelism_architectures = (
+        "Qwen4ExpForConditionalGeneration",  # Flash-Next NVFP4 (next)
+    )
     models = [
         Qwen2VLForConditionalGeneration,
         Qwen2_5_VLForConditionalGeneration,

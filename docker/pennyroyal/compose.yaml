@@ -109,6 +109,11 @@ services:
       PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF: ${PYTORCH_CUDA_ALLOC_CONF:-}
       # Set to 0 to opt out of FP16 accumulation in FlashInfer SM12x GDN prefill.
       FLASHINFER_GDN_FP16_ACCUM_MMA: ${FLASHINFER_GDN_FP16_ACCUM_MMA:-}
+      # Opt-in tokenizers rayon pool, the one setting the long-chat parallel prompt
+      # encoder needs. Unset here means the startup file's qualified false, so this
+      # mapping changes nothing until an operator asks for true; an explicit value
+      # crosses the host boundary instead of requiring an edit to the mounted file.
+      TOKENIZERS_PARALLELISM: ${TOKENIZERS_PARALLELISM:-false}
       # Capacity pair: unset means "the selected profile's recipe decides", so
       # next-dflash2 gets its qualified 6/36 and the NEXTN recipes keep 4/24.
       # A named value here is an explicit operator choice and still wins.
