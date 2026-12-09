@@ -218,7 +218,7 @@ def encode_matrix(sf: np.ndarray) -> Optional[dict]:
         "base": base,
         "n_lit": n_lit,
         "codes": codes,
-        "lits": sf[esc],
+        "lits": sf[esc],  # codespell:ignore lits
         "anchors": blk_start.astype(np.uint16),
         "rels": in_blk.astype(np.uint16).astype(np.uint8).ravel(),
     }
@@ -881,11 +881,16 @@ class Sm12xCompressedScales:
                     continue
                 fmt = FMT_CSFT if w13 else FMT_CSF
                 blob[codes_at : codes_at + enc["codes"].size] = enc["codes"]
-                anc, rel = int(desc[words + 2]), int(desc[words + 3])
-                blob[anc : anc + enc["anchors"].nbytes] = enc["anchors"].view(np.uint8)
+                anc, rel = (  # codespell:ignore anc
+                    int(desc[words + 2]),
+                    int(desc[words + 3]),
+                )
+                blob[anc : anc + enc["anchors"].nbytes] = enc[  # codespell:ignore anc
+                    "anchors"
+                ].view(np.uint8)
                 blob[rel : rel + enc["rels"].size] = enc["rels"]
                 at = cursor[w13]
-                blob[at : at + enc["n_lit"]] = enc["lits"]
+                blob[at : at + enc["n_lit"]] = enc["lits"]  # codespell:ignore lits
                 cursor[w13] = at + enc["n_lit"]
                 desc[words], desc[words + 1] = codes_at, at
                 desc[words + 4] = np.uint32(
@@ -979,8 +984,13 @@ class Sm12xCompressedScales:
         region holds exactly the matrices that fell back, each padded to the alignment.
         """
         e, n13, n2 = geom.experts, geom.n13, geom.n2
-        lits = {
-            w13: 1 + sum(enc["lits"].size for enc, _ in parts[w13] if enc is not None)
+        lits = {  # codespell:ignore lits
+            w13: 1
+            + sum(
+                enc["lits"].size  # codespell:ignore lits
+                for enc, _ in parts[w13]
+                if enc is not None
+            )
             for w13 in (True, False)
         }
         raw = sum(
@@ -996,8 +1006,8 @@ class Sm12xCompressedScales:
             ("ancs2", e * (2 * n2 // BLOCK)),
             ("rels13", e * 2 * (n13 // GROUP)),
             ("rels2", e * (n2 // GROUP)),
-            ("lits13", lits[True]),
-            ("lits2", lits[False]),
+            ("lits13", lits[True]),  # codespell:ignore lits
+            ("lits2", lits[False]),  # codespell:ignore lits
             ("raw", raw),
         )
         out, at = {}, 0
