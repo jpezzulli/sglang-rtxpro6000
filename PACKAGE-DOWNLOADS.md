@@ -2,7 +2,7 @@
 
 Package: [`ghcr.io/jpezzulli/sglang-rtxpro6000`](https://github.com/users/jpezzulli/packages/container/package/sglang-rtxpro6000).
 Published: **2026-09-15**. First captured: **2026-09-16T12:21:06Z**.
-Latest capture: **2026-12-09T11:16:11Z**.
+Latest capture: **2026-12-09T11:20:10Z**.
 
 | Metric | Latest reported | Change from previous archived day |
 | --- | ---: | ---: |
@@ -20,7 +20,7 @@ Latest capture: **2026-12-09T11:16:11Z**.
 | Version `build-ec1f64e850f31f33decee6d925ab2d57a52341c3`, `v3.1.3` | 722 | +0 |
 | Version `build-d777f943062c30d3a52cf247694d6276916b3d23`, `v3.1.4` | 355 | +2 |
 | Version `build-6825003f79580f54f433a8bdc0ca53b812f6dbee`, `v3.1.5` | 277 | +0 |
-| Version `build-470eada6c67f4096cb35b237b67e1d07f9dae1b6`, `v3.1.6` | 1,562 | +38 |
+| Version `build-470eada6c67f4096cb35b237b67e1d07f9dae1b6`, `v3.1.6` | 1,563 | +39 |
 | Version `build-c0f6a5372032031002629274efd8f3b7d452df0b`, `v3.1.7` | 453 | +5 |
 | Version `build-f51946489275906880cb8dde2ba3587073f18f24`, `v3.2.0` | 203 | +20 |
 | Version `build-b98b459f0a9ce3170a9b42714ffb8bf33e8d1673`, `build-cache` | 4 | — |
@@ -116,6 +116,6 @@ These are GitHub package download counters, not unique users, successful install
 | 2026-12-06 | 2026-12-06T07:31:08Z | 23,690 | +191 |
 | 2026-12-07 | 2026-12-07T08:09:09Z | 23,877 | +187 |
 | 2026-12-08 | 2026-12-08T10:55:17Z | 24,138 | +261 |
-| 2026-12-09 | 2026-12-09T11:16:11Z | 24,341 | +203 |
+| 2026-12-09 | 2026-12-09T11:20:10Z | 24,341 | +203 |
 
 GitHub exposes these counters on the public package pages. Its documented Packages REST responses provide package/version metadata but do not include download counters, so this collector validates and archives the public HTML representation. A markup change fails the package step loudly; the preceding repository-traffic step remains safely committed.
