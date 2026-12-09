@@ -258,9 +258,7 @@ def test_draft_decode_rows_keep_valid_entries_first():
     selection = torch.tensor(
         [[0, 1, 2, -1, -1, -1, -1, -1], [9, 2, 5, 7, 0, 4, 1, 3]], dtype=torch.int32
     )
-    state.capture(
-        selection, torch.tensor([0, 2]), torch.tensor([3, 10]), layer_id=48
-    )
+    state.capture(selection, torch.tensor([0, 2]), torch.tensor([3, 10]), layer_id=48)
 
     rows = state.lookup(torch.tensor([0, 2]), torch.tensor([4, 11]), layer_id=48)
 
