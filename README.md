@@ -1,7 +1,7 @@
 # GitHub traffic archive
 
 Repository: `jpezzulli/sglang-rtxpro6000`. Launch: **2026-08-24**.
-Collected: **2026-12-09T11:16:05Z**. Coverage through **2026-12-08** (UTC).
+Collected: **2026-12-09T11:20:04Z**. Coverage through **2026-12-08** (UTC).
 
 Counts are exact sums of GitHub-reported daily counts for the covered dates; the newest dates may be partial and GitHub can revise the overlapping window.
 
@@ -165,7 +165,7 @@ Not yet exposed: 2026-12-09.
 | /jpezzulli/sglang-rtxpro6000/discussions/215 | 29 | 12 |
 | /jpezzulli/sglang-rtxpro6000/issues/161 | 27 | 9 |
 
-[Latest full snapshot](snapshots/2026-12-09/2026-12-09T111605Z-48289610211-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
+[Latest full snapshot](snapshots/2026-12-09/2026-12-09T112004Z-48290276772-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
 
 Snapshots retain the aggregate totals, daily arrays, referrers and popular paths as reported together in each collection. They overlap and must not be added together.
 
