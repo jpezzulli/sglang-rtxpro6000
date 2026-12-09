@@ -292,7 +292,7 @@ class TestImageAfterParallelEncode(CustomTestCase):
                     image_data=[image_bytes(64, 64)],
                     input_text=[1, 2, 3],
                     request_obj=SimpleNamespace(
-                        video_data=None, audio_data=None, rid="optin"
+                        video_data=None, audio_data=None, rid="opt-in"
                     ),
                 ),
                 timeout=120,
