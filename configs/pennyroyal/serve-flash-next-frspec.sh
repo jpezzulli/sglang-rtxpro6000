@@ -22,8 +22,8 @@ case "$SGLANG_MM_PREPROCESS_DEVICE" in
   cuda:*) IMAGE_PROCESSOR_BACKEND=torchvision ;;
   *) echo "Choose SGLANG_MM_PREPROCESS_DEVICE=cpu or cuda:N" >&2; exit 1 ;;
 esac
-# Expert block scales of the SM12x NVFP4 target MoE: prepared (the qualified default)
-# or packed. The choice is the runner name, one selection at startup:
+# Expert block scales of the SM12x NVFP4 target MoE: packed (the qualified TP1 default)
+# or prepared (the FR-Spec TP2 default). The choice is the runner name, one selection at startup:
 # --moe-runner-backend flashinfer_sm12x_nvfp4 keeps each Flash-Next layer's E4M3 block
 # scales exactly as the donor prepared them, and --moe-runner-backend
 # flashinfer_sm12x_nvfp4_penny keeps them in a 4-bit range-plus-literal container --
@@ -43,9 +43,10 @@ esac
 # The unquantized FR-Spec draft and every other profile are unaffected. See
 # python/sglang/srt/layers/moe/moe_runner/sm12x_csf.py.
 # The helper below resolves the selector, so the recipe and its mounted copy cannot drift.
-# Export PENNY_MOE_RUNNER_BACKEND before the helper below runs to choose by name; an image
-# built before the selector has no case for the packed name, and the check below says so
-# rather than booting the prepared scales and calling that the opt-in.
+# Export PENNY_MOE_RUNNER_BACKEND before the helper below runs to choose by name; unset or
+# empty at TP1 selects the packed default, naming flashinfer_sm12x_nvfp4 keeps the prepared
+# scales there, and an image built before the selector has no case for the packed name, and
+# the check below says so rather than booting the prepared scales and calling that the default.
 
 # Accepted FlashInfer GDN fix: run the patched SM12x delta-rule prefill kernels
 # in FP16-accumulate MMA mode. This is the qualified default of the Flash-Next

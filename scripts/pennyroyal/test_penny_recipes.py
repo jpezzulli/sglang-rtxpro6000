@@ -284,14 +284,16 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
                 self.assertIn("tokenizer.json", text)
 
     def test_every_frspec_launcher_selects_the_target_runner_by_topology(self):
-        # The accepted 3.2 server reports moe_runner_backend=flashinfer_sm12x_nvfp4.
-        # SM12x admits the unsharded layer and the ordinary two-way MoE TP shard and
+        # The accepted 3.2.1 server reports moe_runner_backend=flashinfer_sm12x_nvfp4_penny
+        # on the single-GPU FR-Spec launch. SM12x admits the unsharded layer and the
+        # ordinary two-way MoE TP shard and
         # nothing wider, so the recipe and its mounted copy must still choose the
-        # kernel once from TP_SIZE through the shared helper: SM12x at TP1 and at the
-        # two-rank launch, the incumbent CUTLASS kernel above it. A literal
+        # kernel once from TP_SIZE through the shared helper: the SM12x family at TP1
+        # (packed) and at the two-rank launch (prepared), the incumbent CUTLASS kernel
+        # above it. A literal
         # --moe-runner-backend here would launch-break TP3 and wider.
         helper = self.text(CONFIGS / "qfn-execution.sh")
-        self.assertIn("${requested:-flashinfer_sm12x_nvfp4}", helper)
+        self.assertIn("${requested:-flashinfer_sm12x_nvfp4_penny}", helper)
         self.assertIn("PENNY_MOE_RUNNER_BACKEND=flashinfer_cutlass", helper)
         for launcher in FRSPEC_LAUNCHERS:
             text = self.text(launcher)
@@ -300,7 +302,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
                 self.assertIn('--moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND"', text)
         # Exactly one runner flag per FR-Spec launch line, TP1 and TP2 resolved once.
         self.assertEqual(
-            self._resolve_execution("1", {})["runner"], "flashinfer_sm12x_nvfp4"
+            self._resolve_execution("1", {})["runner"], "flashinfer_sm12x_nvfp4_penny"
         )
         self.assertEqual(
             self._resolve_execution("2", {})["runner"], "flashinfer_sm12x_nvfp4"
@@ -534,12 +536,13 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             self._resolve_execution("2", {}, profile=""),
             {**absent, "runner": "flashinfer_cutlass"},
         )
-        # TP1 needs no claim to get what it was qualified with.
+        # TP1 needs no claim to get what it was qualified with, and since 3.2.1 that
+        # includes the packed expert scales it is now qualified to default to.
         self.assertEqual(
             self._resolve_execution("1", {}, profile=""),
             {
                 **{name: "1" for name in self.WIDE_FLAGS},
-                "runner": "flashinfer_sm12x_nvfp4",
+                "runner": "flashinfer_sm12x_nvfp4_penny",
             },
         )
         # An explicit name is the operator's own at either call site, and a
@@ -560,13 +563,16 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
     def test_the_tp2_target_runner_is_a_narrowly_checked_override(self):
         # The two-rank launch measured on the 3.2.0-tp2-test image is the default
         # from 3.2.1, so TP2 runs prepared SM12x by default and accepts the CUTLASS
-        # control. The TP1 recipe accepts the packed name, and the launcher reports
-        # that requirement whenever an operator requests packing at a larger TP.
+        # control. The TP1 recipe defaults to the packed name and accepts it under
+        # either spelling, and the launcher reports that TP1 requirement whenever an
+        # operator requests packing at a larger TP.
         sm12x = "flashinfer_sm12x_nvfp4"
         packed = "flashinfer_sm12x_nvfp4_penny"
         cutlass = "flashinfer_cutlass"
         cases = (
-            ("1", {}, sm12x),
+            ("1", {}, packed),
+            ("1", {"PENNY_MOE_RUNNER_BACKEND": ""}, packed),
+            ("1", {"PENNY_MOE_RUNNER_BACKEND": sm12x}, sm12x),
             ("1", {"PENNY_MOE_RUNNER_BACKEND": cutlass}, cutlass),
             ("1", {"PENNY_MOE_RUNNER_BACKEND": packed}, packed),
             ("2", {}, sm12x),

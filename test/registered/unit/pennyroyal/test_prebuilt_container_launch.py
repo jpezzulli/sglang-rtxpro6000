@@ -411,7 +411,8 @@ def test_frspec_routes_carry_the_packed_scale_selector_to_the_server_argv(tmp_pa
         assert result.returncode == 0, (label, result.stderr)
         assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4_penny"], (label, argv)
         # A stale copy of the retired flag is not a second answer: it selects nothing, in
-        # either truthiness, and the launch is the one that variable always produced.
+        # either truthiness, and the launch is the one that variable always left to the
+        # recipe default.
         for retired in ("1", ""):
             result, argv, server_env, _ = launch(
                 tmp_path,
@@ -423,7 +424,7 @@ def test_frspec_routes_carry_the_packed_scale_selector_to_the_server_argv(tmp_pa
                 **profile,
             )
             assert result.returncode == 0, (label, retired, result.stderr)
-            assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4"], (
+            assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4_penny"], (
                 label,
                 retired,
                 argv,
@@ -700,6 +701,95 @@ def test_the_saved_expert_scale_selection_is_the_one_the_container_gets(tmp_path
     assert forwardings(argv) == ["PENNY_MOE_RUNNER_BACKEND="], argv
 
 
+def test_a_generated_launch_holds_a_saved_prepared_scale_against_the_packed_default(
+    tmp_path,
+):
+    """A saved prepared scale survives a shell that agrees with the new default.
+
+    Packed became the TP1 default, so a caller who happens to export the packed name
+    now looks like a caller who asked for nothing: both spell "the default" at every
+    other setting, and only the saved file knows the operator chose the donor's
+    prepared scales. The precedence is therefore checked where the release publishes
+    it, on the server's own command line and not only on the docker pairs: the
+    configurator writes the saved name into the generated run.sh, run.sh leaves a name
+    its own docker arguments already state alone, the mounted recipe resolves the
+    selector it was handed instead of the topology default, and the packed name the
+    shell carried is nowhere in the launch.
+    """
+    sys.path.insert(0, str(REPO / "scripts" / "pennyroyal"))
+    import penny_config as pc  # noqa: E402
+
+    models, cache, nixl = host_dirs(tmp_path)
+    make_checkpoint(models / "stand-in", "saved-prepared")
+    selector = "PENNY_MOE_RUNNER_BACKEND"
+    prepared, packed = "flashinfer_sm12x_nvfp4", csf_packed_selector
+    saved = {
+        "HOST_MODELS_ROOT": str(models),
+        "HOST_CACHE_BASE": str(cache),
+        "HOST_NIXL_STORAGE_BASE": str(nixl),
+        "LAUNCH_DIR": str(tmp_path / "generated saved prepared"),
+        selector: prepared,
+        "TARGET_MODEL": "/models/stand-in",
+    }
+    ambient = {selector: packed}
+    env_file = tmp_path / "saved-prepared.env"
+    env_file.write_text(
+        pc.serialize_env(
+            [("", sorted(saved.items()))], header=(f"{pc.PROFILE_KEY}=next",)
+        )
+    )
+    plan = pc.build_plan(
+        "container",
+        pc.load_config("container", env_file, ambient, REPO),
+        ambient,
+        repo_root=REPO,
+    )
+    assert [issue.message for issue in plan.errors] == []
+    assert plan.env[selector] == prepared, plan.env
+    pc.write_container_files(plan)
+
+    # Host side: the generated launch states the saved name once, and the caller's
+    # packed export does not add a second pair docker would answer last.
+    directory, capture = fake_docker(tmp_path)
+    result = subprocess.run(
+        ["bash", str(plan.launch_dir / "run.sh")],
+        env=clean_env(
+            PATH=f"{directory}:{os.environ['PATH']}",
+            DOCKER_CAPTURE=str(capture),
+            HOME=str(tmp_path / "home"),
+            **ambient,
+        ),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    argv = capture.read_text().splitlines()
+    pairs = [argv[i + 1] for i, value in enumerate(argv) if value == "-e"]
+    assert pairs.count(f"{selector}={prepared}") == 1, pairs
+    assert not any(pair.startswith(f"{selector}={packed}") for pair in pairs), pairs
+
+    # Container side: the generated startup file, run with exactly the pairs docker
+    # was handed, gives the server the prepared scales at the topology that would
+    # otherwise have packed them.
+    received = dict(pair.split("=", 1) for pair in pairs)
+    startup = plan.launch_dir / "config" / "start-flash-next-frspec.sh"
+    generated = startup.read_text()
+    assert "TARGET_MODEL=/models/stand-in" in generated, generated
+    startup.write_text(
+        generated.replace(
+            "TARGET_MODEL=/models/stand-in",
+            f'TARGET_MODEL="{models / "stand-in"}"',
+        )
+    )
+    result, server_argv, _, _ = launch(
+        tmp_path, startup, env={**qualified_env(tmp_path), **received}
+    )
+    assert result.returncode == 0, result.stderr
+    assert _runner_values(server_argv) == [prepared], server_argv
+    assert packed not in server_argv, server_argv
+
+
 def test_the_entry_point_takes_the_capability_marker_and_nothing_else(tmp_path):
     """The marker is an argument with a meaning, not a slot for the launcher's own flags.
 
@@ -828,7 +918,8 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
     # The three FR-Spec routes -- native recipe, the image's built-in profile, and
     # the operator's mounted startup file -- must reach the same accepted execution
     # stack for the topology they are launched on: FastSafetensors loader, exactly one
-    # target MoE runner (SM12x on the single qualified device and on the two-rank
+    # target MoE runner (the packed SM12x selector on the single qualified device and
+    # the prepared one on the two-rank
     # launch that report covered, the incumbent CUTLASS kernel above it because SM12x
     # admits no wider MoE shard), the four wide/grouped verify levers on at both of
     # those topologies, and the static fraction the topology was measured at -- 0.97
@@ -849,7 +940,7 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
         ), edit
 
     for tp, runner, fraction, ranks in (
-        ("1", "flashinfer_sm12x_nvfp4", "0.97", "1"),
+        ("1", "flashinfer_sm12x_nvfp4_penny", "0.97", "1"),
         ("2", "flashinfer_sm12x_nvfp4", "0.94", "2"),
         ("3", "flashinfer_cutlass", "0.97", "3"),
     ):

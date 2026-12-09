@@ -31,7 +31,7 @@ Run this sequence in Bash. It creates a new checkout and Python environment,
 installs the build tools, then installs SGLang and its dependencies once:
 
 ```bash
-RELEASE_REF='pennyroyal-v3.2.0'
+RELEASE_REF='pennyroyal-v3.2.1'
 git clone https://github.com/jpezzulli/sglang-rtxpro6000.git pennyroyal
 cd pennyroyal
 git fetch origin tag "$RELEASE_REF"
@@ -74,13 +74,13 @@ before sourcing it to change that; compiler paths can also be overridden.
 
 ## Update an existing install
 
-Use this path for a working 3.1.7 environment. For an older installation, follow the fresh-install sequence in a separate checkout and environment. In particular, v2.5.0 pins a version of `quack-kernels` that conflicts with 3.2’s CuTe DSL.
+Use this path for a working 3.2.0 or 3.1.7 environment. For an older installation, follow the fresh-install sequence in a separate checkout and environment. In particular, v2.5.0 pins a version of `quack-kernels` that conflicts with 3.2’s CuTe DSL.
 
 Stop the server using this checkout and save any local edits before switching. The commands assume the public remote is named `origin`.
 
 ```bash
 cd /path/to/pennyroyal
-RELEASE_REF='pennyroyal-v3.2.0'
+RELEASE_REF='pennyroyal-v3.2.1'
 git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
 source .venv/bin/activate

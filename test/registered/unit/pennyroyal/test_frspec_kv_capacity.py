@@ -50,10 +50,11 @@ BLOCK_SCALARS = {
     "HICACHE_SIZE_GB": "32",
     "TARGET_OVERRIDES": '{"text_config":{"rope_parameters":{}}}',
     # The extracted block runs in isolation, so the shared helper that derives the
-    # target runner never executes: give it the value the TP1 fixture above selects.
+    # target runner never executes: give it the value the TP1 fixture above selects
+    # by default since 3.2.1, the packed SM12x selector.
     # Without it the recipe's one --moe-runner-backend argument is an unbound
     # variable and none of these capacity checks can build any argv at all.
-    "PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4",
+    "PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4_penny",
     # Same for the static fraction the same helper selects from the topology.
     "PENNY_MEM_FRACTION_STATIC": "0.97",
     "IMAGE_PROCESSOR_BACKEND": "pil",
