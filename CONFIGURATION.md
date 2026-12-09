@@ -223,11 +223,20 @@ export PENNY_MM_PREPROCESS_CACHE_SIZE_MB=3072
 | `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | 4 | Host thread caps for the launched process; set larger to retain a deliberate configuration. |
 | `NUMPY_MADVISE_HUGEPAGE` | `0` | Avoids observed huge-page compaction stalls during CPU image-array allocation; `1` restores NumPy's default. Read at import, so changing it needs a restart. System huge-page policy and GPU pools are untouched. |
 
+### Flash-Next FR-Spec settings
+
+| Setting | Default | Notes |
+|---|---|---|
+| `PENNY_MOE_RUNNER_BACKEND` | `flashinfer_sm12x_nvfp4` at TP1 and TP2 | Select `flashinfer_sm12x_nvfp4_penny` at TP1 to pack FP8 expert scales losslessly at startup and free GPU memory for the KV pool. Use `flashinfer_cutlass` for the TP2 control. The selector takes effect on restart and preserves the cache format. |
+| `TOKENIZERS_PARALLELISM` | `true` | Enables the tokenizer's parallel path for eligible long text prompts. Set `false` to use serial tokenization, then restart. |
+
+Both settings can be exported for a native launch, saved through the container configurator, or set in the Compose `.env`.
+
 ### Container routing settings
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0` | Use matching launch files. You can pin the [verified image digest](docker/pennyroyal/README.md#start-and-verify). An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. The shared image cache requires 3.1.6 or newer. |
+| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. The shared image cache requires 3.1.6 or newer. |
 | `PENNYROYAL_PORT` / `--port` | 8001 | Published API port. |
 | `PENNYROYAL_USER` / `--user`, `USER_ID`/`GROUP_ID` | `1000:1000` | Numeric identity that must own the writable cache mounts. |
 | `PENNYROYAL_STARTUP` / `--startup` | `config/start-flash-next-frspec.sh` | Selected host startup file; the whole directory is mounted read-only at `/config`. |
@@ -238,7 +247,9 @@ environment when you set them: `SGLANG_HICACHE_NIXL_MAX_CACHE_GB`,
 `SGLANG_HICACHE_TORCH_PINNED_ALLOC`, `SGLANG_SM120_ONLINE_MXFP8`,
 `SGLANG_FORWARD_UNKNOWN_TOOLS`, `PENNY_PLE_NVME_MODEL`, `MAX_TOTAL_TOKENS`,
 `PENNY_REASONING_EFFORT`, `NCCL_P2P_DISABLE`,
-`FLASHINFER_GDN_FP16_ACCUM_MMA`. The disk-tier-only key is dropped entirely
+`FLASHINFER_GDN_FP16_ACCUM_MMA`, `PENNY_MOE_RUNNER_BACKEND`,
+`TOKENIZERS_PARALLELISM`, and the four wide verification overrides. The
+disk-tier-only key is dropped entirely
 from a launch generated with `NIXL=off`.
 
 The native-MTP width policy travels the same route: a generated or shipped
