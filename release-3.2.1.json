@@ -233,6 +233,11 @@
       "number": 222,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/222",
       "change": "Release notes and qualification"
+    },
+    {
+      "number": 223,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/223",
+      "change": "Restore the reviewed TP2 README wording after the merge"
     }
   ]
 }
