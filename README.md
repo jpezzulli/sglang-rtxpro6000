@@ -56,7 +56,7 @@ The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six reque
 
 ## Qualification
 
-[3.2.1 qualification](RESULTS.md#penny-royal-321) covers the December 8 native run, cache recovery, and local container smoke. The table below records the December 3 qualification of 3.2.0.
+[3.2.1 qualification](RESULTS.md#penny-royal-321) covers the December 8 native run, cache recovery, and GPU checks on both the local and hosted images. The table below records the December 3 qualification of 3.2.0.
 
 | December 3 check | Result on one RTX PRO 6000 |
 |---|---|

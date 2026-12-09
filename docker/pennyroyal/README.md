@@ -155,11 +155,11 @@ requested there by name instead of ignoring it.
 From your launch folder, start the tested image with the default Flash-Next FR-Spec recipe. It needs only the target checkpoint.
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1'
+IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88'
 ./run.sh --image "$IMAGE"
 ```
 
-Compose accepts the same reference in its `PENNYROYAL_IMAGE` setting. To pin the image, set `PENNYROYAL_IMAGE` to the digest for the release you are running.
+For Compose, set `PENNYROYAL_IMAGE` to the same reference.
 
 The script runs `docker run` in the foreground and shows the server logs.
 Docker pulls the image if needed. Wait for API readiness, then check it from

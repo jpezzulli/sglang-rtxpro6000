@@ -31,7 +31,7 @@ On TP1 FR-Spec, the default `flashinfer_sm12x_nvfp4_penny` uses lossless packed 
 
 The target uses FastSafetensors 0.5.0 for faster weight loading. Shards containing RAM-backed PLE n-gram rows use the buffered CPU reader. The remaining shards use FastSafetensors with host staging on the qualified system. The native NEXTN head shares this checkpoint. Its loader examines the safetensors headers for MTP weight names before reading any weight payloads. On the measured RAM-backed checkpoint, only 3 of 206 shards contained weights the head needed. The build pairs FlashInfer 0.7.5.post1 with CuTe DSL 4.8.0. [Build guide](BUILD.md) · [Weight loader](python/sglang/srt/model_loader/loader.py)
 
-Eligible dense projections, HyperConnection mix weights and the output head use row-wise weight-only FP8 on SM120. For eligible verification batches with 17–64 rows, the TP1 launch enables wide W8A16 projection and output-head kernels and Triton HC MIX2. Smaller batches retain the low-row paths. The qualified run also enabled PDL and adaptive target autotuning. Both switches default off. [Online FP8](FP8.md) · [Launch controls](BUILD.md#operator-tuning)
+Eligible dense projections, HyperConnection mix weights and the output head use row-wise weight-only FP8 on SM120. For eligible verification batches with 17–64 rows, the single-GPU and two-GPU FR-Spec launches enable wide W8A16 projection and output-head kernels and Triton HC MIX2. Smaller batches retain the low-row paths. The qualified run also enabled PDL and adaptive target autotuning. Both switches default off. [Online FP8](FP8.md) · [Launch controls](BUILD.md#operator-tuning)
 
 ## Qualified configuration matrix
 

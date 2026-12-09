@@ -158,9 +158,37 @@
         "mamba_slots": 24,
         "gpu_kv_tokens": 1185664,
         "lan_reply": "READY"
-      }
+      },
+      "flashinfer_sm120_module_sha256": "ea9e679494178e8b348a41636593c0535307afdc21ac9657652be733263200bb"
     },
-    "hosted": null
+    "hosted": {
+      "source": "b98b459f0a9ce3170a9b42714ffb8bf33e8d1673",
+      "workflow": "https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48244830401",
+      "build_tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:build-b98b459f0a9ce3170a9b42714ffb8bf33e8d1673",
+      "image": "ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88",
+      "index_digest": "sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88",
+      "linux_amd64_manifest": "sha256:97991a0e5acbc066a2a3b35fe5d5008ab1b3e3a193e28f08594e12a159865b1b",
+      "config_digest": "sha256:e1df9db6b40d2ca1928d83864c8e940f7aea3efe8251f431450fef01f07a6923",
+      "compressed_layer_bytes": 7784933035,
+      "image_parity_entries": 233,
+      "python": "3.12.13",
+      "flashinfer_sm120_aot": "0.7.5.post1",
+      "flashinfer_sm120_module_sha256": "d406af11c010178c3714c592669a48e7ed8dc05c085409cf3e5192f53f7c3f56",
+      "nixl_posix": "available",
+      "image_bytes": 16499663309,
+      "tp1_default_smoke": {
+        "scale_mode": "packed",
+        "selector": "unset",
+        "max_requests": 4,
+        "mamba_slots": 24,
+        "gpu_kv_tokens": 1387072,
+        "lan_reply": "READY",
+        "dependent_tool_calls": [
+          "lookup_customer",
+          "list_orders"
+        ]
+      }
+    }
   },
   "tp2": {
     "combined_321": "CPU launcher/config checks",

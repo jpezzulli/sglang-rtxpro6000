@@ -256,13 +256,13 @@ These are the versions used for the release. A fresh native install can
 resolve newer versions of unpinned packages. Use the release container for
 the packaged environment.
 
-The December 3 baseline captured 232 native distributions on Python 3.12.13 with source `8e3106c31d12` and FastSafetensors 0.5.0. The editable package metadata still named its earlier checkout. The image records its own build revision and reports Penny Royal 3.2.0. [Release record](release-3.2.json)
+The 3.2.1 pre-build inventory covered 232 native distributions on Python 3.12.13. Both images passed all 233 package checks, including the image-only `types-PyYAML` package. Each reported Penny Royal 3.2.1 from build revision `b98b459f0a9`. [3.2.1 release record](release-3.2.1.json)
 
 <a id="operator-tuning"></a>
 
 ### Operator tuning and wide verification
 
-On TP1 the Flash-Next recipes enable `QWEN_J_WIDE_FP8LIN`, `QWEN_EP_HC_WIDE`, `QWEN_I_WIDE_LMHEAD`, and `QWEN_A_MQA_DEC_GRP`. They control dense projections, HyperConnection mix, the output head, and grouped QSA index scoring. The launcher respects explicit overrides and leaves the four switches unset by default on other topologies.
+The Flash-Next recipes enable four wider verification paths on one GPU. The two-GPU FR-Spec recipe enables them too. `QWEN_J_WIDE_FP8LIN`, `QWEN_EP_HC_WIDE`, `QWEN_I_WIDE_LMHEAD`, and `QWEN_A_MQA_DEC_GRP` control dense projections, HyperConnection mix, the output head, and grouped QSA index scoring respectively. Each accepts an explicit override.
 
 The December 3 run also set `SGLANG_TRITON_PDL=1` and `SGLANG_ADAPTIVE_TARGET_AUTOTUNE=1`. Both default off. For native execution export an override before launching. For a container, set it in the mounted startup file or explicitly pass it in the container environment. [Backend guide](BACKENDS.md) · [Measurement settings](RESULTS.md#penny-royal-32-december-3-2026)
 
