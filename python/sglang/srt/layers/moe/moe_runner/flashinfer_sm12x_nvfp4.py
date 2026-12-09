@@ -147,6 +147,10 @@ def sm12x_nvfp4_rejection_reason(
     compute_dtype: Optional[str],
     concurrent_streams: bool,
     generic_module_offload: bool,
+    tp_size: int,
+    attention_data_parallel: bool,
+    context_parallel: bool,
+    pipeline_parallel: bool,
     moe_tp_size: int,
     moe_ep_size: int,
     a2a_backend: str,
@@ -163,6 +167,15 @@ def sm12x_nvfp4_rejection_reason(
     about model identity is inspected: what remains is the kernel's own dtype,
     topology and geometry contract, checked at the point the backend is asked for
     (``--moe-runner-backend flashinfer_cutlass`` remains the explicit alternative).
+    A two-rank MoE shard is admitted only for the plain two-GPU tensor-parallel
+    launch it was built for: the shard itself is SGLang's own (``moe_tp_size`` is
+    ``tp_size // ep_size // moe_dp_size``, reported by the live parallel context)
+    and the reduction stays in the model path that already runs it, so pipeline
+    stages and context-parallel ranks -- prefill or decode -- are out, as is
+    attention data parallelism. Whether a 64-aligned gated width can use the
+    modular operators is left to the pinned kernel's own ``_check_support``, which
+    refuses a non-default gated activation there -- it knows its equality and PDL
+    rules, this predicate does not.
     """
     if compute_dtype not in (None, "auto", "bfloat16"):
         return (
@@ -184,10 +197,25 @@ def sm12x_nvfp4_rejection_reason(
             "device. PLE embedding offload (--ple-offload-embedding and the "
             "buffered CPU n-gram reader) is a different path and is unaffected."
         )
-    if moe_tp_size != 1:
+    if moe_tp_size == 2 and (
+        tp_size != 2 or attention_data_parallel or context_parallel or pipeline_parallel
+    ):
         return (
-            f"moe_tp_size={moe_tp_size}: the kernel has no notion of an "
-            "expert-parallel or TP-sharded expert tensor"
+            f"moe_tp_size=2 from tp_size={tp_size}, with attention data parallelism "
+            f"{'on' if attention_data_parallel else 'off'}, context parallelism "
+            f"{'on' if context_parallel else 'off'} and pipeline parallelism "
+            f"{'on' if pipeline_parallel else 'off'}: this kernel is admitted for the "
+            "plain two-rank tensor-parallel launch only, where the shard SGLang "
+            "derives is exactly that pair and the tensor-parallel all-reduce already "
+            "in the model path combines the partial rows"
+        )
+    if moe_tp_size not in (1, 2):
+        return (
+            f"moe_tp_size={moe_tp_size}: only the unsharded layer and the plain "
+            "two-rank MoE shard are admitted; the shard is SGLang's own "
+            "``tp_size // ep_size // moe_dp_size`` group and the reduction stays "
+            "in the existing model path, so any wider or differently shaped "
+            "sharding has no path here"
         )
     if moe_ep_size != 1:
         return (
@@ -208,11 +236,6 @@ def sm12x_nvfp4_rejection_reason(
         return f"hidden_size={hidden_size} is not a multiple of 128"
     if intermediate_size % 64:
         return f"intermediate_size={intermediate_size} is not a multiple of 64"
-    if is_gated and intermediate_size % 128:
-        return (
-            f"intermediate_size={intermediate_size}: the modular gated operators "
-            "need a 128-aligned intermediate size"
-        )
     if not is_gated and intermediate_size < 128:
         return (
             f"intermediate_size={intermediate_size}: the ReLU2 operators require at "

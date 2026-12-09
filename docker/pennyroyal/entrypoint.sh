@@ -16,7 +16,8 @@ export PENNY_PLE_PLUGIN_DIR="$REPO_ROOT/.ple-nvme"
 # NCCL env), so normalize them away before the recipes read them.
 for optional in PENNY_REASONING_EFFORT TP_SIZE NCCL_P2P_DISABLE PENNY_MTP_POLICY \
     PENNY_MM_PREPROCESS_CACHE_DIR PENNY_MM_PREPROCESS_CACHE_SIZE_MB SERVED_MODEL_NAME \
-    PENNY_MOE_RUNNER_BACKEND; do
+    PENNY_MOE_RUNNER_BACKEND QWEN_J_WIDE_FP8LIN QWEN_EP_HC_WIDE QWEN_I_WIDE_LMHEAD \
+    QWEN_A_MQA_DEC_GRP; do
   if [[ -z ${!optional:-} ]]; then unset "$optional"; fi
 done
 

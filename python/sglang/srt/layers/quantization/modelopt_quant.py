@@ -3152,18 +3152,34 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         if moe_runner_backend.is_flashinfer_sm12x_nvfp4():
             import sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4  # noqa: F401
+            from sglang.srt.arg_groups.overrides import resolved_view
             from sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4 import (
                 sm12x_nvfp4_rejection_reason,
             )
             from sglang.srt.layers.moe.utils import get_moe_a2a_backend
-            from sglang.srt.runtime_context import get_server_args
+            from sglang.srt.runtime_context import get_parallel, get_server_args
 
             server_args = get_server_args()
+            parallel = get_parallel()
+            resolved = resolved_view(server_args)
             reason = sm12x_nvfp4_rejection_reason(
                 compute_dtype=server_args.dtype,
                 concurrent_streams=server_args.enable_pdmux,
                 generic_module_offload=server_args.cpu_offload_gb > 0
                 or server_args.offload_group_size > 0,
+                # The live topology, not the launch width: moe_tp_size is derived
+                # from full TP divided by EP and MoE-DP, so a wider launch, attention
+                # DP or any CP can report a two-rank shard that is not the plain TP2
+                # pair this candidate covers. Decode CP is the same kind of extra
+                # rank, and a pipeline stage moves the layer off this pair.
+                tp_size=parallel.tp_size,
+                attention_data_parallel=parallel.attn_dp_size > 1,
+                context_parallel=(
+                    parallel.attn_cp_size > 1
+                    or parallel.dcp_enabled
+                    or resolved.enable_prefill_cp
+                ),
+                pipeline_parallel=parallel.pp_size > 1,
                 moe_tp_size=layer.moe_tp_size,
                 moe_ep_size=layer.moe_ep_size,
                 a2a_backend=get_moe_a2a_backend().value,

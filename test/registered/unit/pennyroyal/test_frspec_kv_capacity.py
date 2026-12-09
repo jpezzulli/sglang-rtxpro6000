@@ -49,6 +49,13 @@ BLOCK_SCALARS = {
     "PREFILL_CHUNK_SIZE": "4096",
     "HICACHE_SIZE_GB": "32",
     "TARGET_OVERRIDES": '{"text_config":{"rope_parameters":{}}}',
+    # The extracted block runs in isolation, so the shared helper that derives the
+    # target runner never executes: give it the value the TP1 fixture above selects.
+    # Without it the recipe's one --moe-runner-backend argument is an unbound
+    # variable and none of these capacity checks can build any argv at all.
+    "PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4",
+    # Same for the static fraction the same helper selects from the topology.
+    "PENNY_MEM_FRACTION_STATIC": "0.97",
     "IMAGE_PROCESSOR_BACKEND": "pil",
     "CHAT_TEMPLATE": str(CONFIGS / "templates" / "froggeric-v22.5.jinja"),
     "TOKEN_MAP": str(CONFIGS / "frspec" / "flash-next-64k.pt"),

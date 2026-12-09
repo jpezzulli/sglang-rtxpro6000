@@ -28,8 +28,11 @@
 #     switch, and `hc_norm_mix2_supported` narrows the path to this base's
 #     exact-SM120 rowwise-FP8 HC4 / hidden 2560 / rank 320 shapes, to
 #     contiguous CUDA BF16 activations of 1..16 rows, and to what the kernels
-#     cannot guarantee (K1's atomics under deterministic inference, and TP > 1,
-#     which keeps the existing path until hardware says otherwise).
+#     cannot guarantee (K1's atomics under deterministic inference, and tensor
+#     parallelism, where two ranks running the same replicated mix weights can
+#     round a mixed row differently: TP2 is admitted only for the separately
+#     swept wide launcher, by its own flag, and TP > 2 keeps the existing path
+#     outright).
 """Non-persistent HC per-branch norm + low-rank mix for decode-size batches.
 
 The persistent variant in ``hc_mix_triton`` serializes the down projection, a
@@ -71,18 +74,76 @@ import triton.language as tl
 from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
 
 _HC_MIX2_MAX_ROWS = 16
+# The wide launcher's own ceiling (hillclimb_hc_wide.MAX_ROWS, repeated rather
+# than imported because that module imports these kernels).
+_HC_MIX2_WIDE_MAX_ROWS = 64
 
 
 def _hillclimb_hc_wide() -> bool:
     # Local patch (2026-11-24, lever E'): serve 17..64 rows (NEXTN verify at bs 5..16) with the same
     # three MIX2 kernels, ROWS padded to 32/64 (hillclimb_hc_wide.py). Rows <= 16 are untouched.
+    # From 3.2.0-tp2-test on this flag is also what opens TP2, at those 17..64
+    # rows and nowhere else (see hc_norm_mix2_supported); 3.2.1 defaults it on at
+    # that topology, where the flag is still what a single-lever opt-out names.
     import os
 
     return os.environ.get("QWEN_EP_HC_WIDE", "0").lower() in ("1", "true", "yes", "on")
 
 
 def _mix2_max_rows() -> int:
-    return 64 if _hillclimb_hc_wide() else _HC_MIX2_MAX_ROWS
+    return _HC_MIX2_WIDE_MAX_ROWS if _hillclimb_hc_wide() else _HC_MIX2_MAX_ROWS
+
+
+def _effective_deterministic_inference() -> bool:
+    """Is this run deterministic, as the published configuration resolved it?
+
+    `hc_mix_triton._deterministic_inference` reads the flag the operator typed, and a
+    run can be deterministic without it: ``--rl-on-policy-target fsdp`` declares the
+    field true during resolution, so the raw attribute stays False while every
+    published view of the configuration says True. K1's split-K order is exactly what
+    deterministic inference promises to reproduce, so the TP2 window consults the
+    effective value. Fails closed: with no published exec bag there is nothing to
+    trust, and the experimental route is simply not taken.
+    """
+    try:
+        from sglang.srt.runtime_context import get_exec
+
+        return bool(get_exec().deterministic.enable_deterministic_inference)
+    except Exception:
+        return True
+
+
+def _plain_two_rank_tp() -> bool:
+    """Is the running topology exactly two tensor-parallel ranks, and nothing else?
+
+    Only reached from the flagged TP2 window. MIX2's split-K atomics have no order
+    to pin, so the pair has to be the whole configuration: full TP2, a two-way MoE
+    TP shard with EP1 and MoE-DP1, one pipeline stage, no attention data
+    parallelism, and no context parallelism in either the prefill or the decode
+    phase. The published parallel bag answers that, including what an argument
+    override decided; the live group says the shard really is those two ranks. No
+    published context (an early probe, a unit test, a tool) means no experimental
+    route -- never a guess that this is TP1.
+    """
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        config = parallel.config
+        return (
+            config.tp_size == 2
+            and config.dp_size == 1
+            and config.pp_size == 1
+            and config.ep_size == 1
+            and config.moe_dp_size == 1
+            and config.attn_cp_size == 1
+            and config.dcp_size <= 1
+            and not config.enable_dp_attention
+            and not config.enable_prefill_cp
+            and parallel.moe_tp_size == 2
+        )
+    except Exception:
+        return False
 
 
 # Donor FP8 geometry: bench_hc_mix2_fp8.py medians on the HC shapes. K1's wide
@@ -291,7 +352,7 @@ _tp_size_cached = None
 
 
 def _tp_size() -> int:
-    """Tensor-parallel width, as configured. MIX2 stays off above 1 for now.
+    """Tensor-parallel width, as configured. MIX2 stays off above 2 entirely.
 
     Only a successful read is cached. The gate is consulted before activation
     eligibility, so a probe made while no ServerArgs is published must default
@@ -365,18 +426,43 @@ def hc_norm_mix2_supported(
     The donor's guard plus this fork's narrowing: exact SM120, the swept HC4 /
     2560 / 320 shapes, the resident rowwise-FP8 pair, and no atomics under
     deterministic inference (K1's split-K order is not reproducible across
-    launches) or under tensor parallelism.
+    launches). Above TP1 the same rule applies to the ranks: TP2 admits only the
+    QWEN_EP_HC_WIDE launcher over its 17..64 rows, only on the plain two-rank
+    tensor-parallel launch, and only for a run the resolved configuration says is not
+    deterministic; TP > 2 admits nothing.
     """
     from sglang.srt.layers.hc_mix_triton import _deterministic_inference
 
     lowrank = _HC_MIX2_LOWRANK
-    if _deterministic_inference() or _tp_size() > 1:
+    rows = hyper_input.shape[0] if hyper_input.dim() == 2 else 0
+    tp_size = _tp_size()
+    if _deterministic_inference() or tp_size > 2:
+        return False
+    if tp_size == 2 and not (
+        _hillclimb_hc_wide()
+        and _HC_MIX2_MAX_ROWS < rows <= _HC_MIX2_WIDE_MAX_ROWS
+        and not _effective_deterministic_inference()
+        and _plain_two_rank_tp()
+    ):
+        # TP2 has no 3.2 serving confirmation, and K1 accumulates the down
+        # projection with device-scope atomics whose order is not reproducible
+        # across launches: on two ranks each running the same replicated mix
+        # weights, that can round a mixed row differently, and the all-reduced
+        # expert output inherits the difference. So TP2 opens only for the
+        # separately swept wide launcher (QWEN_EP_HC_WIDE, rows 17..64, the
+        # window NEXTN verify reaches at batch 5..16) over the plain two-rank
+        # topology, which the operator or the launcher default names, and the resident
+        # 1..16-row launch keeps the existing path. The run also has to be one the
+        # published configuration says is not deterministic -- which includes the
+        # runs where a flag the operator never typed made it deterministic. Nothing
+        # here synchronises the ranks or makes the atomics deterministic; a wider TP
+        # keeps the existing path outright.
         return False
     if not (
         hyper_input.is_cuda
         and hyper_input.dim() == 2
         and hyper_input.dtype == torch.bfloat16
-        and 1 <= hyper_input.shape[0] <= _mix2_max_rows()
+        and 1 <= rows <= _mix2_max_rows()
         and hyper_input.shape[1] == hc * hs
         and hyper_input.is_contiguous()
         and hc == _HC_MIX2_HC

@@ -156,6 +156,8 @@ fi
 # Select the qualified wide-verify paths (TP-aware; see the helper). This is the
 # alternate CUTLASS target path: it names no target-runner flag and lets SM120
 # auto-resolution pick flashinfer_cutlass, so it carries no FR-Spec / SM12x claim.
+# It names no profile to the helper either: the two-rank promotion belongs to the
+# FR-Spec launch beside this one, so TP2 keeps the untouched-shape fallback.
 source "$IMAGE_CONFIGS/qfn-execution.sh"
 pennyroyal_select_wide_verify "$TP_SIZE"
 COMPUTE_DTYPE=bfloat16

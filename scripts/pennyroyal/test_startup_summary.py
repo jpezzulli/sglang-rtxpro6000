@@ -415,10 +415,11 @@ class StartupSummaryTest(unittest.TestCase):
 
     # The FR-Spec native-MTP recipe is the one launcher whose static fraction is
     # an accepted, recorded change rather than a regression: .981 as booted in the
-    # v2.3-v3.0.2 records, and the measured .97 that the retained-MTP
-    # configuration update keeps for it. Any other value still has to match the
-    # base argv literally, and the 27B recipe's .92 is never normalised.
-    RETAINED_FRSPEC_FRACTIONS = ("0.981", "0.97")
+    # v2.3-v3.0.2 records, the measured .97 that the retained-MTP configuration
+    # update keeps for it on the topologies booted at it, and the .94 the two-card
+    # report ran clean at where .97 died mid-prefill. Any other value still has to
+    # match the base argv literally, and the 27B recipe's .92 is never normalised.
+    RETAINED_FRSPEC_FRACTIONS = ("0.981", "0.97", "0.94")
 
     @classmethod
     def _retained_frspec_fraction(cls, argv: list[str], launcher: str) -> list[str]:
@@ -491,10 +492,13 @@ class StartupSummaryTest(unittest.TestCase):
             "DRAFT_MODEL": "/models/draft model (small)",
             "TP_SIZE": "2",
             # The extracted block runs in isolation, so the shared helper that
-            # derives this never executes: give it the value TP2 selects (the
-            # CUTLASS fallback above TP1); _accepted_execution_stack verifies and
-            # removes the single runner flag the current block emits.
-            "PENNY_MOE_RUNNER_BACKEND": "flashinfer_cutlass",
+            # derives these never executes: give it the two values this fixture's
+            # TP2 selects (the SM12x runner the two-card report measured, the 0.94
+            # fraction it was clean at); _accepted_execution_stack verifies and
+            # removes the single runner flag the current block emits, and
+            # _retained_frspec_fraction the one fraction a topology moves.
+            "PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4",
+            "PENNY_MEM_FRACTION_STATIC": "0.94",
             "COMPUTE_DTYPE": "bfloat16",
             "KV_DTYPE": "fp8_e4m3",
             "TARGET_KV_DTYPE": "fp8_e4m3",

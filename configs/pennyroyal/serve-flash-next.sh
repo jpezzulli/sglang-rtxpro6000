@@ -100,7 +100,9 @@ fi
 # Select the qualified wide-verify paths (TP-aware; see the helper). This native
 # NEXTN recipe is the alternate CUTLASS target path: it names no target-runner flag
 # and leaves SM120 auto-resolution to flashinfer_cutlass, so it carries no FR-Spec /
-# SM12x target claim. It shares the model-level wide verify levers and the loader.
+# SM12x target claim. It shares the model-level wide verify levers and the loader,
+# and it names no profile to the helper: the two-rank report is the FR-Spec launch's,
+# so on TP2 this recipe keeps the untouched-shape fallback, as it keeps its 0.981.
 source "$SCRIPT_DIR/qfn-execution.sh"
 pennyroyal_select_wide_verify "$TP_SIZE"
 COMPUTE_DTYPE=bfloat16

@@ -93,11 +93,20 @@ def resolved(monkeypatch, sm120, **fields):
 
 
 def geometry(**fields):
-    """A predicate call: TP1/EP1 standard dispatch unless overridden."""
+    """A predicate call: the plain one- or two-rank launch, EP1, standard dispatch.
+
+    ``tp_size`` travels with ``moe_tp_size`` because the latter is derived from full
+    TP divided by EP and MoE-DP: the two-rank shard is only what it sounds like on
+    the plain two-GPU tensor-parallel launch, with attention DP and CP out.
+    """
     base = dict(
         compute_dtype="auto",
         concurrent_streams=False,
         generic_module_offload=False,
+        tp_size=1,
+        attention_data_parallel=False,
+        context_parallel=False,
+        pipeline_parallel=False,
         moe_tp_size=1,
         moe_ep_size=1,
         a2a_backend="none",
@@ -388,7 +397,8 @@ def test_the_new_backend_is_a_first_choice_selection_by_name():
         ({"compute_dtype": "float32"}, "BF16"),
         ({"concurrent_streams": True}, "pdmux"),
         ({"generic_module_offload": True}, "--cpu-offload-gb"),
-        ({"moe_tp_size": 2}, "moe_tp_size"),
+        ({"moe_tp_size": 3}, "moe_tp_size"),
+        ({"moe_tp_size": 4}, "moe_tp_size"),
         ({"moe_ep_size": 4}, "moe_ep_size"),
         ({"a2a_backend": "deepep"}, "moe_a2a_backend"),
         ({"activation": "gelu"}, "activation"),
@@ -404,7 +414,30 @@ def test_the_new_backend_is_a_first_choice_selection_by_name():
         ({"gemm1_alpha": 1.702}, "gemm1_alpha"),
         ({"hidden_size": 2500}, "multiple of 128"),
         ({"intermediate_size": 672}, "multiple of 64"),
-        ({"intermediate_size": 704}, "128-aligned"),
+        # A two-rank MoE shard that is not the plain TP2 pair: full TP4 with
+        # MoE-DP2 derives the same moe_tp_size, and attention DP/CP move the rows.
+        ({"moe_tp_size": 2, "tp_size": 4}, "moe_tp_size=2 from tp_size=4"),
+        ({"moe_tp_size": 2, "tp_size": 8}, "moe_tp_size=2 from tp_size=8"),
+        ({"moe_tp_size": 2, "attention_data_parallel": True}, "data parallelism on"),
+        ({"moe_tp_size": 2, "context_parallel": True}, "context parallelism on"),
+        ({"moe_tp_size": 2, "pipeline_parallel": True}, "pipeline parallelism on"),
+        # Expert parallelism and any non-standard dispatch stay refused at TP2 too.
+        (
+            {"moe_tp_size": 2, "tp_size": 2, "moe_ep_size": 2},
+            "moe_ep_size",
+        ),
+        (
+            {"moe_tp_size": 2, "tp_size": 2, "a2a_backend": "deepep"},
+            "moe_a2a_backend",
+        ),
+        (
+            {"moe_tp_size": 2, "tp_size": 2, "concurrent_streams": True},
+            "pdmux",
+        ),
+        (
+            {"moe_tp_size": 2, "tp_size": 2, "generic_module_offload": True},
+            "--cpu-offload-gb",
+        ),
     ],
 )
 def test_the_kernel_contract_refuses_what_it_cannot_run(fields, needle):
@@ -425,11 +458,247 @@ def test_the_kernel_contract_refuses_what_it_cannot_run(fields, needle):
         ),
         pytest.param({"compute_dtype": "bfloat16"}, id="explicit-bf16"),
         pytest.param({"gemm1_alpha": None, "compute_dtype": None}, id="unset-dtype"),
+        # The experimental 3.2.0-tp2-test route: the ordinary two-way MoE TP shard
+        # of the maintained geometry, 320 gated rows per rank, default SwiGLU.
+        pytest.param(
+            {"moe_tp_size": 2, "tp_size": 2, "intermediate_size": 320},
+            id="moe-tp2-default-swiglu",
+        ),
+        pytest.param(
+            {
+                "moe_tp_size": 2,
+                "tp_size": 2,
+                "intermediate_size": 320,
+                "compute_dtype": "bfloat16",
+            },
+            id="moe-tp2-explicit-bf16",
+        ),
+        pytest.param(
+            {"moe_tp_size": 1, "intermediate_size": 640}, id="moe-tp1-regression"
+        ),
+        # A 64-aligned gated width is admitted at any rank count: the monolithic
+        # kernel takes it, and only the modular chain refuses it -- which is the
+        # pinned kernel's own call, over the activation it is handed.
+        pytest.param({"intermediate_size": 704}, id="gated-64-aligned-width"),
+        # A one-rank MoE shard inside a wider launch is what the kernel always ran.
+        pytest.param(
+            {"moe_tp_size": 1, "tp_size": 4, "intermediate_size": 640},
+            id="moe-tp1-inside-tp4",
+        ),
     ],
 )
 def test_the_contract_admits_the_qfn_geometry_and_its_variants(fields):
     """No benchmark geometry is baked in: the gate is the published rules."""
     assert sm12x.sm12x_nvfp4_rejection_reason(**geometry(**fields)) is None
+
+
+@needs_runtime
+def test_the_gate_leaves_the_modular_algebra_to_the_pinned_kernel():
+    """Our predicate states no modular-activation rule of its own.
+
+    ``SM12xNvfp4Runner._requires_native`` decides the modular chain from an explicit
+    PDL and from ``activation != SwiGLU()``, a dataclass equality that folds the
+    float32-max clamp into the default -- a rule an integer predicate here cannot
+    restate without drifting. The kernel applies it in ``_check_support``, which
+    ``build()`` calls before ``prepare()`` writes a single packed byte, so a
+    64-aligned gated width with a genuinely non-default activation still fails
+    loudly and still leaves the loaded parameters alone.
+    """
+    gate = inspect.getsource(sm12x.sm12x_nvfp4_rejection_reason)
+    assert gate.count("% 128") == 1, "only the hidden-size rule is ours"
+    assert "_check_support" in gate, "the delegation is named at the refusal omitted"
+    publish = inspect.getsource(
+        ModelOptNvFp4FusedMoEMethod._prepare_sm12x_nvfp4_experts
+    )
+    assert publish.index("Sm12xNvfp4Experts.build(") < publish.index(
+        "quant_info.experts.prepare("
+    ), "the kernel's refusal has to precede the in-place write"
+    call = inspect.getsource(ModelOptNvFp4FusedMoEMethod.create_moe_runner)
+    assert "get_parallel()" in call and "parallel.attn_dp_size" in call, (
+        "the topology is read from the live parallel context, so a two-rank shard "
+        "derived inside a wider or data-parallel launch cannot look like TP2"
+    )
+    assert "parallel.dcp_enabled" in call and "parallel.pp_size" in call, (
+        "decode context parallelism and a pipeline stage are the same kind of extra "
+        "rank as prefill CP, so the guard has to see them too"
+    )
+
+
+@needs_runtime
+def test_the_pinned_activation_equality_is_what_decides_the_modular_route():
+    """The activation this layer hands the donor, against the pinned default.
+
+    Needs the pinned FlashInfer: it is the donor's ``SwiGLU`` equality, not this
+    file's, that says which clamp limits mean "default SwiGLU" (and which do not).
+    """
+    import torch
+
+    api = pytest.importorskip(
+        "flashinfer.fused_moe.api",
+        reason="the SwiGLU equality that decides this is the donor's, not this file's",
+    )
+    runners = pytest.importorskip("flashinfer.fused_moe.runners")
+
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+    def handed(**fields):
+        # The two names _activation_config actually reaches for, so the assertion is
+        # about the activation this layer would hand the donor, not about a device.
+        return sm12x._activation_config(
+            {"SwiGLU": api.SwiGLU, "ReLU2": api.ReLU2},
+            MoeRunnerConfig(activation="silu", is_gated=True, **fields),
+        )
+
+    assert handed() == api.SwiGLU()
+    # Existing precedence: a zero --gemm1-clamp-limit with no swiglu_limit resolves
+    # to unspecified, so this layer is the default activation.
+    assert handed(gemm1_clamp_limit=0) == api.SwiGLU()
+    # The donor folds its own "no limit" sentinel into the default: the positive
+    # float32 maximum is the identity, not a modular request.
+    assert handed(swiglu_limit=torch.finfo(torch.float32).max) == api.SwiGLU()
+    assert handed(gemm1_clamp_limit=7.0) != api.SwiGLU()
+    # A zero swiglu limit is not a default-equal value either: the pinned
+    # constructor refuses it outright, so this layer never reaches the modular
+    # decision carrying one, and no predicate here gets to guess about it.
+    with pytest.raises(ValueError, match="limit must be positive"):
+        handed(swiglu_limit=0)
+    source = inspect.getsource(runners.SM12xNvfp4Runner)
+    flat = " ".join(source.split())
+    assert "inter % 128 and self._requires_native()" in flat, (
+        "the modular width rule this predicate declines to duplicate; if the donor "
+        "moves it, this test and the docstring both have to move"
+    )
+    assert "self.config.execution.enable_pdl is True" in flat
+    assert "activation != SwiGLU()" in flat
+
+
+@needs_runtime
+def test_the_pinned_kernel_admits_the_shard_and_refuses_the_clamp(monkeypatch):
+    """The donor's own check_support, on CPU, with only the device getters mocked.
+
+    What the launch-time gate's delegation buys, shown by the kernel that would run
+    it: the plain 320-wide shard with the default activation is admitted, the same
+    width with a finite clamp or an explicit PDL is refused, and the aligned 640 the
+    qualified TP1 launch uses is admitted either way. Nothing launches and no device
+    is needed: ``_check_support`` asks three getters, and the CuTe compile step is
+    the only thing replaced.
+    """
+    import dataclasses
+
+    import torch
+
+    _flashinfer()
+    importlib.import_module("flashinfer.fused_moe.api")
+    runners = importlib.import_module("flashinfer.fused_moe.runners")
+    monkeypatch.setattr(
+        importlib.import_module("flashinfer.jit.cpp_ext"),
+        "get_cuda_version",
+        lambda: SimpleNamespace(major=13),
+    )
+    monkeypatch.setattr(
+        importlib.import_module("flashinfer.cute_dsl"),
+        "is_cute_dsl_available",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        importlib.import_module("flashinfer.utils"),
+        "get_compute_capability",
+        lambda device: (12, 0),
+    )
+
+    captured: dict = {}
+
+    class CpuProbe(runners.SM12xNvfp4Runner):
+        """Support check real; compiling the CuTe kernels needs the device."""
+
+        def __init__(self, config, device):
+            captured["config"] = config
+            super().__init__(config, device)
+
+        def build(self) -> None:
+            return None
+
+    # is_flashinfer_available also wants a CUDA device, which is right at runtime
+    # and irrelevant to a support check on a CPU box.
+    monkeypatch.setattr(sm12x, "is_flashinfer_available", lambda: True)
+    donor = sm12x._flashinfer_moe()
+    donor["SM12xNvfp4Runner"] = CpuProbe
+    monkeypatch.setattr(sm12x, "_flashinfer_moe", lambda: donor)
+    monkeypatch.setattr(sm12x, "cutedsl_moe_max_num_tokens", lambda: 4096)
+    monkeypatch.setattr(
+        sm12x,
+        "get_server_args",
+        lambda: SimpleNamespace(max_prefill_buffer_tokens=lambda: 4096),
+    )
+    monkeypatch.setattr(
+        sm12x,
+        "get_exec",
+        lambda: SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(backend="disabled", bs=None, max_bs=None)
+                )
+            )
+        ),
+    )
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+    def build(intermediate_size, **runner_fields):
+        sm12x.Sm12xNvfp4Experts.build(
+            num_local_experts=512,
+            top_k=10,
+            hidden_size=2560,
+            intermediate_size=intermediate_size,
+            runner_config=MoeRunnerConfig(
+                activation="silu", is_gated=True, **runner_fields
+            ),
+            device=torch.device("cpu"),
+        )
+
+    # The TP2 shard and the qualified TP1 width, with and without a clamp that
+    # forces the modular operators onto an aligned or a 64-aligned gated width.
+    build(320)
+    build(640)
+    build(640, swiglu_limit=7.0)
+    with pytest.raises(NotImplementedError, match="modular gated"):
+        build(320, swiglu_limit=7.0)
+
+    # The same rule's other trigger, on the configuration this integration really
+    # builds: it passes the stock ExecutionConfig, so PDL is unset and cannot force
+    # the modular chain -- while an explicit enable_pdl would, on this shard.
+    build(320)
+    config = captured["config"]
+    assert CpuProbe(config, torch.device("cpu"))._requires_native() is False
+    with_pdl = dataclasses.replace(
+        config, execution=dataclasses.replace(config.execution, enable_pdl=True)
+    )
+    with pytest.raises(NotImplementedError, match="modular gated"):
+        CpuProbe(with_pdl, torch.device("cpu")).check_support()
+
+
+@needs_runtime
+def test_both_tp2_rank_slices_repack_their_scales_in_place():
+    """The 320-wide shard needs no padding, on either rank, in both scale tensors.
+
+    The publish path refuses to leave a second copy of the experts beside the
+    loaded parameters, so it requires the donor's swizzled scale grid to have the
+    element count the registered parameter already holds. At TP2 those parameters
+    are 640x160 (320 gate plus 320 up rows, one E4M3 scale per 16 hidden columns)
+    and 2560x20 (one per 16 of the 320 sharded columns): both are whole 128x4
+    tiles, exactly as the TP1 1280x160 / 2560x40 pair already was.
+    """
+    hidden, shard = 2560, 320
+    packed_w2_columns, block_scale_columns = shard // 2, shard // 16
+    assert (packed_w2_columns, block_scale_columns) == (160, 20)
+    for rows, columns in ((2 * shard, hidden), (hidden, shard)):
+        loaded = rows * (columns // 16)
+        swizzled = sm12x._pad(rows, 128) * sm12x._pad(columns // 16, 4)
+        assert loaded == swizzled, (rows, columns, loaded, swizzled)
+    # And the same arithmetic on the TP1 layer the kernel already runs.
+    for rows, columns in ((2 * 640, hidden), (hidden, 640)):
+        assert rows * (columns // 16) == sm12x._pad(rows, 128) * sm12x._pad(
+            columns // 16, 4
+        )
 
 
 @needs_runtime
