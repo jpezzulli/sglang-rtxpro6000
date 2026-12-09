@@ -27,7 +27,7 @@
 #                              The two choices are separate and must agree.
 #   --nvme-ple                 keep the io_uring-permitting seccomp setting for the
 #                              independent NVMe PLE reader while NIXL is off
-#   --image NAME               container image (default: v3.2.0)
+#   --image NAME               container image (default: v3.2.1)
 #   --port HOST_PORT           published server port (default: 8001)
 #   --gpu IDS                  GPU id list, e.g. 0 or 0,1 (default: 0)
 #   --models DIR               host models root, mounted read-only at /models
@@ -73,7 +73,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # --- Your host settings ------------------------------------------------------
-IMAGE="${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0}"
+IMAGE="${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1}"
 STARTUP="${PENNYROYAL_STARTUP:-$SCRIPT_DIR/config/start-flash-next-frspec.sh}"
 # Empty means: use the NIXL config the selected startup script names itself.
 NIXL_CONFIG="${PENNYROYAL_NIXL_CONFIG:-}"
@@ -172,7 +172,7 @@ if [[ -n "${SERVED_MODEL_NAME:-}" ]]; then
   docker_args+=(-e "SERVED_MODEL_NAME=$SERVED_MODEL_NAME")
 fi
 
-# Forward the five execution-path overrides the Flash-Next startup files read at
+# Forward the execution-path overrides the Flash-Next startup files read at
 # dispatch (the TP2 target MoE runner choice and the four wide verify levers, which
 # 3.2.1 defaults on for the two-rank launch) so the downloadable image can still run
 # the CUTLASS control or drop one lever without editing the mounted script. Same rule
@@ -185,7 +185,7 @@ fi
 # '-e NAME=value' pair added to the docker arguments below (or a direct docker run)
 # still reaches the launched server.
 for opt_in in PENNY_MOE_RUNNER_BACKEND QWEN_J_WIDE_FP8LIN QWEN_EP_HC_WIDE \
-    QWEN_I_WIDE_LMHEAD QWEN_A_MQA_DEC_GRP; do
+    QWEN_I_WIDE_LMHEAD QWEN_A_MQA_DEC_GRP TOKENIZERS_PARALLELISM; do
   saved=no
   for argument in "${docker_args[@]}"; do
     [[ "$argument" == "$opt_in="* ]] && saved=yes
@@ -194,15 +194,6 @@ for opt_in in PENNY_MOE_RUNNER_BACKEND QWEN_J_WIDE_FP8LIN QWEN_EP_HC_WIDE \
     docker_args+=(-e "$opt_in=${!opt_in}")
   fi
 done
-
-# Forward an explicit tokenizer-parallelism opt-in the same way: one -e pair, and
-# only when the caller exported it, so an ordinary launch is unchanged and an
-# unset value keeps the startup files' qualified false. This is the knob the
-# long-chat parallel prompt encoder needs (tokenizers' rayon pool), and the host
-# boundary is where a container operator sets it without editing the mounted file.
-if [[ -n "${TOKENIZERS_PARALLELISM:-}" ]]; then
-  docker_args+=(-e "TOKENIZERS_PARALLELISM=$TOKENIZERS_PARALLELISM")
-fi
 
 # Mount the script's directory, not the file, and keep every custom location
 # working the same way: its own directory lands on /config (or /nixl-config).

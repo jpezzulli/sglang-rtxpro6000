@@ -286,17 +286,12 @@ def test_next_profiles_default_the_accepted_gdn_mode(tmp_path):
         assert opted_out["namespace"] == server_env["namespace"], startup
 
 
-def test_tokenizer_parallelism_stays_off_unless_the_operator_asks(tmp_path):
-    # The maintained Flash-Next FR-Spec recipe keeps the qualified false, so every
-    # qualified launch stays exactly what it was, and an operator's explicit choice
-    # reaches the server process on every route that decides it for itself: the
-    # native recipe, the operator's mounted startup file and the image's built-in
-    # profile. An explicit false survives (the parallel encoder stays off) and so
-    # does an explicit true, which is what lets the existing long-chat encoder
-    # actually run on the rayon pool.
+def test_frspec_tokenizer_parallelism_defaults_on_and_accepts_opt_out(tmp_path):
+    # Native, mounted and built-in FR-Spec recipes all carry the same default.
+    # Explicit false gives operators the serial path.
     config = prepared_config(tmp_path, "start-flash-next-frspec.sh")
     for setting, expected in (
-        (None, "false"),  # unset: the qualified default
+        (None, "true"),  # unset: the recipe default
         ("false", "false"),
         ("true", "true"),
     ):
@@ -373,7 +368,7 @@ def test_the_host_boundary_forwards_the_tokenizer_opt_in(tmp_path):
     container = REPO / "docker" / "pennyroyal"
     compose = yaml.safe_load((container / "compose.yaml").read_text())
     environment = compose["services"]["pennyroyal"]["environment"]
-    assert environment["TOKENIZERS_PARALLELISM"] == "${TOKENIZERS_PARALLELISM:-false}"
+    assert environment["TOKENIZERS_PARALLELISM"] == "${TOKENIZERS_PARALLELISM:-}"
     assert (
         "\n#TOKENIZERS_PARALLELISM=false\n" in (container / ".env.example").read_text()
     )
