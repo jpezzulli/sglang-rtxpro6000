@@ -85,8 +85,8 @@ case "$SGLANG_MM_PREPROCESS_DEVICE" in
   cuda:*) IMAGE_PROCESSOR_BACKEND=torchvision ;;
   *) echo "Choose SGLANG_MM_PREPROCESS_DEVICE=cpu or cuda:N" >&2; exit 1 ;;
 esac
-# Expert block scales of the SM12x NVFP4 target MoE: prepared (the qualified default) or
-# packed. The choice is the runner name, one selection at startup: flashinfer_sm12x_nvfp4
+# Expert block scales of the SM12x NVFP4 target MoE: packed (the qualified TP1 default)
+# or prepared (the FR-Spec TP2 default). The choice is the runner name, one selection at startup: flashinfer_sm12x_nvfp4
 # keeps each Flash-Next layer's E4M3 expert block scales exactly as the donor prepared them,
 # and flashinfer_sm12x_nvfp4_penny keeps them in a 4-bit range-plus-literal container --
 # tile-ordered gate and up beside a physically ordered down -- which the decode kernel
@@ -103,7 +103,8 @@ esac
 # quantized draft, pdmux or batch overlap, the CUDA-IPC weight cache, CPU offload) is refused
 # rather than left quietly uncompressed, and every hot weight update is refused. The
 # unquantized FR-Spec draft, the DFlash2 profiles and the 27B startup file never select it.
-# Pass -e PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny to opt in; it is the only
+# Unset selects the packed default at TP1; pass -e PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4
+# to keep the prepared scales there, the FR-Spec TP2 default. The name is the only
 # input this choice has: the private packing flag this selector replaces is retired, read by
 # neither launcher nor server. An image built before the selector has no case for
 # the packed name, and the check below says so rather than booting prepared scales.
