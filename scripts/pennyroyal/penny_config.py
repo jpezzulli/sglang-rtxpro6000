@@ -1643,8 +1643,7 @@ def _device_count_issue(
     route = (
         "the native launcher exports this list as CUDA_VISIBLE_DEVICES"
         if native
-        else "the generated run.sh reserves exactly this list with "
-        "--gpus device=…"
+        else "the generated run.sh reserves exactly this list with " "--gpus device=…"
     )
     example = "0,1" if required < 3 else "0,1,2"
     ids, junk = device_selection(listed)
@@ -1782,7 +1781,21 @@ def _topology_issues(plan: Plan, environ: dict[str, str]) -> None:
     # device more rather than one of the ranks.
     pinned = PROFILE_PINNED_KEYS.get(plan.config.profile, {}).get("TP_SIZE", "")
     wanted = pinned or plan.env.get("TP_SIZE", "")
-    tp = int(wanted) if _POSITIVE_INT_RE.match(wanted) else 1
+    try:
+        rank_count = validate_value(
+            specs_for(plan.config.mode)["TP_SIZE"], wanted or "1", "launch settings"
+        )
+        tp = int(rank_count)
+    except (ConfigError, ValueError):
+        plan.issues.append(
+            Issue(
+                "error",
+                f"Invalid TP_SIZE={wanted!r}. Enter a positive integer such as 1 or 2.",
+                key="TP_SIZE",
+                overridable=False,
+            )
+        )
+        return
     required = tp
     sidecar = ""
     preprocess = plan.env.get("SGLANG_MM_PREPROCESS_DEVICE", "")
@@ -1881,6 +1894,26 @@ def _adopt_generated_launch_settings(
     gpu = _frozen_assignment(run_text, _FROZEN_GPU_RE)
     if gpu is None:
         return  # no generated launch here, or not the narrow emitted form
+    # A plain ./run.sh uses the profile chosen when this folder was generated.
+    # An explicit CLI profile instead supplies its own --startup argument.
+    if not plan.config.cli_profile:
+        lines = run_text.splitlines()
+        for profile, filename in STARTUP_BY_PROFILE.items():
+            if (
+                filename != startup_name
+                and f'STARTUP="$SCRIPT_DIR/config/{filename}"' in lines
+            ):
+                plan.issues.append(
+                    Issue(
+                        "error",
+                        f"run.sh selects {profile} ({filename}), but the settings select "
+                        f"{plan.config.profile}. Use the matching settings or regenerate "
+                        "the container folder for the new profile.",
+                        key=PROFILE_KEY,
+                        overridable=False,
+                    )
+                )
+                return
     # run.sh forwards the selector only when its own arguments do not state it,
     # and then from the caller's environment: a value somebody has since written
     # into the settings file reaches this folder only when it is regenerated.
@@ -1898,8 +1931,8 @@ def _adopt_generated_launch_settings(
             frozen[name] = value
     for name, value in frozen.items():
         plan.env[name] = value
-        plan.origins[name] = selector_origin if name == MOE_RUNNER_KEY else (
-            "generated launch files"
+        plan.origins[name] = (
+            selector_origin if name == MOE_RUNNER_KEY else ("generated launch files")
         )
 
 

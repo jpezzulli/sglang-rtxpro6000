@@ -1183,8 +1183,13 @@ class NativePlanTests(FixtureMixin):
         ).errors
         self.assertIn("mixes indices with UUIDs", errors[0].message)
         self.assertNotIn("needs 2 distinct GPU device(s)", errors[0].message)
-        self.assertEqual(self.native_plan(self.native_env(TP_SIZE="2"), environ={
-            "CUDA_VISIBLE_DEVICES": "GPU-abcdef,GPU-12345"}).errors, [])
+        self.assertEqual(
+            self.native_plan(
+                self.native_env(TP_SIZE="2"),
+                environ={"CUDA_VISIBLE_DEVICES": "GPU-abcdef,GPU-12345"},
+            ).errors,
+            [],
+        )
         self.assertEqual(self.native_plan(self.native_env(GPU="GPU-abcdef")).errors, [])
 
     def test_an_inherited_device_list_is_parsed_by_the_same_rules(self):
@@ -2156,6 +2161,36 @@ class ContainerPlanTests(FixtureMixin):
         pc.write_container_files(plan)
         return plan
 
+    def test_invalid_rank_fails_for_inherited_and_generated_values(self):
+        values = self.base_values()
+        native = self.native_plan(self.native_env(), environ={"TP_SIZE": "01"})
+        container = self.container_plan(values, environ={"TP_SIZE": "01"})
+        self.regenerate({**values, "NVIDIA_GPU": "0,1", "TP_SIZE": "2"})
+        startup = Path(values["LAUNCH_DIR"]) / "config" / pc.STARTUP_BY_PROFILE["next"]
+        text = startup.read_text()
+        self.assertIn("TP_SIZE=2\n", text)
+        startup.write_text(text.replace("TP_SIZE=2\n", "TP_SIZE=01\n", 1))
+        existing = self.container_plan(values)
+        for plan in (native, container, existing):
+            with self.subTest(source=plan.config.source, mode=plan.config.mode):
+                self.assertTrue(
+                    any(e.key == "TP_SIZE" and not e.overridable for e in plan.errors),
+                    plan.errors,
+                )
+
+    def test_existing_folder_reports_profile_mismatch_before_launch(self):
+        values = self.base_values()
+        self.regenerate(values, profile="next-plain")
+        env = {pc.MOE_RUNNER_KEY: pc.PACKED_MOE_RUNNER}
+        plan = self.container_plan(values, profile="next", environ=env)
+        message = self.messages(plan, "error")
+        self.assertIn(pc.STARTUP_BY_PROFILE["next-plain"], message)
+        self.assertIn("regenerate", message)
+        proposal = pc.build_plan(
+            "container", plan.config, env, repo_root=self.repo, adopt_generated=False
+        )
+        self.assertEqual(proposal.errors, [])
+
     def test_a_generated_folder_is_judged_on_the_topology_it_froze(self):
         # The review's repro: a pair saved with TP_SIZE inherited and the expert
         # scales left unsaid. The startup file froze TP_SIZE=2 and run.sh
@@ -2214,9 +2249,7 @@ class ContainerPlanTests(FixtureMixin):
         proposed = self.container_plan(
             saved, environ={"TP_SIZE": "2"}, adopt_generated=False
         )
-        self.assertIn(
-            "packed scales are single-rank", self.messages(proposed, "error")
-        )
+        self.assertIn("packed scales are single-rank", self.messages(proposed, "error"))
         self.assertIn("it is saved in", self.messages(proposed, "error"))
 
     def test_a_frozen_device_list_is_the_device_list_this_folder_has(self):
@@ -2275,9 +2308,7 @@ class ContainerPlanTests(FixtureMixin):
             [],
             "independent abbreviations stay two devices",
         )
-        self.assertEqual(
-            self.native_plan(self.native_env(GPU=full)).errors, []
-        )
+        self.assertEqual(self.native_plan(self.native_env(GPU=full)).errors, [])
         self.assertEqual(
             self.container_plan(
                 {**self.base_values(), "TP_SIZE": "2", "NVIDIA_GPU": f"GPU-0123,{full}"}

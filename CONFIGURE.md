@@ -72,58 +72,22 @@ and manage the files yourself. Restart the server to apply changed settings.
 ## What the settings mean
 
 - **Profile.** Choose `next` for Flash-Next with FR-Spec (the default) or `next-plain` for full-vocabulary NEXTN. The wizard also preserves previously saved [legacy profiles](CONFIGURATION.md#legacy-profiles).
-- **GPUs:** the device question takes one GPU index or UUID, or a
-  comma-separated list of them (`0,1`) when the model is split across cards.
-  Setup and `--check` read that one list offline — no GPU, driver, Docker or
-  model access — against the settings the launch will really use: `TP_SIZE`
-  (the advanced section; unset keeps the recipe's TP1), plus a
-  `SGLANG_MM_PREPROCESS_DEVICE=cuda:N` sidecar outside the model ranks, which
-  counts as one more device in that same list rather than as one of the ranks.
-  Every member has to be a device id named once: an empty or malformed member
-  proves no device at all, a repeated id (`0,00` is index 0 twice) is refused
-  rather than quietly deduplicated because the CUDA visibility parser refuses
-  such a list, and natively a list that mixes indices with UUIDs is read only up
-  to the first UUID, so it cannot show a two-rank launch its ranks — and neither
-  can an abbreviation beside the longer id it is the start of, which names one
-  card (or none) rather than two. A list too narrow for the ranks is reported
-  rather than called ready, and it cannot be
-  saved over: repair the device list or the rank count, or cancel. Natively the
-  list is exported as `CUDA_VISIBLE_DEVICES`; a blank `CUDA_VISIBLE_DEVICES=`
-  there is the legacy form that asks the recipe for its own `0..TP_SIZE-1`,
-  which this check accepts and sizes the sidecar against. In the container the
-  same list becomes `--gpus "device=0,1"`, and Docker device ids keep their own
-  meaning. TP2 needs two RTX PRO 6000 inference GPUs.
-- **A generated container folder is checked on what it froze.** `run.sh` and the
-  startup script carry the device list, `TP_SIZE` and the preprocessing device
-  they were saved with — and a save writes those same values into the settings it
-  generated the folder from, so an inherited rank count cannot leave the two
-  disagreeing. The container reads only those files, so `--check` on an existing
-  folder reads the narrow emitted lines (`GPU=`, `TP_SIZE=`,
-  `export SGLANG_MM_PREPROCESS_DEVICE=`) instead of trusting a shell that has
-  since changed. That read belongs to checking a folder that exists: a save,
-  including a re-save over an existing setup, is validated on its own answers, so
-  the folder being left behind cannot approve a set that would not start, and the
-  exact files a save is about to write are checked before the first byte.
-  A selector the folder froze in its `docker` arguments is read the same way; one
-  it never emitted is inherited from your current environment at launch and is
-  judged as inherited — a value later written into the settings file alone
-  reaches that folder only when it is regenerated. Nothing is executed or parsed
-  as shell, a value the launcher itself takes from the environment is not treated
-  as frozen, and the native path is unaffected. An order here is the order the
-  launch receives the devices (the recipes pin `CUDA_DEVICE_ORDER=PCI_BUS_ID`),
-  not proof of physical slot order: `nvidia-smi -L` stays the way to tell cards
-  apart. A `run.sh` you hand-edit, or a `--gpu` you pass when starting it,
-  chooses devices again after setup.
-- **Expert block scales:** packed scales
-  (`PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny`) are the FR-Spec
-  default at TP1 and are single-rank only. At TP_SIZE=2 an unset or blank
-  selector selects the model's default scales (`flashinfer_sm12x_nvfp4`), and
-  `flashinfer_cutlass` is the optional CUTLASS control; the `next-plain` recipe
-  runs CUTLASS at any topology and has no SM12x target to pack. Saving the
-  packed name where the launch cannot carry it is reported by setup and
-  `--check`, naming the saved line, the frozen `-e` pair or the inherited
-  variable to clear, rather than started and refused by the recipe. There is no
-  backend menu: every other value is the recipe's own choice.
+- **GPUs.** For two RTX PRO 6000 inference GPUs, enter `0,1` at the GPU prompt
+  and select `TP_SIZE=2` in advanced settings. List each device once. Native
+  setups also accept a list of distinct GPU UUIDs. An image-processing sidecar
+  needs its own entry if it runs outside the model ranks. For example, reserve
+  `0,1,2` for two model ranks and a sidecar on `cuda:2`.
+- **Expert scales.** One-GPU FR-Spec uses packed scales by default. Two-GPU
+  FR-Spec uses the model’s default scales. If a saved or exported
+  `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny` prevents a two-GPU
+  launch, clear it and regenerate the folder. The plain NEXTN recipe uses CUTLASS.
+- **Checking a container setup.** `--check` reads the device selection, rank
+  count and scale selector from the generated launch files. If the launcher
+  leaves the selector unset, it takes the value from your shell. If you change
+  the profile in your settings, regenerate the folder before launching it.
+  Saving checks the proposed settings and writes a new folder, leaving the old
+  one available. Device checks run offline. Confirm physical GPU IDs with
+  `nvidia-smi -L`.
 - **HiCache:** RAM prefix-cache size in decimal GB. Profile defaults are 32 GB
   for Flash-Next and 96 GB for 27B. On either DFlash2 profile the draft keeps
   its own host cache on top of that figure, so the saved number is not the whole

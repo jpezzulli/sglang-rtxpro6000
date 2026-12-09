@@ -911,7 +911,9 @@ def run_session(
             for issue in issues
             if issue.key
             and issue.key in specs
-            and (issue.key in answers or issue.key in preserved)
+            and (
+                not issue.overridable or issue.key in answers or issue.key in preserved
+            )
         ]
         choices = sorted({issue.key for issue in correctable})
         cache_errors = [issue for issue in issues if issue.key in pc.MM_CACHE_KEYS]
@@ -988,13 +990,21 @@ def run_session(
         # later check without that export still reads the real topology.
         for name in ("TP_SIZE", "SGLANG_MM_PREPROCESS_DEVICE", pc.MOE_RUNNER_KEY):
             value = plan.env.get(name, "")
-            if value and name not in answers:
+            if value and name not in config.values and name not in config.unknown:
                 answers[name] = value
         body = proposed_text()
-        config = pc.config_from_text(mode, body, new_config, "this save")
+        try:
+            config = pc.config_from_text(mode, body, new_config, "this save")
+        except pc.ConfigError as exc:
+            prompt.say(f"Cannot save: {exc}")
+            return 4
         plan = pc.build_plan(
             mode, config, environ, repo_root=repo_root, adopt_generated=False
         )
+        for issue in plan.errors:
+            if not issue.overridable:
+                prompt.say(f"Cannot save: {issue.message}")
+                return 4
     generated = []
     try:
         generated = _generated_container_files(mode, plan)

@@ -1277,6 +1277,38 @@ class SetupSessionTests(FixtureMixin):
         )
         return code, out.getvalue()
 
+    def test_resave_keeps_an_explicit_scale_selector_once(self):
+        given = self.container_wizard_setup()
+        key = pc.MOE_RUNNER_KEY
+        selector = "flashinfer_sm12x_nvfp4"
+        code, output = self.run_container_wizard(
+            self.base / "first.env",
+            {**given, "NVIDIA_GPU": "0,1"},
+            {"TP_SIZE": "2", key: selector},
+        )
+        self.assertEqual(code, 0, output)
+        first = saved_settings(output)
+        code, output = self.run_container_wizard(first, {}, {key: pc.PACKED_MOE_RUNNER})
+        self.assertEqual(code, 0, output)
+        second = saved_settings(output)
+        self.assertNotEqual(second, first)
+        saved = pc.read_env_file(second)
+        self.assertEqual(saved[key], selector)
+        run_sh = Path(saved["LAUNCH_DIR"]) / "run.sh"
+        self.assertEqual(run_sh.read_text().count(f"  -e {key}={selector}\n"), 1)
+
+    def test_invalid_inherited_rank_can_be_repaired_before_save(self):
+        given = self.container_wizard_setup()
+        code, output = self.run_container_wizard(
+            self.base / "first.env",
+            {**given, "NVIDIA_GPU": "0,1"},
+            {"TP_SIZE": "01"},
+            tail=("n", "1", "2", "y"),
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("re-enter TP_SIZE", output)
+        self.assertEqual(pc.read_env_file(saved_settings(output))["TP_SIZE"], "2")
+
     def test_a_resave_is_validated_on_its_own_answers_not_the_old_folder(self):
         # Review 3's repro: generate at TP2 on a pair, rerun the wizard against
         # the settings that save wrote, keep two ranks and select one GPU. The
