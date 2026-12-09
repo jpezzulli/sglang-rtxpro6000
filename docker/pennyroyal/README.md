@@ -159,7 +159,7 @@ IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1'
 ./run.sh --image "$IMAGE"
 ```
 
-Compose accepts the same reference in its `PENNYROYAL_IMAGE` setting. To pin the image by digest, use `ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:ed9014de1bed79554b58a1309557b68343340f0079a5f61354b31e7962457281`. [Image verification](../../release-3.2.json)
+Compose accepts the same reference in its `PENNYROYAL_IMAGE` setting. To pin the image, set `PENNYROYAL_IMAGE` to the digest for the release you are running.
 
 The script runs `docker run` in the foreground and shows the server logs.
 Docker pulls the image if needed. Wait for API readiness, then check it from

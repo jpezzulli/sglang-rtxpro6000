@@ -139,13 +139,13 @@ def test_the_qfn_recipe_selects_the_backend_without_widening_the_interface():
     recipes = REPO / "configs" / "pennyroyal"
     qfn = (recipes / "serve-flash-next-frspec.sh").read_text()
     # Both recipe variants use the shared FR-Spec topology policy. The policy
-    # keeps the operator's explicit packed choice on TP1.
+    # defaults the packed scales on TP1 and keeps the operator's explicit name.
     assert '--moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND"' in qfn, qfn
     assert (
         'pennyroyal_frspec_moe_runner "$TP_SIZE" frspec' in qfn
     ), "the recipe must select the runner through the shared helper"
     selector = (recipes / "qfn-execution.sh").read_text()
-    assert '${requested:-flashinfer_sm12x_nvfp4}' in selector
+    assert '${requested:-flashinfer_sm12x_nvfp4_penny}' in selector
     assert "flashinfer_sm12x_nvfp4" in selector and "flashinfer_cutlass" in selector
     assert 'launch_args+=("$@")' not in qfn, "$@ was added to the launcher interface"
     assert (
