@@ -17,7 +17,7 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 
 - **17.75% more GPU KV cache.** Single-GPU FR-Spec now packs FP8 expert scales losslessly using four-bit offsets. A modified FlashInfer kernel reads the packed scales directly. On our RTX PRO 6000 this made room for **201,408 more cached tokens**. Compared with 3.2.0, mean decode throughput was **3.5% lower with one request** and **2.3% lower with six**. We’ve submitted a paper on this compression method to arXiv. We’ll add the link here once arXiv approves it. [Measurements](RESULTS.md#packed-expert-scales)
 - **Parallel tokenization for long chats.** The FR-Spec recipe enables the verified fast-tokenizer path by default. Set `TOKENIZERS_PARALLELISM=false` for serial encoding.
-- **Two-GPU FR-Spec.** The recipe adopts prepared SM12x, wider verification and the 0.94 static memory fraction from the community TP2 test image. Thanks to @thatcori and @paulorsjr for their field tests. [3.2.1 notes](RELEASE_NOTES_3.2.1.md) · [TP2 reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+- **Two-GPU FR-Spec.** The recipe uses FlashInfer SM12x with the model’s default scales, wider verification and the 0.94 static memory fraction from the community TP2 test image. Thanks to @thatcori and @paulorsjr for their field tests. [3.2.1 notes](RELEASE_NOTES_3.2.1.md) · [TP2 reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
 
 ## What's new in 3.2
 
@@ -34,7 +34,7 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 
 ## Performance
 
-In the 3.2.1 single-GPU qualification with prepared expert scales, native mean / sampled peak decode was **225.67 / 398.24 tok/s** at one request, **555.17 / 728.77** across four, and **665.52 / 1,114.15** across six. [3.2.1 settings and interval counts](RESULTS.md#penny-royal-321)
+In the 3.2.1 single-GPU qualification with the model’s default FP8 expert scales, native mean / sampled peak decode was **225.67 / 398.24 tok/s** at one request, **555.17 / 728.77** across four, and **665.52 / 1,114.15** across six. [3.2.1 settings and interval counts](RESULTS.md#penny-royal-321)
 
 ### 3.2.0 measurements
 

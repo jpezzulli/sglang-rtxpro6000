@@ -22,14 +22,14 @@ case "$SGLANG_MM_PREPROCESS_DEVICE" in
   cuda:*) IMAGE_PROCESSOR_BACKEND=torchvision ;;
   *) echo "Choose SGLANG_MM_PREPROCESS_DEVICE=cpu or cuda:N" >&2; exit 1 ;;
 esac
-# Expert block scales of the SM12x NVFP4 target MoE: packed (the qualified TP1 default)
-# or prepared (the FR-Spec TP2 default). The choice is the runner name, one selection at startup:
+# Expert block scales of the SM12x NVFP4 target MoE: packed scales on TP1, the model’s default scales on TP2.
+# The choice is the runner name, one selection at startup:
 # --moe-runner-backend flashinfer_sm12x_nvfp4 keeps each Flash-Next layer's E4M3 block
-# scales exactly as the donor prepared them, and --moe-runner-backend
+# scales in their default format, and --moe-runner-backend
 # flashinfer_sm12x_nvfp4_penny keeps them in a 4-bit range-plus-literal container --
 # tile-ordered gate and up beside a physically ordered down -- which the decode kernel
 # decodes in place, so no layer holds its scales twice.
-# The modular prefill chain reads prepared scales only where its own producers cannot stage
+# The modular prefill chain reads uncompressed scales only where its own producers cannot stage
 # the container, and every launch of the qualified TP1 policy stages it in the kernel: the
 # canonical scratch the packed bytes are verified against is therefore sized and reported
 # during the weight load and handed back before the KV pool is profiled. A launch that
@@ -44,9 +44,9 @@ esac
 # python/sglang/srt/layers/moe/moe_runner/sm12x_csf.py.
 # The helper below resolves the selector, so the recipe and its mounted copy cannot drift.
 # Export PENNY_MOE_RUNNER_BACKEND before the helper below runs to choose by name; unset or
-# empty at TP1 selects the packed default, naming flashinfer_sm12x_nvfp4 keeps the prepared
+# empty at TP1 selects the packed default, naming flashinfer_sm12x_nvfp4 keeps the model’s default
 # scales there, and an image built before the selector has no case for the packed name, and
-# the check below says so rather than booting the prepared scales and calling that the default.
+# the check below reports when the image cannot honor an explicit request for packed scales.
 
 # Accepted FlashInfer GDN fix: run the patched SM12x delta-rule prefill kernels
 # in FP16-accumulate MMA mode. This is the qualified default of the Flash-Next
@@ -128,10 +128,10 @@ pennyroyal_select_wide_verify "$TP_SIZE" frspec
 # image's. An image published before the expert-scale selector resolves that selection
 # itself, to the topology default, and has no case for the packed name at all: mounted onto
 # one (or run through the generated launch, or through the image's own profile) this file
-# would boot the prepared scales under an operator who asked for packed ones, which is the
+# would boot the model’s default scales under an operator who asked for packed ones, which is the
 # same silent ignore the selector exists to close. So ask, once the helper has had its turn,
 # whether this image carried the name it was given, and refuse a request it dropped. An
-# ordinary launch, and one that names the prepared scales, are the launch this image ran
+# ordinary launch, and one that names the model’s default scales, are the launch this image ran
 # before and after.
 penny_moe_runner_requested="${PENNY_MOE_RUNNER_BACKEND:-}"
 pennyroyal_frspec_moe_runner "$TP_SIZE" frspec
@@ -141,7 +141,7 @@ if [[ "$penny_moe_runner_requested" == flashinfer_sm12x_nvfp4_penny &&
   echo "launch helper selected '${PENNY_MOE_RUNNER_BACKEND:-nothing}' instead and has no case" >&2
   echo "for the name at all. Run an image built from this source -- build it, or point" >&2
   echo "PENNYROYAL_IMAGE at one and rebuild the generated launch -- and select the packed" >&2
-  echo "scales there. Prepared scales are unaffected on any image." >&2
+  echo "scales there. The model’s default scales still work on either image." >&2
   exit 1
 fi
 pennyroyal_frspec_mem_fraction "$TP_SIZE"

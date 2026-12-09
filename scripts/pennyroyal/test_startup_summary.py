@@ -38,7 +38,7 @@ class StartupSummaryTest(unittest.TestCase):
 
     def test_the_expert_scale_selector_is_reported_as_the_name_the_server_gets(self):
         # One startup selection decides whether a Flash-Next layer's FP8 expert block
-        # scales stay prepared or are packed, so the report has to name it: an operator
+        # scales use the default or packed format, so the report has to name it: an operator
         # should read the representation off this line rather than off the recipe.
         base = [
             "serve",
@@ -47,9 +47,11 @@ class StartupSummaryTest(unittest.TestCase):
             "--speculative-algorithm",
             "NEXTN",
         ]
-        prepared = self.summary(*base, "--moe-runner-backend", "flashinfer_sm12x_nvfp4")
+        default_scales = self.summary(
+            *base, "--moe-runner-backend", "flashinfer_sm12x_nvfp4"
+        )
         self.assertIn(
-            "MoE expert scales: prepared FP8 (flashinfer_sm12x_nvfp4)", prepared
+            "MoE expert scales: default FP8 (flashinfer_sm12x_nvfp4)", default_scales
         )
         packed = self.summary(
             *base, "--moe-runner-backend", "flashinfer_sm12x_nvfp4_penny"

@@ -24,7 +24,7 @@
   "changes": [
     "Lossless TP1 packing of the Flash-Next NVFP4 expert FP8 scales with direct staged reads and startup-only scratch.",
     "Parallel fast tokenization for eligible long text in the maintained FR-Spec recipe, with a serial override.",
-    "Prepared SM12x, four wider verification paths and 0.94 static memory fraction for TP2 FR-Spec."
+    "SM12x with the model’s default scales, four wider verification paths and 0.94 static memory fraction for TP2 FR-Spec."
   ],
   "capacity_switchback": {
     "source": "e62c1305904d3bccb281eccf1c3079f525bd02f9",
@@ -131,7 +131,7 @@
         "client_ttft_seconds": 48.56,
         "fresh_tilelang_triton_compilation": true
       },
-      "scope": "Earlier local image with prepared as the default. The GPU smoke explicitly selected packed."
+      "scope": "Earlier local image that used the model’s default FP8 scales on one GPU. The GPU smoke explicitly selected packed."
     },
     "local": {
       "source": "b98b459f0a9ce3170a9b42714ffb8bf33e8d1673",

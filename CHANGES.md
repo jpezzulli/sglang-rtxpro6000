@@ -2,7 +2,7 @@
 
 ## 3.2.1 — more GPU KV capacity, parallel tokenization and TP2 FR-Spec
 
-Lossless expert-scale packing added 201,408 GPU KV tokens in a matched single-GPU test. The FR-Spec recipe enables parallel tokenization for eligible long text requests. On two GPUs the recipe adopts the prepared SM12x backend and wider verification from the community test image. [Release notes](RELEASE_NOTES_3.2.1.md) · [Qualifications and measurements](RESULTS.md#penny-royal-321)
+Lossless expert-scale packing added 201,408 GPU KV tokens in a matched single-GPU test. The FR-Spec recipe enables parallel tokenization for eligible long text requests. On two GPUs the recipe uses SM12x with the model’s default scales and adopts wider verification from the community test image. [Release notes](RELEASE_NOTES_3.2.1.md) · [Qualifications and measurements](RESULTS.md#penny-royal-321)
 
 ## 3.2 — Flash-Next native NEXTN is the only maintained profile
 

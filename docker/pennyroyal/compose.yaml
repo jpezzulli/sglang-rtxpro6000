@@ -52,7 +52,7 @@ services:
       # the FR-Spec launcher accepts flashinfer_sm12x_nvfp4, the default there, and
       # flashinfer_cutlass for the control; at TP1 an empty value selects the
       # lossless packed scales (flashinfer_sm12x_nvfp4_penny, the default there)
-      # and naming flashinfer_sm12x_nvfp4 keeps the donor prepared scales. An
+      # and naming flashinfer_sm12x_nvfp4 uses the model’s default scales. An
       # explicit backend selection requires an image with selector support.
       # Set a wide verification lever to 0 to turn off that path. HC MIX2 runs on
       # TP2 over its 17..64 verify rows only.

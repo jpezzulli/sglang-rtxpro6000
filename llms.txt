@@ -16,7 +16,7 @@ As of 3.2, 27B and all DFlash2 recipes are deprecated. Their saved IDs and earli
 
 ## 3.2.1 qualification
 
-On one RTX PRO 6000, matched prepared and packed launches held 1,134,720 and 1,336,128 GPU KV tokens at C6/36. Packed scales are lossless and are the single-GPU FR-Spec default in 3.2.1. TP2 FR-Spec defaults to prepared SM12x. The local and hosted packed images each held 1,387,072 tokens at four request slots. FR-Spec enables parallel tokenization and accepts `TOKENIZERS_PARALLELISM=false`. [3.2.1 notes](RELEASE_NOTES_3.2.1.md) · [December 8 results](RESULTS.md#penny-royal-321)
+On one RTX PRO 6000, matched launches with the model’s default scales and with packed scales held 1,134,720 and 1,336,128 GPU KV tokens at C6/36. Packed scales are lossless and are the single-GPU FR-Spec default in 3.2.1. TP2 FR-Spec uses SM12x with the model’s default scales. The local and hosted packed images each held 1,387,072 tokens at four request slots. FR-Spec enables parallel tokenization and accepts `TOKENIZERS_PARALLELISM=false`. [3.2.1 notes](RELEASE_NOTES_3.2.1.md) · [December 8 results](RESULTS.md#penny-royal-321)
 
 ## December 3 qualification
 
