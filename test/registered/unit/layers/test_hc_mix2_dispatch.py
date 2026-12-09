@@ -209,6 +209,9 @@ def sm120(monkeypatch):
     monkeypatch.setattr(mix2, "_is_exact_sm120", lambda device: True)
     monkeypatch.setattr(mix2, "_tp_size_cached", 1)
     monkeypatch.setattr(hc_mix_triton, "_deterministic_inference", lambda: False)
+    # Every case below decides the wide lever for itself; a developer's own
+    # export must not move a TP1 expectation.
+    monkeypatch.delenv("QWEN_EP_HC_WIDE", raising=False)
     return mix2
 
 
@@ -284,9 +287,10 @@ def test_gate_rejects_other_hardware_tp_and_determinism(sm120, monkeypatch):
     args = (_attrs_tensor((4, K)), _attrs_tensor([K]), down, up, HC, HS)
     assert mix2.hc_norm_mix2_supported(*args) is True
 
-    # Larger row counts (the C6 W4 target's 24) and TP2 keep the existing path;
-    # so does deterministic inference, because K1 accumulates the down
-    # projection with device-scope atomics whose order is not reproducible.
+    # Larger row counts (the C6 W4 target's 24) and the unflagged TP2 decode width
+    # keep the existing path; so does deterministic inference, because K1
+    # accumulates the down projection with device-scope atomics whose order is not
+    # reproducible (see the TP2 window test for what the flag does open).
     monkeypatch.setattr(mix2, "_is_exact_sm120", lambda device: False)
     assert mix2.hc_norm_mix2_supported(*args) is False
     monkeypatch.setattr(mix2, "_is_exact_sm120", lambda device: True)
@@ -295,6 +299,100 @@ def test_gate_rejects_other_hardware_tp_and_determinism(sm120, monkeypatch):
     monkeypatch.setattr(mix2, "_tp_size", lambda: 1)
     monkeypatch.setattr(hc_mix_triton, "_deterministic_inference", lambda: True)
     assert mix2.hc_norm_mix2_supported(*args) is False
+
+
+GATE_ROWS = (1, 16, 17, 64, 65)
+NO_MIX2 = dict.fromkeys(GATE_ROWS, False)
+
+
+def test_the_tp2_wide_window_is_a_narrow_opt_in(sm120, monkeypatch):
+    """TP2 serves only the flagged 17..64-row window, and nothing wider.
+
+    Two ranks reproduce the same replicated mix weights with device-scope atomics
+    that fix no order, so no topology default opens TP2: QWEN_EP_HC_WIDE has to be
+    what opens it, it does not open the resident 1..16-row launch there, and TP > 2
+    and deterministic inference keep the existing path however it is set. The
+    window is assumed to sit on the plain two-rank launch here; the test after this
+    one is what the topology check adds.
+    """
+    down, up = _fp8_pair()
+
+    def matrix(tp, flag, deterministic=False):
+        monkeypatch.setattr(mix2, "_tp_size", lambda: tp)
+        # This matrix is the flag, the row window and the raw flag's determinism
+        # refusal. The next two tests are the topology and the resolved value.
+        monkeypatch.setattr(mix2, "_plain_two_rank_tp", lambda: True)
+        monkeypatch.setattr(
+            mix2, "_effective_deterministic_inference", lambda: deterministic
+        )
+        monkeypatch.setattr(
+            hc_mix_triton, "_deterministic_inference", lambda: deterministic
+        )
+        if flag:
+            monkeypatch.setenv("QWEN_EP_HC_WIDE", "1")
+        else:
+            monkeypatch.delenv("QWEN_EP_HC_WIDE", raising=False)
+        return {
+            rows: mix2.hc_norm_mix2_supported(
+                _attrs_tensor((rows, K)), _attrs_tensor([K]), down, up, HC, HS
+            )
+            for rows in GATE_ROWS
+        }
+
+    # TP1 is the qualified dispatch, flagged or not: 1..16 rows resident, and the
+    # lever E' window added on top of it when the flag names it.
+    resident = {1: True, 16: True, 17: False, 64: False, 65: False}
+    assert matrix(1, False) == resident
+    assert matrix(1, True) == {**resident, 17: True, 64: True}
+    # Unflagged TP2 changes nothing at all, and flagged TP2 opens the window only.
+    assert matrix(2, False) == NO_MIX2
+    assert matrix(2, True) == {1: False, 16: False, 17: True, 64: True, 65: False}
+    # Wider tensor parallelism never takes MIX2, and determinism outranks both.
+    assert matrix(4, False) == NO_MIX2
+    assert matrix(4, True) == NO_MIX2
+    assert matrix(1, True, deterministic=True) == NO_MIX2
+    assert matrix(2, True, deterministic=True) == NO_MIX2
+    # The window the gate opens is the window the launcher actually serves.
+    from sglang.srt.layers import hillclimb_hc_wide
+
+    assert mix2._HC_MIX2_WIDE_MAX_ROWS == hillclimb_hc_wide.MAX_ROWS
+
+
+def test_the_tp2_window_goes_to_the_wide_launcher(sm120, monkeypatch):
+    """The second rank adds no launch of its own: the window reaches lever E'.
+
+    The gate admits 17..64 rows on TP2 and the existing ``rows > 16`` dispatch hands
+    them to the swept wide launcher over the same three kernels, which is where the
+    accepted cross-rank rounding difference lives; the resident launch stays closed.
+    """
+    monkeypatch.setattr(mix2, "_tp_size", lambda: 2)
+    monkeypatch.setattr(mix2, "_plain_two_rank_tp", lambda: True)
+    monkeypatch.setattr(mix2, "_effective_deterministic_inference", lambda: False)
+    monkeypatch.setenv("QWEN_EP_HC_WIDE", "1")
+    seen = []
+    stub = types.ModuleType("sglang.srt.layers.hillclimb_hc_wide")
+
+    def wide(*args, **kwargs):
+        seen.append((args, kwargs))
+        return "mixed", "normed"
+
+    stub.hc_norm_mix2_wide = wide
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.hillclimb_hc_wide", stub)
+    hyper_input, norm_w, down, up = _resident_pair(seed=0, rows=17)
+    assert mix2.hc_norm_mix2(hyper_input, norm_w, EPS, down, up, HC, HS) == (
+        "mixed",
+        "normed",
+    )
+    assert len(seen) == 1
+    args, kwargs = seen[0]
+    assert args[0] is hyper_input and kwargs["hc"] == HC and kwargs["hs"] == HS
+    # One row fewer is refused at the gate, so it cannot reach either launcher.
+    assert (
+        mix2.hc_norm_mix2_supported(
+            _attrs_tensor((16, K)), _attrs_tensor([K]), down, up, HC, HS
+        )
+        is False
+    )
 
 
 def test_tp_size_is_read_from_the_runtime_context(sm120, monkeypatch):
@@ -532,6 +630,199 @@ def _bare_layer():
     layer.input_mix_weight_up = SimpleNamespace(weight=None)
     layer._mix_compute = lambda x, wd, wu, hc, hs: "mixed"
     return layer
+
+
+def _tp2_context(monkeypatch, deterministic=False, exec_bag=True, **leaves):
+    """Publish a TP2 configuration with one leaf moved away from plain.
+
+    The published ``parallel`` and ``exec.deterministic`` bags are what the gate
+    reads, including the live MoE shard it derives from TP, EP and MoE-DP. Pass
+    ``exec_bag=False`` for a context that cannot answer the determinism question.
+    """
+    bag = {
+        "tp_size": 2,
+        "dp_size": 1,
+        "pp_size": 1,
+        "ep_size": 1,
+        "moe_dp_size": 1,
+        "attn_cp_size": 1,
+        "dcp_size": 1,
+        "enable_dp_attention": False,
+        "enable_prefill_cp": False,
+    }
+    bag.update(leaves)
+    stub = types.ModuleType("sglang.srt.runtime_context")
+    stub.get_server_args = lambda: SimpleNamespace(tp_size=bag["tp_size"])
+    stub.get_parallel = lambda: SimpleNamespace(
+        config=SimpleNamespace(**bag),
+        moe_tp_size=bag["tp_size"] // bag["ep_size"] // bag["moe_dp_size"],
+    )
+    if exec_bag:
+        stub.get_exec = lambda: SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=deterministic)
+        )
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", stub)
+    monkeypatch.setattr(mix2, "_tp_size_cached", bag["tp_size"])
+    return bag
+
+
+def test_the_tp2_window_needs_the_plain_two_rank_launch(sm120, monkeypatch):
+    """The flag opens TP2, and only the launch that really is two plain ranks.
+
+    A two-rank MoE shard can be derived inside a wider tensor-parallel launch, and
+    attention data parallelism, context parallelism in either phase, expert
+    parallelism or a second pipeline stage all change which ranks hold which rows --
+    so each of them keeps MIX2 on the existing path even with QWEN_EP_HC_WIDE set,
+    a deterministic run has no business depending on atomic order at all, and no
+    published context at all is never treated as the experimental route.
+    """
+    down, up = _fp8_pair()
+    wide = _attrs_tensor((17, K))
+    args = (wide, _attrs_tensor([K]), down, up, HC, HS)
+
+    _tp2_context(monkeypatch)
+    # Unflagged TP2 is unchanged, and flagged TP2 on the plain pair opens the window.
+    assert mix2.hc_norm_mix2_supported(*args) is False
+    monkeypatch.setenv("QWEN_EP_HC_WIDE", "1")
+    assert mix2.hc_norm_mix2_supported(*args) is True
+
+    for name in (
+        "tp_size",
+        "dp_size",
+        "pp_size",
+        "ep_size",
+        "moe_dp_size",
+        "attn_cp_size",
+        "dcp_size",
+    ):
+        # Each of these is "not the plain pair": tp_size=2 stays, and the derived
+        # shard is what it is -- the two-way MoE shard of a TP4/MoE-DP2 launch
+        # included, which is why the width alone is not the answer.
+        leaves = {
+            "tp_size": 4,
+            "dp_size": 2,
+            "pp_size": 2,
+            "ep_size": 2,
+            "moe_dp_size": 2,
+            "attn_cp_size": 2,
+            "dcp_size": 2,
+        }
+        with monkeypatch.context() as patched:
+            _tp2_context(patched, **{name: leaves[name]})
+            patched.setenv("QWEN_EP_HC_WIDE", "1")
+            assert (
+                mix2.hc_norm_mix2_supported(*args) is False
+            ), f"{name}={leaves[name]} should keep the existing path"
+
+    for name in ("enable_dp_attention", "enable_prefill_cp"):
+        with monkeypatch.context() as patched:
+            _tp2_context(patched, **{name: True})
+            patched.setenv("QWEN_EP_HC_WIDE", "1")
+            assert mix2.hc_norm_mix2_supported(*args) is False, name
+
+    # A published deterministic run and a published context that cannot answer the
+    # determinism question at all both keep the existing path (fail closed).
+    for fields in ({"deterministic": True}, {"exec_bag": False}):
+        with monkeypatch.context() as patched:
+            _tp2_context(patched, **fields)
+            patched.setenv("QWEN_EP_HC_WIDE", "1")
+            assert mix2.hc_norm_mix2_supported(*args) is False, fields
+
+    # The derived shard alone cannot open the window: TP4 with MoE-DP2 is a
+    # two-rank MoE TP group inside a wider launch.
+    _tp2_context(monkeypatch, tp_size=4, moe_dp_size=2)
+    monkeypatch.setenv("QWEN_EP_HC_WIDE", "1")
+    assert mix2.hc_norm_mix2_supported(*args) is False
+
+    # An unpublished parallel configuration answers "not the experimental route"
+    # rather than guessing TP1, and it does not disturb the single-rank path.
+    monkeypatch.setattr(mix2, "_plain_two_rank_tp", lambda: False)
+    assert mix2.hc_norm_mix2_supported(*args) is False
+    monkeypatch.setattr(mix2, "_tp_size_cached", 1)
+    assert (
+        mix2.hc_norm_mix2_supported(_attrs_tensor((4, K)), *args[1:]) is True
+    ), "TP1 dispatch is untouched"
+
+
+def test_the_tp2_window_refuses_a_deterministic_run_the_flag_never_named(
+    sm120, monkeypatch
+):
+    """Real argument resolution and publish: rl_on_policy_target makes the run
+    deterministic while the operator's flag stays False.
+
+    Codex's reproduction, at 24 FP8 rows on CPU: the pre-existing refusal reads the
+    raw attribute and so does not fire, while every published view of the
+    configuration says deterministic -- so the TP2 window reads the published
+    ``exec.deterministic`` bag. The control case beside it keeps a nondeterministic
+    plain TP2 launch eligible, so this cannot be paid for by turning lever E' off.
+    Only the live parallel group (no NCCL in this suite) and the tensor attributes are
+    stood in; the parallel and exec bags are the ones ServerArgs resolved, and the
+    gate is shown not to need a model configuration.
+    """
+    sa_module = pytest.importorskip(
+        "sglang.srt.server_args", reason="the probe runs the real argument resolution"
+    )
+    rc = pytest.importorskip("sglang.srt.runtime_context")
+
+    down, up = _fp8_pair()
+    hyper = _attrs_tensor((24, K))
+    args = (hyper, _attrs_tensor([K]), down, up, HC, HS)
+    saved_env = dict(os.environ)
+    snapshot = rc.snapshot_context()
+
+    def eligible(**fields):
+        try:
+            server_args = sa_module.ServerArgs(model_path="dummy", tp_size=2, **fields)
+            server_args.resolve_once()
+
+            def no_model(self):
+                raise AssertionError("the MIX2 gate takes no model configuration")
+
+            with monkeypatch.context() as patched:
+                patched.setattr(sa_module.ServerArgs, "get_model_config", no_model)
+                server_args._handle_deterministic_inference()
+            rc.publish(server_args, role="scheduler")
+            # What the pre-existing refusal reads, in every case below.
+            assert server_args.enable_deterministic_inference is (
+                fields.get("enable_deterministic_inference") is True
+            )
+            monkeypatch.setattr(hc_mix_triton, "_deterministic_inference_cached", None)
+            monkeypatch.setattr(mix2, "_tp_size_cached", None)
+            assert rc.get_exec().deterministic.enable_deterministic_inference is (
+                "enable_deterministic_inference" in fields
+                or "rl_on_policy_target" in fields
+            )
+            with rc.get_parallel().override(moe_tp_size=2):
+                return mix2.hc_norm_mix2_supported(*args), (
+                    mix2._tp_size(),
+                    mix2._plain_two_rank_tp(),
+                    rc.get_exec().deterministic.enable_deterministic_inference,
+                )
+        finally:
+            rc.restore_context(snapshot)
+            environ = dict(saved_env)
+            os.environ.clear()
+            os.environ.update(environ)
+            # The deterministic handler writes process environment of its own, and
+            # naming the lever is part of every case here, not part of what the
+            # configuration under test resolved.
+            os.environ["QWEN_EP_HC_WIDE"] = "1"
+
+    monkeypatch.setattr(hc_mix_triton, "_deterministic_inference", lambda: False)
+    monkeypatch.setenv("QWEN_EP_HC_WIDE", "1")
+    # (supported, TP width the gate sees, plain-TP2 topology, resolved determinism)
+
+    # A plain, nondeterministic TP2 launch: still eligible, on the real
+    # configuration, so the fix cannot be paid for by turning lever E' off.
+    assert eligible() == (True, (2, True, False))
+    # The same launch with determinism declared during resolution: the width and the
+    # topology are byte-identical to the control above, and only the published
+    # determinism differs -- so this refusal is the new check, and the flag the
+    # pre-existing refusal reads was never set.
+    assert eligible(rl_on_policy_target="fsdp") == (False, (2, True, True))
+    # And the flag an operator did type, read through the same published bag rather
+    # than through the raw attribute the older refusal looks at.
+    assert eligible(enable_deterministic_inference=True) == (False, (2, True, True))
 
 
 def test_mix_routes_to_mix2_before_normalizing(monkeypatch, sm120):

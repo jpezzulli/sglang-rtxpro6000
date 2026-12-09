@@ -668,15 +668,17 @@ class RecipeHiCacheSizeTests(unittest.TestCase):
         )
         lines.append("TOKEN_CAP_ARGS=(--max-total-tokens 824384)")
         lines.append("PLE_ARGS=(--ple-offload-embedding)")
-        # The FR-Spec block selects its target MoE runner from TP_SIZE through the
-        # real shared helper, exactly as the recipe does; bind it the same way (bash
+        # The FR-Spec block selects its target MoE runner and its static memory
+        # fraction from TP_SIZE through the real shared helper, exactly as the recipe
+        # does, profile claim and all; bind them the same way (bash
         # only, nothing executed) so the extracted launch_args array expands under
         # set -u. It is harmless for the plain/27B blocks, which never reference it,
         # and derives the same value the recipe would, so the fixture cannot drift
         # from the helper. The independent full-path TP1/TP2 coverage stays in
         # test_prebuilt_container_launch.py.
         lines.append('source "$SCRIPT_DIR/qfn-execution.sh"')
-        lines.append('pennyroyal_frspec_moe_runner "$TP_SIZE"')
+        lines.append('pennyroyal_frspec_moe_runner "$TP_SIZE" frspec')
+        lines.append('pennyroyal_frspec_mem_fraction "$TP_SIZE"')
         if chosen is not None:
             lines.append(f"HICACHE_SIZE_GB={shlex.quote(chosen)}")
         else:
@@ -3246,6 +3248,44 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         self.assertNotIn(
             "FLASHINFER_GDN_FP16_ACCUM_MMA",
             self.generated(untouched)[self.base / "launch out" / "run.sh"],
+        )
+
+    def test_a_saved_blank_opt_in_is_a_choice_and_not_a_hole(self):
+        # 3.2.0-tp2-test wiring, 3.2.1 defaults: an explicit blank
+        # PENNY_MOE_RUNNER_BACKEND is the saved answer "keep the default", i.e. the
+        # SM12x runner and the wide levers on at TP2, the untouched launch anywhere
+        # else. Forwarding only nonempty values would drop that
+        # pair and let the caller's exported candidate in through the hole, so the
+        # generated launch carries the empty -e pair (the image entrypoint already
+        # reads an empty passthrough as unset) and run.sh leaves a name the array
+        # already carries alone.
+        plan = self.container_plan(
+            {**self.base_values(), "PENNY_MOE_RUNNER_BACKEND": ""},
+            environ={"PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4"},
+        )
+        self.assertEqual(plan.errors, [])
+        self.assertEqual(plan.env["PENNY_MOE_RUNNER_BACKEND"], "")
+        run_sh = self.generated(plan)[self.base / "launch out" / "run.sh"]
+        self.assertIn("  -e PENNY_MOE_RUNNER_BACKEND=", run_sh)
+        # Unset names are still not forwarded at all, and an opt-in with a real
+        # saved value keeps travelling as that value.
+        self.assertNotIn("  -e QWEN_EP_HC_WIDE", run_sh)
+        chosen = self.container_plan(
+            {**self.base_values(), "QWEN_EP_HC_WIDE": "1"}, environ={}
+        )
+        self.assertIn(
+            "  -e QWEN_EP_HC_WIDE=1",
+            self.generated(chosen)[self.base / "launch out" / "run.sh"],
+        )
+        # The other passthrough keys keep their old rule: a saved blank there is an
+        # absent setting, so nothing is forwarded and the recipe default stands.
+        blank_other = self.container_plan(
+            {**self.base_values(), "PENNY_REASONING_EFFORT": ""}, environ={}
+        )
+        self.assertEqual(blank_other.env.get("PENNY_REASONING_EFFORT"), "")
+        self.assertNotIn(
+            "  -e PENNY_REASONING_EFFORT",
+            self.generated(blank_other)[self.base / "launch out" / "run.sh"],
         )
 
     def test_a_saved_key_nothing_reads_is_named_not_promise(self):

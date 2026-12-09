@@ -24,7 +24,19 @@ set -euo pipefail
 TARGET_MODEL="/models/RadixArk-Qwen3.8-Flash-Next-NVFP4"
 # Host-RAM HiCache tier in decimal GB (SGLang sizes the pool at GB * 1e9).
 HICACHE_SIZE_GB=32
-# TP1 is the qualified topology; TP_SIZE=2 also needs run.sh --gpu 0,1.
+# TP1 is the qualified topology; TP_SIZE=2 also needs run.sh --gpu 0,1. On TP2 the
+# two-rank execution stack the 3.2.0-tp2-test image measured is the default from
+# this release on: the SM12x NVFP4 target runner, all four wide verify levers
+# (QWEN_J_WIDE_FP8LIN, QWEN_EP_HC_WIDE, QWEN_I_WIDE_LMHEAD, QWEN_A_MQA_DEC_GRP) and
+# the 0.94 static memory fraction that launch was measured at, where the recipe's
+# 0.97 ran the second cold prefill out of memory. All three belong to this file and
+# the image it runs on: keep an older copy of this file, or run it inside an image
+# pinned before 3.2.1, and the launch stays the one you already had. Export
+# PENNY_MOE_RUNNER_BACKEND here or in the container environment to select
+# flashinfer_cutlass or flashinfer_sm12x_nvfp4 explicitly. Set a lever to 0 to
+# turn it off. The fraction the helper selects is on the launch line below,
+# yours to change. HC MIX2 runs there over its 17..64 verify rows only. The two-card
+# reports are community evidence, not a Penny qualification.
 TP_SIZE=1
 # RAM keeps the original checkpoint and PLE path; nvme needs the prepared
 # snapshot plus run.sh --nvme-ple (see tools/ple_nvme/README.md).
@@ -175,9 +187,13 @@ if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
   echo "TP_SIZE must be a positive integer" >&2
   exit 1
 fi
-# Select the qualified Flash-Next execution paths (TP-aware; see the helper).
+# Select the qualified Flash-Next execution paths (TP-aware; see the helper). This
+# call site is the one the two-card report measured, so it names its profile: that
+# is what claims the TP2 SM12x runner, the four wide levers and the 0.94 fraction as
+# one set, and the plain NEXTN startup file beside it passes nothing and keeps the
+# policy it always had.
 source "$IMAGE_CONFIGS/qfn-execution.sh"
-pennyroyal_select_wide_verify "$TP_SIZE"
+pennyroyal_select_wide_verify "$TP_SIZE" frspec
 # An image only carries the launch code it was built with, and the helper here is the
 # image's. An image published before the expert-scale selector resolves that selection
 # itself, to the topology default, and has no case for the packed name at all: mounted onto
@@ -187,7 +203,7 @@ pennyroyal_select_wide_verify "$TP_SIZE"
 # name it was given, and refuse a request it dropped. An ordinary launch, and one that names
 # the prepared scales, are the launch this image ran before and after.
 penny_moe_runner_requested="${PENNY_MOE_RUNNER_BACKEND:-}"
-pennyroyal_frspec_moe_runner "$TP_SIZE"
+pennyroyal_frspec_moe_runner "$TP_SIZE" frspec
 if [[ "$penny_moe_runner_requested" == flashinfer_sm12x_nvfp4_penny &&
       "${PENNY_MOE_RUNNER_BACKEND:-}" != flashinfer_sm12x_nvfp4_penny ]]; then
   echo "This image cannot serve PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny: its" >&2
@@ -196,6 +212,16 @@ if [[ "$penny_moe_runner_requested" == flashinfer_sm12x_nvfp4_penny &&
   echo "PENNYROYAL_IMAGE at one and rebuild the generated launch -- and select the packed" >&2
   echo "scales there. Prepared scales are unaffected on any image." >&2
   exit 1
+fi
+# An image pinned to an older release carries no fraction selector in its helper.
+# The pair above then resolves on that image's own topology policy -- which it does,
+# ignoring the profile name it has never seen -- and this line keeps the fraction
+# this launch has always carried rather than failing on a function name that image
+# never had: a startup file is read by whichever image the operator pointed at.
+if declare -F pennyroyal_frspec_mem_fraction > /dev/null; then
+  pennyroyal_frspec_mem_fraction "$TP_SIZE"
+else
+  export PENNY_MEM_FRACTION_STATIC=0.97
 fi
 COMPUTE_DTYPE=bfloat16
 KV_DTYPE=fp8_e4m3
@@ -400,7 +426,7 @@ launch_args=(serve \
   --served-model-name "${SERVED_MODEL_NAME:-pennyroyal}" \
   --host 0.0.0.0 --port 8001 --tp "$TP_SIZE" \
   --dtype "$COMPUTE_DTYPE" --quantization modelopt_fp4 --kv-cache-dtype "$KV_DTYPE" \
-  --mem-fraction-static 0.97 \
+  --mem-fraction-static "$PENNY_MEM_FRACTION_STATIC" \
   "${TOKEN_CAP_ARGS[@]}" --warmups=structured_output \
   --context-length "$CONTEXT_LENGTH" --json-model-override-args "$TARGET_OVERRIDES" \
   --page-size "$PAGE_SIZE" --max-running-requests "$MAX_RUNNING_REQUESTS" --sleep-on-idle \
@@ -409,10 +435,12 @@ launch_args=(serve \
   --max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE" --gdn-mtp-cache-mode none \
   --linear-attn-decode-backend flashinfer --linear-attn-prefill-backend flashinfer \
   # The target MoE runner comes from the helper above, chosen once from TP_SIZE the
-  # way the qualified configs/pennyroyal/serve-flash-next-frspec.sh recipe does:
-  # the SM12x NVFP4 CuTe-DSL kernel at TP1, the incumbent CUTLASS kernel on any
-  # larger topology (SM12x refuses a sharded MoE). The unquantized NEXTN draft
-  # keeps flashinfer_cutlass through the runtime's own default.
+  # way the qualified configs/pennyroyal/serve-flash-next-frspec.sh recipe does: the
+  # SM12x NVFP4 CuTe-DSL kernel at TP1 and at TP2, the incumbent CUTLASS kernel
+  # above TP2 or when explicitly selected at TP2. The static fraction comes
+  # from the same helper: 0.94 on the two-rank launch, 0.97 everywhere else. The
+  # unquantized NEXTN draft keeps flashinfer_cutlass through the runtime's own
+  # default.
   --moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND" \
   --mamba-track-interval "$MAMBA_TRACK_INTERVAL" \
   --enable-hierarchical-cache --hicache-size "$HICACHE_SIZE_GB" --hicache-host-memory-mode cache \
