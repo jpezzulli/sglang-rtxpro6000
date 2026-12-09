@@ -13,6 +13,12 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 
 [Build and launch](#build-and-launch) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation)
 
+## What's new in 3.2.1
+
+- **More room for cached conversations.** Single-GPU FR-Spec now packs expert scales by default. On one 96 GB RTX PRO 6000, this added **201,408 GPU KV tokens (+17.75%)** at the same six-request settings. The packed representation preserves the original FP8 scale bytes. [3.2.1 measurements](RESULTS.md#penny-royal-321)
+- **Parallel tokenization for long chats.** The FR-Spec recipe enables the verified fast-tokenizer path by default. Set `TOKENIZERS_PARALLELISM=false` for serial encoding.
+- **Two-GPU FR-Spec.** The recipe adopts prepared SM12x, wider verification and the 0.94 static memory fraction from the community TP2 test image. Thanks to @thatcori and @paulorsjr for their field tests. [3.2.1 notes](RELEASE_NOTES_3.2.1.md) · [TP2 reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+
 ## What's new in 3.2
 
 - **A Blackwell MoE backend for Flash-Next.** On the default single-GPU recipe, FlashInfer’s SM12x kernel runs the target model’s NVFP4 experts. In our warm 128K test, the new backend configuration added **60,800 tokens of GPU KV capacity** and raised mean throughput across six requests by **6.0%**. The native NEXTN head uses CUTLASS for its BF16 experts. [Backend measurements](RESULTS.md#flashinfer-sm12x-on-one-rtx-pro-6000)
@@ -21,12 +27,16 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 - **Native NEXTN supports `min_p` sampling.** FR-Spec narrows the vocabulary the head searches to 65,536 tokens. The target still verifies proposals against its full vocabulary.
 - **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
 
-[3.2 release notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
+[3.2.1 release notes](RELEASE_NOTES_3.2.1.md) · [3.2.0 notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
 
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
 
 ## Performance
+
+In the 3.2.1 single-GPU qualification with prepared expert scales, native mean / sampled peak decode was **225.67 / 398.24 tok/s** at one request, **555.17 / 728.77** across four, and **665.52 / 1,114.15** across six. [3.2.1 settings and interval counts](RESULTS.md#penny-royal-321)
+
+### 3.2.0 measurements
 
 On December 3, one 96 GB RTX PRO 6000 sustained **217.58 tokens/s for one request** and **676.31 tokens/s across six**. A real Pi coding session averaged **264.99 tokens/s** across 25 model turns, including reasoning.
 
@@ -46,6 +56,8 @@ The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six reque
 
 ## Qualification
 
+[3.2.1 qualification](RESULTS.md#penny-royal-321) covers the December 8 native run, cache recovery, and local container smoke. The table below records the December 3 qualification of 3.2.0.
+
 | December 3 check | Result on one RTX PRO 6000 |
 |---|---|
 | Reasoning | The sequential run scored **98.10/100**. All nine answers finished naturally. |
@@ -56,7 +68,7 @@ The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six reque
 | Agent workflows | Pi built a log-triage CLI that passed **11 tests and three independent checks**. Open WebUI produced a reviewed ten-slide deck with speaker notes for every slide. A six-turn simulated workflow passed all five tool calls and revised its artifact after inspection. |
 | Container | Both the local and hosted images streamed a reply and returned both parallel tool calls with correct arguments and distinct IDs. |
 
-The native qualification used a single inference GPU. Two-GPU startup, graph capture, and serving still need field confirmation for 3.2. [Detailed results](RESULTS.md#penny-royal-32-december-3-2026) · [Image verification](release-3.2.json) · [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
+The native qualification used a single inference GPU. The subsequent two-GPU test image received [community field reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215). [Detailed results](RESULTS.md#penny-royal-32-december-3-2026) · [Image verification](release-3.2.json) · [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
 
 <a id="models-and-launch-recipes"></a>
 <a id="qualified-model-profiles-and-launch-recipes"></a>
@@ -73,7 +85,7 @@ The native qualification used a single inference GPU. Two-GPU startup, graph cap
 | Native | [Build the runtime and get the weights](BUILD.md), then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec). |
 | Guided setup | [Use the beta configurator](CONFIGURE.md) to write the same configuration files for either installation. |
 
-The supported model is **Qwen3.8 Flash-Next NVFP4 with native NEXTN MTP**. The default `next` recipe enables FR-Spec. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
+Penny Royal 3.2 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. The default `next` recipe enables FR-Spec. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
 
 Image preprocessing can use the CPU or a separate Ampere or Ada GPU. [Media setup](RUN.md#cpu-model-gpu-or-secondary-gpu-media-preprocessing)
 
@@ -103,7 +115,8 @@ Running Penny on your hardware? Your context length, concurrency, and biggest bo
 
 ## Built for the way we use it
 
-Penny Royal started as my home runtime on thegrid. I wanted long conversations
+Penny Royal started on my home server (two Intel Xeon Platinum 8358 processors
+and 224 GiB of DDR4-3200 RAM). I wanted long conversations
 and useful coding agents on the hardware I already owned. The tuning follows
 that workload. I want to keep several requests moving, make tool calls usable, and avoid
 reprocessing a long conversation when its state can be restored.

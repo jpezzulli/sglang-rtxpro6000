@@ -1,0 +1,19 @@
+# Penny Royal 3.2.1
+
+## More GPU KV cache on one GPU
+
+Flash-Next ModelOpt NVFP4 with FR-Spec now uses losslessly packed FP8 expert scales by default on a single GPU. In a matched test on a 96 GB RTX PRO 6000, packing freed room for **201,408 more GPU KV tokens (+17.75%)**. The kernels reconstruct the original FP8 scale bytes as they use them. [Measurements](RESULTS.md#penny-royal-321)
+
+If your setup uses live weight updates or CPU offload, choose prepared scales. To use the prepared-scale backend, set `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4`. The two-GPU recipe uses prepared scales.
+
+## Faster tokenization for long chats
+
+The Flash-Next FR-Spec recipe enables parallel encoding for eligible long text requests. This speeds up the work the tokenizer does before Penny can look for a cached prefix. The parallel and serial paths produced the same **19,400 token IDs** in the focused check. Set `TOKENIZERS_PARALLELISM=false` to select serial encoding.
+
+## Two-GPU FR-Spec
+
+At `TP_SIZE=2`, the FR-Spec recipe now selects the prepared FlashInfer SM12x backend, enables the four wider verification paths from the TP2 test image, and uses a static GPU memory fraction of `0.94`. CUTLASS remains selectable. Thanks to **@thatcori** and **@paulorsjr** for testing the two-GPU build. Their reports cover `3.2.0-tp2-test`. The combined 3.2.1 candidate passed TP2 launch checks on CPU and serving qualification on one RTX PRO 6000. [Community field reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+
+## Updating
+
+Use the launch files that match your image. For native installs, follow the build guide to install the matching runtime and FlashInfer kernels before restarting. [Container guide](docker/pennyroyal/README.md) · [Native upgrade](BUILD.md#update-an-existing-install)

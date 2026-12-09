@@ -6,11 +6,12 @@ Penny Royal 3.2 serves Qwen3.8 Flash-Next NVFP4 with its native NEXTN prediction
 
 | Recipe | Target MoE | Native NEXTN MoE | Proposal vocabulary |
 |---|---|---|---|
-| `next`, one GPU (default) | FlashInfer SM12x NVFP4, implemented in CuTe DSL | FlashInfer CUTLASS, BF16 routed experts | 65,536 FR-Spec IDs |
+| `next`, one GPU (default) | FlashInfer SM12x NVFP4 with packed FP8 expert scales | FlashInfer CUTLASS, BF16 routed experts | 65,536 FR-Spec IDs |
 | `next-plain`, one GPU | FlashInfer CUTLASS | FlashInfer CUTLASS, BF16 routed experts | Full vocabulary |
-| Two-GPU launch | CUTLASS supports sharded experts | FlashInfer CUTLASS | Selected by recipe |
+| `next`, two GPUs | Prepared FlashInfer SM12x NVFP4 with the four wider verification paths | FlashInfer CUTLASS | 65,536 FR-Spec IDs |
+| `next-plain`, two GPUs | FlashInfer CUTLASS | FlashInfer CUTLASS | Full vocabulary |
 
-The December 3 qualification used the first row. Two-GPU startup, graph capture and serving await a 3.2 field report. The SM12x runner quantizes incoming activations and runs the target’s ModelOpt NVFP4 experts. The CUTLASS AOT module is also packaged for the paths that select it. [Launch selection](https://github.com/jpezzulli/sglang-rtxpro6000/blob/f51946489275906880cb8dde2ba3587073f18f24/configs/pennyroyal/qfn-execution.sh) · [Native results](RESULTS.md#penny-royal-32-december-3-2026) · [TP2 tracking](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
+On TP1 FR-Spec, the default `flashinfer_sm12x_nvfp4_penny` uses lossless packed expert scales. Set `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4` to select prepared scales. The target reconstructs the original FP8 scale bytes, and the startup scratch is freed before the GPU KV pool is sized. On TP2 FR-Spec the prepared SM12x recipe uses a 0.94 static GPU memory fraction and accepts an explicit CUTLASS override. The TP2 GPU reports use the 3.2.0 test image. The combined 3.2.1 candidate has TP2 CPU launch checks and TP1 serving evidence. [Launch selection](configs/pennyroyal/qfn-execution.sh) · [Results](RESULTS.md#penny-royal-321) · [Community reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
 
 ## Attention and speculative verification
 

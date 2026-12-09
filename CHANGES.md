@@ -1,5 +1,9 @@
 # Penny Royal release history
 
+## 3.2.1 — more GPU KV capacity, parallel tokenization and TP2 FR-Spec
+
+Lossless expert-scale packing added 201,408 GPU KV tokens in a matched single-GPU test. The FR-Spec recipe enables parallel tokenization for eligible long text requests. On two GPUs the recipe adopts the prepared SM12x backend and wider verification from the community test image. [Release notes](RELEASE_NOTES_3.2.1.md) · [Qualifications and measurements](RESULTS.md#penny-royal-321)
+
 ## 3.2 — Flash-Next native NEXTN is the only maintained profile
 
 **Released December 4, 2026.** Git tag `pennyroyal-v3.2.0` and container `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0`. The versioned image uses the digest verified on the RTX PRO 6000. [GitHub release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.0) · [Release record](release-3.2.json)
