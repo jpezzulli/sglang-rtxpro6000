@@ -20,6 +20,7 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 - **Faster weight loading for the model and its prediction head.** Penny uses FastSafetensors to load the target weights. For the native NEXTN head, it reads checkpoint headers and loads only the shards containing draft weights. On our Flash-Next checkpoint that second pass needed **3 of 206 shards**.
 - **Native NEXTN supports `min_p` sampling.** FR-Spec narrows the vocabulary the head searches to 65,536 tokens. The target still verifies proposals against its full vocabulary.
 - **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
+- **Running Flash-Next at TP=2?** [Try the experimental two-GPU speedups](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215).
 
 [3.2 release notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
 
@@ -73,7 +74,7 @@ The native qualification used a single inference GPU. Two-GPU startup, graph cap
 | Native | [Build the runtime and get the weights](BUILD.md), then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec). |
 | Guided setup | [Use the beta configurator](CONFIGURE.md) to write the same configuration files for either installation. |
 
-The supported model is **Qwen3.8 Flash-Next NVFP4 with native NEXTN MTP**. The default `next` recipe enables FR-Spec. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
+Penny Royal 3.2 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. The default `next` recipe enables FR-Spec. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
 
 Image preprocessing can use the CPU or a separate Ampere or Ada GPU. [Media setup](RUN.md#cpu-model-gpu-or-secondary-gpu-media-preprocessing)
 
@@ -103,7 +104,8 @@ Running Penny on your hardware? Your context length, concurrency, and biggest bo
 
 ## Built for the way we use it
 
-Penny Royal started as my home runtime on thegrid. I wanted long conversations
+Penny Royal started on my home server (two Intel Xeon Platinum 8358 processors
+and 224 GiB of DDR4-3200 RAM). I wanted long conversations
 and useful coding agents on the hardware I already owned. The tuning follows
 that workload. I want to keep several requests moving, make tool calls usable, and avoid
 reprocessing a long conversation when its state can be restored.
