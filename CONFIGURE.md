@@ -135,8 +135,7 @@ optimization flags.
 
 ## Updating the setup files
 
-Use the setup files from the same release as your runtime or image. The old
-v2.5.3 `setup1` files belong to that release.
+The [standalone 3.2.1 configurator update](https://github.com/jpezzulli/sglang-rtxpro6000/tree/9035f28c5bf175df7ee186fcb66b5a3ae6b6a865) adds the two-GPU preflight and works with the published 3.2.1 runtime and image. For other runtime versions, use their matching setup files.
 Keep the configuration you currently use, generate a new one with the new
 checkout, and use its printed command when you are ready to switch.
 
