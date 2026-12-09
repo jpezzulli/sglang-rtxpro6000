@@ -66,9 +66,7 @@ def _run_helper(body: str, **env_updates: str) -> subprocess.CompletedProcess[st
 def test_unset_or_empty_builds_the_qualified_medium_json():
     for value in (None, "", "   "):
         env = {} if value is None else {"PENNY_REASONING_EFFORT": value}
-        result = _run_helper(
-            'printf "%s" "$DEFAULT_CHAT_TEMPLATE_KWARGS"', **env
-        )
+        result = _run_helper('printf "%s" "$DEFAULT_CHAT_TEMPLATE_KWARGS"', **env)
         assert result.returncode == 0, result.stderr
         assert result.stdout == QUALIFIED_DEFAULT_KWARGS, value
 
@@ -183,8 +181,7 @@ def test_every_recipe_pins_the_qualified_medium_and_sources_the_helper_first():
     # the effort to the qualified medium before any operator override.
     assert (
         '{"enable_thinking":true,"preserve_thinking":true,'
-        '"reasoning_effort":"${PENNY_REASONING_EFFORT_NORMALIZED}"}'
-        in helper_source
+        '"reasoning_effort":"${PENNY_REASONING_EFFORT_NORMALIZED}"}' in helper_source
     )
     assert 'PENNY_REASONING_EFFORT_NORMALIZED="medium"' in helper_source
 
@@ -235,8 +232,12 @@ def test_entrypoint_normalizes_empty_passthroughs():
     assert "TP_SIZE" in snippet
     assert "NCCL_P2P_DISABLE" in snippet
     result = subprocess.run(
-        ["bash", "-c", snippet + '\nprintf "<%s><%s><%s>\\n" '
-         '"${PENNY_REASONING_EFFORT-}" "${TP_SIZE-}" "${NCCL_P2P_DISABLE-}"'],
+        [
+            "bash",
+            "-c",
+            snippet + '\nprintf "<%s><%s><%s>\\n" '
+            '"${PENNY_REASONING_EFFORT-}" "${TP_SIZE-}" "${NCCL_P2P_DISABLE-}"',
+        ],
         env={
             **os.environ,
             "PENNY_REASONING_EFFORT": "",
@@ -252,8 +253,12 @@ def test_entrypoint_normalizes_empty_passthroughs():
     # A real value survives the normalizer.
     result = subprocess.run(
         ["bash", "-c", snippet + '\nprintf "<%s>\\n" "${NCCL_P2P_DISABLE-}"'],
-        env={**os.environ, "NCCL_P2P_DISABLE": "1", "PENNY_REASONING_EFFORT": "",
-             "TP_SIZE": "2"},
+        env={
+            **os.environ,
+            "NCCL_P2P_DISABLE": "1",
+            "PENNY_REASONING_EFFORT": "",
+            "TP_SIZE": "2",
+        },
         text=True,
         capture_output=True,
         check=True,
@@ -346,8 +351,7 @@ def _run_tp_guard(
         [
             "bash",
             "-c",
-            'set -euo pipefail; source "$1"; '
-            'pennyroyal_check_tp_devices "$2" "$3"',
+            'set -euo pipefail; source "$1"; ' 'pennyroyal_check_tp_devices "$2" "$3"',
             "bash",
             str(TP_GUARD),
             tp_size,
@@ -394,9 +398,7 @@ def test_tp_guard_counts_a_dedicated_preprocessing_gpu(tmp_path):
     assert "TP_SIZE=1 needs at least 2 visible CUDA device(s)" in result.stderr
     assert _run_tp_guard(tmp_path, "2", "1", preprocess="cuda:1").returncode == 0
     # A preprocessor sharing a model GPU (N < TP_SIZE) adds no requirement.
-    assert (
-        _run_tp_guard(tmp_path, "2", "2", preprocess="cuda:1").returncode == 0
-    )
+    assert _run_tp_guard(tmp_path, "2", "2", preprocess="cuda:1").returncode == 0
     assert _run_tp_guard(tmp_path, "1", "1", preprocess="cpu").returncode == 0
 
 
