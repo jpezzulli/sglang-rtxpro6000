@@ -55,7 +55,7 @@ is copied out of the image and no image rebuild is needed.
 Use the launch files from the same release as the image. These commands download the Penny Royal 3.2.1 launcher and configuration templates.
 
 ```bash
-RELEASE_REF='pennyroyal-v3.2.1'
+RELEASE_REF='b98b459f0a9ce3170a9b42714ffb8bf33e8d1673'  # 3.2.1 build source
 BASE="https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal

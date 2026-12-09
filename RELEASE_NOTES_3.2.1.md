@@ -17,3 +17,14 @@ At `TP_SIZE=2`, the FR-Spec recipe now selects the prepared FlashInfer SM12x bac
 ## Updating
 
 Use the launch files that match your image. For native installs, follow the build guide to install the matching runtime and FlashInfer kernels before restarting. [Container guide](docker/pennyroyal/README.md) · [Native upgrade](BUILD.md#update-an-existing-install)
+
+<details>
+<summary>Pull requests in Penny Royal 3.2.1</summary>
+
+- [#218](https://github.com/jpezzulli/sglang-rtxpro6000/pull/218) Lossless expert scales
+- [#219](https://github.com/jpezzulli/sglang-rtxpro6000/pull/219) Two-GPU FR-Spec defaults
+- [#220](https://github.com/jpezzulli/sglang-rtxpro6000/pull/220) Parallel tokenization and 3.2.1 release version
+- [#221](https://github.com/jpezzulli/sglang-rtxpro6000/pull/221) Single-GPU packed defaults and setup — Pennyroyal implemented the default and tested saved backend choices.
+- [#222](https://github.com/jpezzulli/sglang-rtxpro6000/pull/222) Release notes and qualification
+
+</details>

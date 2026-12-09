@@ -13,7 +13,10 @@
     "qualified_recipe_tp1_default": "flashinfer_sm12x_nvfp4",
     "packed_selector": "flashinfer_sm12x_nvfp4_penny",
     "release_tp1_frspec_default": "flashinfer_sm12x_nvfp4_penny",
-    "release_tp2_frspec_default": "flashinfer_sm12x_nvfp4"
+    "release_tp2_frspec_default": "flashinfer_sm12x_nvfp4",
+    "image_build_revision": "b98b459f0a9ce3170a9b42714ffb8bf33e8d1673",
+    "original_packed_default_commit": "81385579d00c9944d413d96e69fe338624178c13",
+    "build_scope": "Local and hosted builds use the same exact revision. Later contributor-check changes preserve the production Python AST and only add lint annotations, test formatting and a saved-configuration regression."
   },
   "changes": [
     "Lossless TP1 packing of the Flash-Next NVFP4 expert FP8 scales with direct staged reads and startup-only scratch.",
@@ -102,7 +105,7 @@
     }
   },
   "container": {
-    "local": {
+    "earlier_local": {
       "source": "5a1ce0d3004be6e29628f4a1cb01a0f7984dc206",
       "image": "localhost/pennyroyal:3.2.1-rc-5a1ce0d3004",
       "manifest_digest": "sha256:fe398e8a022135293c528baa9c9482e6a78c2e5a28c26b22edfbfc92dc330ff6",
@@ -125,7 +128,37 @@
         "client_ttft_seconds": 48.56,
         "fresh_tilelang_triton_compilation": true
       },
-      "scope": "Earlier local image with prepared as the default. GPU smoke explicitly selected packed. The release-default revision requires its own image identity and checks."
+      "scope": "Earlier local image with prepared as the default. The GPU smoke explicitly selected packed."
+    },
+    "local": {
+      "source": "b98b459f0a9ce3170a9b42714ffb8bf33e8d1673",
+      "image": "localhost/pennyroyal:3.2.1-rc-b98b459f0a9",
+      "manifest_digest": "sha256:007f7bff7684d891d064a65537de4551809871db5de8b528d01c0acfb33a9096",
+      "image_bytes": 16499341359,
+      "image_parity_entries": 233,
+      "python": "3.12.13",
+      "flashinfer_sm120_aot": "0.7.5.post1",
+      "nixl_posix": "available",
+      "tp1_default_smoke": {
+        "scale_mode": "packed",
+        "selector": "unset",
+        "max_requests": 4,
+        "mamba_slots": 24,
+        "gpu_kv_tokens": 1387072,
+        "lan_reply": "READY",
+        "dependent_tool_calls": [
+          "lookup_customer",
+          "list_orders"
+        ]
+      },
+      "tp1_prepared_smoke": {
+        "scale_mode": "prepared",
+        "selector": "flashinfer_sm12x_nvfp4",
+        "max_requests": 4,
+        "mamba_slots": 24,
+        "gpu_kv_tokens": 1185664,
+        "lan_reply": "READY"
+      }
     },
     "hosted": null
   },
@@ -137,5 +170,32 @@
       "paulorsjr"
     ],
     "discussion": "https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215"
-  }
+  },
+  "pull_requests": [
+    {
+      "number": 218,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/218",
+      "change": "Lossless expert scales"
+    },
+    {
+      "number": 219,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/219",
+      "change": "Two-GPU FR-Spec defaults"
+    },
+    {
+      "number": 220,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/220",
+      "change": "Parallel tokenization and 3.2.1 release version"
+    },
+    {
+      "number": 221,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/221",
+      "change": "Single-GPU packed defaults and setup"
+    },
+    {
+      "number": 222,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/222",
+      "change": "Release notes and qualification"
+    }
+  ]
 }
