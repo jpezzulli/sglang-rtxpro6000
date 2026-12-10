@@ -609,7 +609,9 @@ class Sm12xNvfp4Experts:
         The runner has two scratch caches because it has two operator chains:
         ``_workspaces`` for the monolithic launch, keyed by the token bucket, and
         ``_native_workspaces`` for the modular route/FC1/FC2 chain, keyed by
-        ``(token bucket, hidden_size)``. Which one a forward uses is the donor's
+        ``(token bucket, hidden_size, gate-up tactic)`` -- the tactic an applied
+        package may choose for a bucket, carried after the bucket so this bound can
+        ignore it. Which one a forward uses is the donor's
         shape heuristic (on 188 SMs it takes the modular chain for most of the
         buckets a long prefill reaches, and its Q1 data plus block scales are the
         bulk of the layer's scratch), so the bound is applied to both maps by
@@ -622,7 +624,8 @@ class Sm12xNvfp4Experts:
         forward maps to is kept, and so is every bucket a capture recorded --
         those addresses are inside a graph. Pinning the bucket in both maps is
         deliberately coarse: the heuristic is deterministic per bucket, so the
-        map that branch does not use stays empty at that key anyway.
+        map that branch does not use stays empty at that key anyway, and a bucket
+        whose two tactics are both in play keeps both of its entries.
 
         ponytail: per-layer scratch is the donor's rule (its persistent kernels
         keep private completion counters per layer), so the upgrade is a

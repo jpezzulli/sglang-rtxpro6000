@@ -3687,3 +3687,218 @@ index fb154a04..56875cbe 100644
 -- 
 2.56.1
 
+From b43f5318bf36af9c4a307d59e7129b16a488c2c5 Mon Sep 17 00:00:00 2001
+From: Penny <Pennyroyal@agentmail.to>
+Date: Thu, 10 Dec 2026 11:09:05 -0500
+Subject: [PATCH] Default the packed SM12x gate/up FC1 to its 64-row tile at
+ 4096 rows
+
+John approved making the packed M64 gate/up tile the normal 3.2.2 choice
+for Flash-Next TP1's 4096-token modular prefill dispatch.  The paired
+warm-kernel, cold-prefix serving runs measured 4.686 s against 4.888 s
+over a 63,906-token scheduler prefill and 44.462 s against 40.261 s over
+a 489,921-token one: the long run wins 4.2 s and the short run gives up
+0.2 s, so the upgrade is scoped to the dispatch the approval covers
+rather than turned into a general M64 policy.  The packed 64-row FC1
+output matched the qualified 32-row bytes bit for bit on balanced and
+skewed frozen routing with actual scales; the prepared variant showed
+nondeterministic FP4 mismatches.  The measured shape was 4096 rows
+before the top-10 expansion, hidden 2560, intermediate 640, 512 experts,
+gated SwiGLU, with the down projection left at (128,128,128).
+
+``PACKED_FC1_M64_SHAPE`` and ``SM12xNvfp4Runner._packed_fc1_m64`` are the
+whole selector: the padded bucket, the hidden, the intermediate, the
+expert count and the top-k must be that shape, and the layer's own
+``_packed_modular_always`` answer -- which is the already-accepted
+covered-TP1 rule -- must be yes.  Any other packed layer that the
+heuristic happens to send to the standard-grid 32-row arm keeps M32, so
+this is the measured default, not an M64 policy.  The tile is upgraded
+only inside ``_native_tactic``, the new seam that computes the FC1 tile,
+the FC2 tile and the gather arm without allocating scratch: it is what
+``_native_workspace`` caches and what ``_packed_modular`` asks about, so
+the coverage decision and the enqueue read the same arithmetic, and
+``_moe_utils.heuristic`` is untouched.
+
+The workspace takes the dispatch's real packed state, not the presence of
+a container: a launch that expands the layer first (an uncovered tile
+pair) and a layer that never packed both take the heuristic's tile and
+the cache key's false arm, so no fallback can ask for staged bytes it is
+not staging.  The choice joins the native scratch cache key, whose first
+component stays the bucket, so the serving integration's per-bucket
+scratch bound is unchanged and packed and prepared calls on one runner
+cannot inherit each other's tactic.
+---
+ flashinfer/fused_moe/runners.py | 98 ++++++++++++++++++++++++++-------
+ 1 file changed, 77 insertions(+), 21 deletions(-)
+
+diff --git a/flashinfer/fused_moe/runners.py b/flashinfer/fused_moe/runners.py
+index 56875cbe..65e75846 100644
+--- a/flashinfer/fused_moe/runners.py
++++ b/flashinfer/fused_moe/runners.py
+@@ -8756,6 +8756,13 @@ def _sm12x_nvfp4_activation_kwargs(activation: ActivationConfig) -> dict[str, An
+ # SM12x NVFP4 x BF16 runner - shared cuTile NVFP4 weight view, fixed tactic
+ # ---------------------------------------------------------------------------
+ 
++#: The one dispatch whose packed modular gate/up FC1 defaults to the staging's
++#: 64-row arm: ``(bucket rows, hidden, intermediate, experts, top_k)``, the
++#: measured Flash-Next TP1 prefill shape.  Every other launch keeps
++#: ``_moe_utils.heuristic``'s own tactic, so the policy stays as narrow as the
++#: measurement rather than a general M64 rule.
++PACKED_FC1_M64_SHAPE = (4096, 2560, 640, 512, 10)
++
+ 
+ def _sm12x_csf_container(
+     view: dict[str, torch.Tensor], device: torch.device, runner: str
+@@ -9079,7 +9086,7 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+     def __init__(self, config: MoEConfig, device: torch.device):
+         super().__init__(config, device)
+         self._unit_scale: Optional[torch.Tensor] = None
+-        self._native_workspaces: dict[tuple[int, int], tuple[Any, ...]] = {}
++        self._native_workspaces: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+ 
+     def _check_activation_parameters(self) -> None:
+         _sm12x_nvfp4_activation_kwargs(self.config.activation)
+@@ -9165,37 +9172,77 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+         )
+         return tile[0] != 8 and (inter < 1024 or ids.numel() >= 96 * experts)
+ 
+-    def _native_workspace(self, x: torch.Tensor, ids: torch.Tensor) -> tuple[Any, ...]:
+-        key = tuple(x.shape)
+-        scratch = self._native_workspaces.get(key)
+-        if scratch is not None:
+-            return scratch
+-        if torch.cuda.is_current_stream_capturing():
+-            raise RuntimeError(
+-                f"{type(self).__name__} native workspace for token bucket "
+-                f"{x.shape[0]} must be allocated before CUDA Graph capture; "
+-                "warm this bucket first."
++    def _packed_fc1_m64(self, x: torch.Tensor) -> bool:
++        """Whether this dispatch is the one the packed gate/up M64 default covers.
++
++        Host shape arithmetic, and deliberately one dispatch rather than a class of
++        them: the bucket is where the wider tile paid, the geometry is what the
++        staging and the qualified packed bytes cover, and ``_packed_modular_always``
++        keeps the default heuristic and the gated arm, so the FC2 tile and the
++        staged-byte rules stay the accepted ones.  The container is not read here --
++        the caller passes the dispatch state, because an expanded launch reads
++        prepared scales and wants the heuristic's tile.
++        """
++        return (
++            x.shape
++            + (
++                self.config.experts.intermediate_size,
++                self.config.routing.num_experts,
++                self.config.routing.top_k,
+             )
++            == PACKED_FC1_M64_SHAPE
++            and self._packed_modular_always(x.shape[1])
++        )
++
++    def _native_tactic(
++        self, x: torch.Tensor, ids: torch.Tensor, m64: bool = False
++    ) -> tuple[tuple[int, int, int], tuple[int, int, int], bool]:
++        """The modular tile pair and gather arm for one dispatch, no scratch.
++
++        ``_native_workspace`` caches what this returns and ``_packed_modular`` asks the
++        same call, so the dispatch the launcher enqueues and the dispatch the container
++        is handed to can never disagree about the tiles.
++        """
+         inter = self.config.experts.intermediate_size
+-        experts = self.config.routing.num_experts
+         activation = _sm12x_nvfp4_activation_kwargs(self.config.activation)[
+             "activation"
+         ]
+-        fc1_tile, gather = self._fc1_module.select_tactic(
++        fc1_tile, _ = self._fc1_module.select_tactic(
+             total_rows=ids.numel(),
+             n=inter,
+             k=x.shape[1],
+-            num_experts=experts,
++            num_experts=self.config.routing.num_experts,
+             num_sms=self._num_sms,
+             activation=activation,
+         )
++        if m64 and fc1_tile == (32, 128, 128):
++            fc1_tile = (64, 128, 128)
+         fc2_tile = self._fc2_module.select_tile(
+             total_rows=ids.numel(),
+             n=x.shape[1],
+             k=inter,
+-            num_experts=experts,
++            num_experts=self.config.routing.num_experts,
+             num_sms=self._num_sms,
+         )
++        return fc1_tile, fc2_tile, fc1_tile[0] != 128
++
++    def _native_workspace(
++        self, x: torch.Tensor, ids: torch.Tensor, packed: bool = False
++    ) -> tuple[Any, ...]:
++        m64 = packed and self._packed_fc1_m64(x)
++        key = tuple(x.shape) + (m64,)
++        scratch = self._native_workspaces.get(key)
++        if scratch is not None:
++            return scratch
++        if torch.cuda.is_current_stream_capturing():
++            raise RuntimeError(
++                f"{type(self).__name__} native workspace for token bucket "
++                f"{x.shape[0]} must be allocated before CUDA Graph capture; "
++                "warm this bucket first."
++            )
++        inter = self.config.experts.intermediate_size
++        experts = self.config.routing.num_experts
++        fc1_tile, fc2_tile, gather = self._native_tactic(x, ids, m64)
+         if self._fc1_module.is_swapab(fc1_tile):
+             workspace = self._route_module.make_nvfp4_route_meta_workspace(
+                 ids, experts, tile_m=fc1_tile[0]
+@@ -9237,13 +9284,13 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+         The swap-AB decode arms address weight scales with plain cp.async point
+         copies -- no scale TMA, no per-stage producer to decode in -- so an
+         expansion into prepared bytes still fronts them, exactly as before. The
+-        tile pair is the same one the workspace below caches for the launch, and
+-        the container's format/order pairing was verified on the host when the
++        tile pair is the same one ``_native_tactic`` hands the workspace the launch
++        uses, and the container's format/order pairing was verified on the host when the
+         layer packed (``dispatch_check``), so this is host shape arithmetic only.
+         """
+         if not self.config.activation.is_gated:
+             return False
+-        _, _, _, fc1_tile, fc2_tile, _ = self._native_workspace(x, ids)
++        fc1_tile, fc2_tile, _ = self._native_tactic(x, ids, self._packed_fc1_m64(x))
+         return not (
+             self._fc1_module.is_swapab(fc1_tile)
+             or self._fc2_module.is_swapab(fc2_tile)
+@@ -9281,11 +9328,16 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+         return round_up(hidden_size, 128) >= round_up(inter, 128)
+ 
+     def _forward_native(
+-        self, inputs: List[torch.Tensor], csf: Optional[Any] = None
++        self,
++        inputs: List[torch.Tensor],
++        csf: Optional[Any] = None,
++        packed: bool = False,
+     ) -> None:
+         out, x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2 = inputs
+         with torch.cuda.device(x.device):
+-            workspace, q, sf, fc1_tile, fc2_tile, work = self._native_workspace(x, ids)
++            workspace, q, sf, fc1_tile, fc2_tile, work = self._native_workspace(
++                x, ids, packed
++            )
+             enable_pdl = self.config.execution.enable_pdl is not False
+             # The container rides as keyword-only additions to the donor's entry
+             # points, exactly as it does on the monolithic launch; without one the
+@@ -9454,7 +9506,11 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
+                 # scratch keeps the bytes of whichever layer expanded last -- stale
+                 # to nobody, because no kernel of this launch reads it.
+                 csf.expand(s1, s2)
+-            self._forward_native(inputs, csf=csf if packed else None)
++            self._forward_native(
++                inputs,
++                csf=csf if packed else None,
++                packed=packed,
++            )
+         else:
+             workspace = self._workspace(x.shape[0], x.shape[1])
+             # The donor's positional order is the launch tensors and the workspace; the
+-- 
+2.56.1
+
