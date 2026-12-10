@@ -534,8 +534,14 @@ def test_launch_geometry_and_pdl_pairing(sm120, recorder):
     assert launched["_hc_up_kernel"][0] == (HS // 16,)
     for _, _, _, kwargs in recorder.launches:
         # Paired: the body's gdc_wait/gdc_launch_dependents exist exactly when
-        # the launch carries the attribute, and never otherwise.
+        # the launch carries the attribute, and never otherwise. Where the
+        # terminal instruction is CUDA's implicit one at block exit (exact SM120,
+        # read off the launch device) the launcher says so through PDL_AT_EXIT,
+        # and only for a launch that carries the attribute.
         assert kwargs["USE_PDL"] is kwargs["launch_pdl"] is mix2.PDL
+        assert kwargs["PDL_AT_EXIT"] is (
+            kwargs["launch_pdl"] and mix2.pdl_at_exit(hyper_input.device)
+        )
     assert tuple(mixed.shape) == (rows, HS) and mixed.dtype == torch.bfloat16
     assert tuple(normed.shape) == (rows, K) and normed.dtype == torch.bfloat16
     t_raw = k0[3]
@@ -901,12 +907,13 @@ def test_registered_files_have_an_executable_entry_point():
 
     A registered file with no `__main__` block is imported, runs zero tests and
     exits 0, which is how a suite like this one can look green while collecting
-    nothing. Both files must therefore carry the entry point, and must survive
-    the legacy failfast argument.
+    nothing. Every file listed here must therefore carry the entry point, and
+    must survive the legacy failfast argument.
     """
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
     for relpath in (
         "test/registered/unit/layers/test_hc_mix2_dispatch.py",
+        "test/registered/unit/layers/test_triton_pdl_at_exit.py",
         "test/registered/kernels/test_hc_mix2.py",
     ):
         with open(os.path.join(root, relpath), encoding="utf-8") as handle:

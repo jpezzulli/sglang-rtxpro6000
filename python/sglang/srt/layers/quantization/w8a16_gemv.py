@@ -25,6 +25,16 @@
 #   * the fused-norm gate is `norm_into_gemv_enabled()`, a call-time tri-state
 #     resolution (saved explicit SGLANG_NORM_INTO_GEMV wins; unset follows the
 #     Flash-Next/SM120 default selection), not a raw import-time env read.
+#   * on exact SM120 both branches end on CUDA's implicit dependent-launch
+#     trigger at thread-block exit rather than the donor's terminal
+#     `griddepcontrol.launch_dependents`, for FP8 weights only
+#     (`w.dtype == float8_e4m3fn and pdl_at_exit(x.device)` in `_launch`; the
+#     gate's shape is the donor's own, aiueo52/sglang-rtxpro6000@31d982ca5e,
+#     `python/sglang/kernels/triton_pdl.py:78`, which drops it for every caller).
+#     `bf16_gemv` shares `_launch` and keeps the explicit instruction, so the
+#     draft MTP entry GEMVs are untouched. Nothing else in the ordering moves:
+#     the `gdc_wait` at the top, the split-K partial store, its `debug_barrier`
+#     and acq_rel counter atomic, and the fixup CTA's counter reset.
 """Triton W8A16 skinny GEMM: y[M,N] = x[M,K](bf16) @ W[N,K](fp8 e4m3)^T * scale[N] (fp32).
 Targets decode/verify shapes (M <= 16). Weight-only FP8: no activation quantization.
 
@@ -61,7 +71,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
+from sglang.kernels.triton_pdl import PDL, pdl_at_exit, pdl_trigger, pdl_wait
 from sglang.srt.environ import envs
 
 
@@ -190,6 +200,7 @@ def _w8a16_gemv_kernel(
     W_KN: tl.constexpr,
     USE_DOT: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    PDL_AT_EXIT: tl.constexpr = False,
     SEG_NB0: tl.constexpr = 0,
     NORM_G: tl.constexpr = 0,
     NORM_SIGMOID: tl.constexpr = False,
@@ -313,7 +324,7 @@ def _w8a16_gemv_kernel(
             SPLIT_N,
             SEG_NB0,
         )
-        pdl_trigger(USE_PDL)
+        pdl_trigger(USE_PDL, PDL_AT_EXIT)
         return
 
     # Split-K fixup, in this same launch. `.cg` keeps the partials out of the
@@ -349,7 +360,7 @@ def _w8a16_gemv_kernel(
         # Every increment for this N block has happened, so a plain store is enough to
         # leave the counter at 0 for the next launch / graph replay.
         tl.store(cnt_ptr + pid_n, 0)
-    pdl_trigger(USE_PDL)
+    pdl_trigger(USE_PDL, PDL_AT_EXIT)
 
 
 # Split-K scratch, allocated once per device and reused: the fixup CTA leaves the
@@ -583,6 +594,11 @@ def _launch(x, w, s, y, M, N, K, per_channel, cfg, y2=None, split_n=0, norm=None
     use_dot = use_dot or M > 1
     m_pad = 16 if use_dot else 1
     ws, cnt = _workspace(x.device)
+    # Only the FP8 weight-only linears are in scope for the implicit-exit form.
+    # bf16_gemv shares this launcher (the draft MTP entry projections reach it
+    # through SGLANG_MTP_FC_GEMV) with an unquantised weight and a scale of one,
+    # and keeps the donor's explicit terminal trigger, as does any other caller.
+    at_exit = w.dtype == torch.float8_e4m3fn and pdl_at_exit(x.device)
     n_blocks = triton.cdiv(N, block_n)
     seg_nb0 = 0
     if BA_SPLIT_GRID and split_n > 0 and split_n % block_n != 0:
@@ -630,6 +646,7 @@ def _launch(x, w, s, y, M, N, K, per_channel, cfg, y2=None, split_n=0, norm=None
         W_KN=(w.stride(0) == 1) if w_kn is None else w_kn,
         USE_DOT=use_dot,
         USE_PDL=PDL,
+        PDL_AT_EXIT=at_exit,
         SEG_NB0=seg_nb0,
         NORM_G=norm_g,
         NORM_SIGMOID=norm_sigmoid,
