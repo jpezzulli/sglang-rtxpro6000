@@ -151,7 +151,14 @@ def make_runner(kernel, view, gated=True, native=None, execution=None, inter=Non
             ("fc2", kw)
         ),
     )
-    runner._native_workspace = lambda x, ids: (
+    # The applied package asks the coverage question out of its tactic seam and caches
+    # the answer in its scratch cache; both are pinned to hold the tiles still here.
+    runner._native_tactic = lambda x, ids, m64=False: (
+        (32, 128, 128),
+        (8, 128, 128),
+        True,
+    )
+    runner._native_workspace = lambda x, ids, packed=False: (
         None,
         None,
         None,
@@ -161,8 +168,8 @@ def make_runner(kernel, view, gated=True, native=None, execution=None, inter=Non
     )
     if native is not None:
         runner._use_native = lambda *args: native
-        runner._forward_native = lambda inputs, csf=None: kernel.calls.append(
-            tuple(inputs) + (csf,)
+        runner._forward_native = lambda inputs, csf=None, packed=False: (
+            kernel.calls.append(tuple(inputs) + (csf,))
         )
     else:
         runner._use_native = lambda *args: False
@@ -342,7 +349,12 @@ def test_a_supported_modular_launch_skips_the_expansion(kernel):
     view["w1_scale"], view["w2_scale"] = scales.views[True], scales.views[False]
     runner = make_runner(kernel, view, native=True)
     # Both arms on standard grids: the fused gate/up and down producers decode.
-    runner._native_workspace = lambda x, ids: (
+    runner._native_tactic = lambda x, ids, m64=False: (
+        (32, 128, 128),
+        (64, 128, 128),
+        True,
+    )
+    runner._native_workspace = lambda x, ids, packed=False: (
         None,
         None,
         None,
@@ -1469,3 +1481,321 @@ def test_a_packed_launch_skips_the_autotuner(monkeypatch):
     )
     assert [op.csf for op in seen] == [True, True], seen
     assert [op.tile for op in seen] == [(128, 128, 128), (128, 128, 128)], seen
+
+
+# --- the approved prefill tactic: packed gate/up at the 4096-row bucket ------------------
+#: the measured Flash-Next TP1 dispatch: 4096 padded rows (4096 input rows before the
+#: top-10 expansion) over hidden 2560, intermediate 640, 512 experts, gated SwiGLU.
+FN_BUCKET, FN_H, FN_I, FN_E, FN_TOPK = 4096, 2560, 640, 512, 10
+FC2_128 = (128, 128, 128)
+
+
+def _prefill_runner(
+    kernel,
+    monkeypatch,
+    *,
+    hidden=FN_H,
+    inter=FN_I,
+    experts=FN_E,
+    topk=FN_TOPK,
+    ceiling=4608,
+    execution=None,
+):
+    """The real dispatch chain on the measured shape, with only the launches faked.
+
+    Unlike ``make_runner`` this leaves ``forward``, ``_use_native``, ``_packed_modular``
+    and the tactic/cache arithmetic alone -- they are exactly what these checks ask
+    about -- so the seams are the three launches, which would otherwise compile or
+    launch a kernel.
+    """
+    from contextlib import nullcontext
+
+    fc1m, _ = _fc1_modules()
+    fc2m, _ = _fc2_modules()
+    config = api.MoEConfig(
+        routing=api.RoutingConfig(num_experts=experts, top_k=topk),
+        quant=api.QuantConfig(
+            weight=api.QuantFormat.NVFP4, activation=api.QuantFormat.NVFP4
+        ),
+        experts=api.ExpertConfig(intermediate_size=inter),
+        activation=api.SwiGLU(),
+        execution=api.ExecutionConfig(tune_max_num_tokens=ceiling, **(execution or {})),
+    )
+    runner = runners.SM12xNvfp4Runner(config, torch.device("cpu"))
+    runner._built = True
+    runner._num_sms = 188  # the measured device: a single RTX PRO 6000
+    runner._fc1_module = SimpleNamespace(
+        is_swapab=fc1m.is_swapab,
+        select_tactic=fc1m.select_tactic,
+        out_sf_shape=fc1m.out_sf_shape,
+        cute_dsl_sm12x_route_fc1_act_q1_nvfp4=lambda *a, **kw: kernel.calls.append(
+            ("fc1", kw)
+        )
+        or (None, None, None, None, None),
+    )
+    runner._fc2_module = SimpleNamespace(
+        is_swapab=fc2m.is_swapab,
+        select_tile=fc2m.select_tile,
+        cute_dsl_sm12x_fc2_finalize_nvfp4=lambda *a, **kw: kernel.calls.append(
+            ("fc2", kw)
+        ),
+    )
+    runner._route_module = pytest.importorskip(
+        "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton"
+    )
+    runner._allocate_workspace = lambda **kw: []
+    runner._run = lambda *a, **kw: kernel.calls.append(("monolithic", {"tile": None}))
+    # The CPU check box for the enqueue path and for the warm-bucket guards.
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    return runner
+
+
+def _prefill_inputs(tokens, *, csf=None, hidden=FN_H, experts=FN_E, topk=FN_TOPK):
+    """Launch inputs already at a dispatch bucket; the weights only have to exist."""
+    one = torch.ones(1, dtype=torch.float32)
+    inputs = runners._SM12xNvfp4Bf16Inputs(
+        [
+            torch.empty(tokens, hidden, dtype=torch.bfloat16),
+            torch.zeros(tokens, hidden, dtype=torch.bfloat16),
+            torch.arange(tokens * topk, dtype=torch.int32)
+            .remainder(experts)
+            .reshape(tokens, topk),
+            torch.ones(tokens, topk, dtype=torch.float32),
+            torch.zeros(1, dtype=torch.uint8),
+            torch.zeros(1, dtype=torch.float8_e4m3fn),
+            torch.ones(experts, dtype=torch.float32),
+            torch.zeros(1, dtype=torch.uint8),
+            torch.zeros(1, dtype=torch.float8_e4m3fn),
+            torch.ones(experts, dtype=torch.float32),
+            one,
+            one,
+        ]
+    )
+    inputs.num_tokens = tokens
+    inputs.csf = csf
+    return inputs
+
+
+def _prefill_weights(carrier=True):
+    """The measured layer's weight view: real shapes, and a packed layer's container.
+
+    ``pack_inputs`` validates the weights against the layer geometry, so this is the
+    one fixture that has to be the real size.  A packed layer publishes the 16-byte
+    stand-in in place of its prepared scales and a descriptor that can describe every
+    expert of *this* geometry, which is what the runner's own check asks for.
+    """
+    scales, _, _ = prepared_scales()
+    stand_in = csf.scale_placeholder(torch.device("cpu"))
+    w1_rows, gated = 2 * FN_I, (FN_E, 2 * FN_I, FN_H // 2)
+    view = {
+        "w1": torch.zeros(gated, dtype=torch.uint8),
+        "w1_scale": stand_in,
+        "w1_global_scale": torch.ones(FN_E, dtype=torch.float32),
+        "w2": torch.zeros((FN_E, FN_H, FN_I // 2), dtype=torch.uint8),
+        "w2_scale": stand_in,
+        "w2_global_scale": torch.ones(FN_E, dtype=torch.float32),
+    }
+    if carrier:
+        blob = scales.blob
+        desc = torch.zeros(FN_E * 15 + 8, dtype=torch.int32)
+        view["w_scale_csf"] = SimpleNamespace(
+            arguments=lambda: (csf.CSF_LAUNCH, blob, desc, csf.CSF_LAUNCH)
+        )
+    else:
+        view["w1_scale"] = torch.zeros(
+            FN_E, PAD(w1_rows, 128), PAD(FN_H // 16, 4), dtype=torch.float8_e4m3fn
+        )
+        view["w2_scale"] = torch.zeros(
+            FN_E, PAD(FN_H, 128), PAD(FN_I // 16, 4), dtype=torch.float8_e4m3fn
+        )
+    pack = api.MoEWeightPack()
+    pack.prepare_for("sm12x_nvfp4", view)
+    return pack, view
+
+
+def _prefill_activation(tokens, *, hidden=FN_H, topk=FN_TOPK):
+    return api.MoEActivationPack(
+        hidden_states_q=torch.randn(tokens, hidden, dtype=torch.bfloat16),
+        hidden_states_scale=None,
+        topk_ids=torch.arange(tokens * topk, dtype=torch.int32)
+        .remainder(FN_E)
+        .reshape(tokens, topk),
+        topk_weights=torch.ones(tokens, topk, dtype=torch.float32),
+    )
+
+
+def _tiles(kernel):
+    return {name: kw["tile"] for name, kw in kernel.calls}
+
+
+def test_the_packed_4096_bucket_launches_the_gate_up_tile_at_64_rows(
+    kernel, monkeypatch
+):
+    """The approved tactic: gate/up at (64,128,128), down left at (128,128,128).
+
+    The 4096-row bucket is the one dispatch the paired serving runs measured
+    (40.261 s against 44.462 s), and the container still rides to both staging
+    producers: the upgrade must not turn a covered launch into an expansion.
+    """
+    runner = _prefill_runner(kernel, monkeypatch)
+    runner.forward(_prefill_inputs(FN_BUCKET, csf=prepared_scales()[0]), tactic=-1)
+    assert _tiles(kernel) == {"fc1": (64, 128, 128), "fc2": FC2_128}, _tiles(kernel)
+    fc1 = kernel.calls[0][1]
+    assert fc1["csf"] == csf.CSF_LAUNCH, "the staged container must still be carried"
+
+
+@pytest.mark.parametrize(
+    "tokens,want",
+    [
+        (3585, (64, 128, 128)),  # a partial bucket: padded up to the measured one
+        (4096, (64, 128, 128)),  # the bucket itself
+        (4097, (32, 128, 128)),  # one row over: the next bucket keeps the heuristic
+        (3584, (32, 128, 128)),  # the neighbouring bucket below it
+    ],
+)
+def test_the_production_pack_decides_the_bucket_the_tactic_is_bound_to(
+    kernel, monkeypatch, tokens, want
+):
+    """Through ``pack_inputs``, on a layer with the real weights and a container.
+
+    The tactic follows the bucket the launch is padded into, not the request: a
+    3585-row prefill is a 4096-row dispatch, and a 4097-row one is not.
+    """
+    from flashinfer.fused_moe.utils import map_to_hybrid_bucket
+
+    runner = _prefill_runner(kernel, monkeypatch)
+    pack, _ = _prefill_weights()
+    inputs = runner.pack_inputs(_prefill_activation(tokens), pack)
+    # The tactic follows the bucket the launch was padded into, not the request.
+    assert inputs[1].shape[0] == map_to_hybrid_bucket(tokens, 4608), tokens
+    runner.forward(inputs, tactic=-1)
+    assert _tiles(kernel) == {"fc1": want, "fc2": FC2_128}, (tokens, _tiles(kernel))
+    if want[0] == 64:
+        assert inputs.csf is not None, "the container has to survive the padding"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"hidden": 3072},  # another eligible packed layer the heuristic sends to M32
+        {"inter": 512},
+        {"topk": 8},
+    ],
+)
+def test_the_gate_up_upgrade_is_the_measured_shape_only(kernel, monkeypatch, fields):
+    """An eligible packed M32 dispatch that is not the measured shape keeps M32.
+
+    Each of these passes the coverage rule and the heuristic's own 32-row pick at
+    this bucket, so a guard that read only "packed and covered and 4096 rows" would
+    move them too; the measurement covers one shape, so the default does too.
+    """
+    scales, _, _ = prepared_scales()
+    shape = {"hidden": FN_H, "inter": FN_I, "experts": FN_E, "topk": FN_TOPK}
+    shape.update(fields)
+    inputs = lambda container: _prefill_inputs(  # noqa: E731
+        FN_BUCKET,
+        csf=container,
+        hidden=shape["hidden"],
+        experts=shape["experts"],
+        topk=shape["topk"],
+    )
+    runner = _prefill_runner(kernel, monkeypatch, **shape)
+    runner.forward(inputs(scales), tactic=-1)
+    packed = _tiles(kernel)
+    kernel.calls.clear()
+    runner.forward(inputs(None), tactic=-1)
+    assert packed == _tiles(kernel), (fields, packed, _tiles(kernel))
+    assert packed["fc1"] == (32, 128, 128), (fields, packed)
+
+
+def test_an_expanded_packed_dispatch_cannot_request_the_gate_up_upgrade(
+    kernel, monkeypatch
+):
+    """The workspace takes the dispatch's real packed state, not the layer's.
+
+    A launch the staging does not cover expands the layer and reads prepared scales,
+    so it must take the heuristic's tile and the cache key's false arm whatever the
+    layer's shape says.
+    """
+    scales, _, _ = prepared_scales()
+    runner = _prefill_runner(kernel, monkeypatch)
+    # The staging does not cover this launch (a swap-AB arm on one side): the answer
+    # ``forward`` acts on, so it is the answer pinned here.
+    monkeypatch.setattr(runner, "_packed_modular", lambda x, ids: False)
+    inputs = _prefill_inputs(FN_BUCKET, csf=scales)
+    # An expanded dispatch rewrites the container into the canonical views the donor
+    # operators read, so those are the entries the launch is handed.
+    inputs[5], inputs[8] = scales.views[True], scales.views[False]
+    runner.forward(inputs, tactic=-1)
+    assert _tiles(kernel)["fc1"] == (32, 128, 128), _tiles(kernel)
+    assert "csf" not in kernel.calls[0][1], "an expanded arm is handed no container"
+    assert list(runner._native_workspaces) == [(FN_BUCKET, FN_H, False)], (
+        runner._native_workspaces,
+    )
+
+
+def test_the_gate_up_upgrade_is_the_4096_bucket_only(kernel, monkeypatch):
+    """Every other bucket of the measured layer keeps the heuristic's tactic."""
+    scales, _, _ = prepared_scales()
+    for tokens in (2048, 3072, 4608):
+        kernel.calls.clear()
+        _prefill_runner(kernel, monkeypatch).forward(
+            _prefill_inputs(tokens, csf=scales), tactic=-1
+        )
+        assert _tiles(kernel)["fc1"] == (32, 128, 128), (tokens, _tiles(kernel))
+
+
+def test_a_monolithic_packed_dispatch_keeps_its_launch(kernel, monkeypatch):
+    """1024 rows: the heuristic sends FC1 swap-AB, so the monolithic kernel still runs."""
+    scales, _, _ = prepared_scales()
+    runner = _prefill_runner(kernel, monkeypatch)
+    runner.forward(_prefill_inputs(1024, csf=scales), tactic=-1)
+    assert [name for name, _ in kernel.calls] == ["monolithic"], kernel.calls
+    assert kernel.calls[0][1]["tile"] is None
+
+
+def test_the_gate_up_upgrade_needs_a_covered_packed_layer(kernel, monkeypatch):
+    """Prepared and forced-chain calls keep M32 at the 4096 bucket."""
+    runner = _prefill_runner(kernel, monkeypatch)
+    runner.forward(_prefill_inputs(FN_BUCKET), tactic=-1)
+    assert _tiles(kernel) == {"fc1": (32, 128, 128), "fc2": FC2_128}, _tiles(kernel)
+    kernel.calls.clear()
+    forced = _prefill_runner(kernel, monkeypatch, execution={"enable_pdl": True})
+    forced.forward(_prefill_inputs(FN_BUCKET, csf=prepared_scales()[0]), tactic=-1)
+    assert _tiles(kernel)["fc1"] == (32, 128, 128), _tiles(kernel)
+
+
+def test_the_gate_up_choice_cannot_leak_across_a_shared_scratch_cache(
+    kernel, monkeypatch
+):
+    """Packed and prepared calls on one runner keep separate native scratch entries.
+
+    The upgrade is a tactic, so it lives in the cached scratch: left out of the key,
+    whichever call warmed the bucket first would decide the tile for the other, and
+    the layer that was never packed would pay for a choice it did not make.
+    """
+    scales, _, _ = prepared_scales()
+    runner = _prefill_runner(kernel, monkeypatch)
+    for container, want in ((scales, (64, 128, 128)), (None, (32, 128, 128))):
+        kernel.calls.clear()
+        runner.forward(_prefill_inputs(FN_BUCKET, csf=container), tactic=-1)
+        assert _tiles(kernel)["fc1"] == want, (container, _tiles(kernel))
+    assert sorted(runner._native_workspaces) == [
+        (FN_BUCKET, FN_H, False),
+        (FN_BUCKET, FN_H, True),
+    ], runner._native_workspaces
+    packed_scratch = runner._native_workspaces[(FN_BUCKET, FN_H, True)]
+    kernel.calls.clear()
+    runner.forward(_prefill_inputs(FN_BUCKET, csf=scales), tactic=-1)
+    assert _tiles(kernel)["fc1"] == (64, 128, 128), _tiles(kernel)
+    assert runner._native_workspaces[(FN_BUCKET, FN_H, True)] is packed_scratch
+    # The integration bounds scratch by bucket, which is the first key component: both
+    # controls of the kept bucket survive, and neither is re-derived from the other.
+    for held in tuple(runner._native_workspaces):
+        if held[0] != FN_BUCKET:
+            del runner._native_workspaces[held]
+    assert len(runner._native_workspaces) == 2, runner._native_workspaces
+    kernel.calls.clear()
+    runner.forward(_prefill_inputs(FN_BUCKET), tactic=-1)
+    assert _tiles(kernel)["fc1"] == (32, 128, 128), _tiles(kernel)

@@ -1036,7 +1036,8 @@ def test_the_scratch_bound_uses_the_donors_real_keys_in_both_caches(monkeypatch)
 
     ``_workspaces`` serves the monolithic kernel and is keyed by token bucket;
     ``_native_workspaces`` serves the modular route/FC1/FC2 chain and is keyed by
-    ``(token bucket, hidden_size)``. On 188 SMs the donor's own heuristic sends the
+    ``(token bucket, hidden_size, gate-up tactic)``, whose first component is still
+    the bucket. On 188 SMs the donor's own heuristic sends the
     mid and large prefill buckets down the modular path, whose scratch carries the
     intermediate NVFP4 activations and their block scales, so bounding only the
     monolithic dict leaves the real long-context cost growing per layer.
@@ -1063,7 +1064,12 @@ def test_the_scratch_bound_uses_the_donors_real_keys_in_both_caches(monkeypatch)
     )
 
     def run(rows: int, native: bool, allocate: bool = True) -> None:
-        """One forward: the bound, then the donor allocating its branch's key."""
+        """One forward: the bound, then the donor allocating its branch's key.
+
+        The native key carries the packed gate/up tactic as its third component, so
+        the fake allocates one of each control at a time; the bound is by bucket,
+        which is what both controls of a kept bucket survive.
+        """
         capturing_state = capturing["on"]
         experts._bound_scratch(rows)
         if capturing_state:
@@ -1071,7 +1077,8 @@ def test_the_scratch_bound_uses_the_donors_real_keys_in_both_caches(monkeypatch)
         capacity = map_to_hybrid_bucket(rows, 4096)
         if allocate:
             if native:
-                runner._native_workspaces[(capacity, hidden)] = [object()]
+                for m64 in (False, True):
+                    runner._native_workspaces[(capacity, hidden, m64)] = [object()]
             else:
                 runner._workspaces[capacity] = [object()]
 
@@ -1091,7 +1098,9 @@ def test_the_scratch_bound_uses_the_donors_real_keys_in_both_caches(monkeypatch)
     # the donor sends modular: exactly one eager native entry survives at a time.
     for rows in (1792, 2048, 2560, 3072, 3584, 4096):
         run(rows, native=True)
-        assert set(runner._native_workspaces) == {(rows, hidden)}, (
+        assert set(runner._native_workspaces) == {
+            (rows, hidden, m) for m in (False, True)
+        }, (
             rows,
             runner._native_workspaces,
         )
@@ -1117,7 +1126,7 @@ def test_the_scratch_bound_uses_the_donors_real_keys_in_both_caches(monkeypatch)
     capturing["on"] = False
     for rows in (64, 4096):
         run(rows, native=False)
-    assert (2048, hidden) in runner._native_workspaces, runner._native_workspaces
+    assert (2048, hidden, False) in runner._native_workspaces, runner._native_workspaces
     assert set(runner._workspaces) == {32, 4096}, runner._workspaces
 
     source = inspect.getsource(

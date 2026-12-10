@@ -660,10 +660,10 @@ def test_the_packed_scale_staging_is_a_declared_part_of_the_flashinfer_identity(
     )
     for commit in entry["commits"]:
         assert mailbox.count(f"From {commit} ") == 1, commit
-    # The accepted sources of all three messages, and only those: one diff per file per
-    # message that touches it (runners.py moves in all three, and the modular staging and
+    # The accepted sources of all four messages, and only those: one diff per file per
+    # message that touches it (runners.py moves in all four, and the modular staging and
     # the stand-in bindings each move the five CuTe-DSL files), and no other backend here.
-    assert mailbox.count("diff --git") == 14, mailbox
+    assert mailbox.count("diff --git") == 15, mailbox
     assert "fused_moe/cute_dsl/blackwell_sm12x" in mailbox
     assert "trtllm" not in mailbox and "cutlass_fused_moe" not in mailbox
 
