@@ -48,19 +48,40 @@ def required_cutoff(current):
 
 _EPOCH = '1970-01-01T00:00:00+00:00'
 
+# How long GitHub may take to surface a freshly dispatched run on both the
+# run-detail and Actions-listing endpoints before we treat it as truly absent.
+REGISTRATION_GRACE = dt.timedelta(minutes=15)
+
+# Hard cap on one watchdog invocation's elapsed waiting, shared across any
+# in-invocation recovery attempt so a replacement run cannot extend it.
+WATCHDOG_WAIT_SECONDS = 300
+
 
 class MissingRunResource(RuntimeError):
     pass
 
 
 class GitHub:
-    def __init__(self, repository, workflow):
+    def __init__(self, repository, workflow, deadline=None):
         self.repository = repository
         self.workflow = workflow
+        # Optional shared monotonic deadline: CLI calls may then run at most
+        # for the remaining budget, so a slow call cannot outlive the wait cap.
+        self.deadline = deadline
+
+    def cli_timeout(self):
+        if self.deadline is None:
+            return 60
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            # Never launch a CLI call at or after the cap: even a minimal
+            # timeout could exceed the remainder and outlive the wait budget.
+            raise RuntimeError('Traffic watchdog wait budget exhausted; skipping GitHub CLI call')
+        return min(60, remaining)
 
     def command(self, args, result_only=False):
         result = subprocess.run(['/usr/bin/gh', *args], capture_output=True,
-                                text=True, timeout=60, check=False)
+                                text=True, timeout=self.cli_timeout(), check=False)
         if result_only:
             return result
         if result.returncode:
@@ -173,8 +194,8 @@ class GitHub:
         return int(match.group(1)) if match else None
 
 
-def reconcile(github, state_dir, branch, wait_seconds=480, poll_seconds=15,
-              retry_retired_pending=False):
+def reconcile(github, state_dir, branch, wait_seconds=WATCHDOG_WAIT_SECONDS,
+              poll_seconds=15, retry_retired_pending=False, deadline=None):
     pending_path = state_dir / 'pending.json'
     verified_path = state_dir / 'verified.json'
     archive = github.archive(branch)
@@ -193,9 +214,15 @@ def reconcile(github, state_dir, branch, wait_seconds=480, poll_seconds=15,
     def retry_or_fail(message):
         if can_retry_retired_pending:
             # The daily job has no near-term timer tick. Once an old terminal
-            # reference is safely retired, make one fresh collection attempt now.
-            return reconcile(github, state_dir, branch, wait_seconds, poll_seconds)
+            # reference is safely retired, make one fresh collection attempt
+            # now, inside the same invocation-wide wait budget.
+            return reconcile(github, state_dir, branch, poll_seconds=poll_seconds,
+                             deadline=deadline)
         raise RuntimeError(message)
+
+    # Set when the exact run ID has already been seen in an Actions listing,
+    # which counts as an observation for the protection latch below.
+    observed_in_listing = False
 
     if pending is None:
         # Commissioning dispatches once even if a manual capture is already fresh,
@@ -205,6 +232,7 @@ def reconcile(github, state_dir, branch, wait_seconds=480, poll_seconds=15,
         if active:
             run = max(active, key=lambda r: r['id'])
             pending = {'requested_at': run['created_at'], 'run_id': run['id']}
+            observed_in_listing = True
         else:
             pending = {'requested_at': now().replace(microsecond=0).isoformat(), 'run_id': None}
             # Persist intent before dispatch: an interrupted/lost HTTP response
@@ -220,14 +248,22 @@ def reconcile(github, state_dir, branch, wait_seconds=480, poll_seconds=15,
         if not candidates:
             # Wait for GitHub's run listing to settle before allowing a new attempt.
             # Clearing intent after 15 minutes bounds recovery from a failed dispatch.
-            if now() - timestamp(pending['requested_at']) > dt.timedelta(minutes=15):
+            if now() - timestamp(pending['requested_at']) > REGISTRATION_GRACE:
                 pending_path.unlink()
                 return retry_or_fail('Expired dispatch outcome; retrying collection')
             raise RuntimeError('Dispatch outcome unknown; waiting for run registration before retry')
         pending['run_id'] = max(candidates, key=lambda r: r['id'])['id']
+        observed_in_listing = True
         write_json(pending_path, pending)
 
-    deadline = time.monotonic() + wait_seconds
+    if deadline is None:
+        deadline = time.monotonic() + wait_seconds
+    # Protection against retiring a propagating run is sticky for this lookup
+    # loop: true when the persisted request is recent at entry, and latched
+    # once the exact ID is observed in a listing or a detail read succeeds.
+    # A later invocation retires it when genuinely old and never observed.
+    protected = (observed_in_listing
+                 or now() - timestamp(pending['requested_at']) <= REGISTRATION_GRACE)
     while True:
         try:
             run = github.run(pending['run_id'])
@@ -236,7 +272,18 @@ def reconcile(github, state_dir, branch, wait_seconds=480, poll_seconds=15,
             # run is absent. Authentication/transport failures preserve intent.
             listed = github.runs()
             if any(r['id'] == pending['run_id'] for r in listed):
-                raise RuntimeError('Pending run lookup and Actions listing disagree; retry later')
+                protected = True
+            if protected:
+                # Freshly dispatched runs propagate lazily: the listing may
+                # already show the run while the detail endpoint still 404s,
+                # and a just-dispatched run can briefly be absent from both.
+                # Keep polling the same run within the existing wait budget
+                # instead of retiring intent and dispatching a duplicate.
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f'Traffic run {pending["run_id"]} not visible yet; retained for next timer tick')
+                time.sleep(min(poll_seconds, max(0, deadline - time.monotonic())))
+                continue
             pending_path.unlink()
             return retry_or_fail('Pending workflow run no longer exists; retrying collection')
         if run['status'] == 'completed':
@@ -260,9 +307,10 @@ def reconcile(github, state_dir, branch, wait_seconds=480, poll_seconds=15,
                   f'hf {archive["hf_collected_at"]}; '
                   f'through {archive["through_date"]}', flush=True)
             return
+        protected = True
         if time.monotonic() >= deadline:
             raise RuntimeError(f'Traffic run {run["id"]} still {run["status"]}; retained for next timer tick')
-        time.sleep(poll_seconds)
+        time.sleep(min(poll_seconds, max(0, deadline - time.monotonic())))
 
 
 def main():
@@ -285,7 +333,9 @@ def main():
             if args.fail_if_locked:
                 raise RuntimeError('Another traffic watchdog invocation is active')
             return
-        reconcile(GitHub(args.repository, args.workflow), args.state_dir, args.history_branch,
+        deadline = time.monotonic() + WATCHDOG_WAIT_SECONDS
+        reconcile(GitHub(args.repository, args.workflow, deadline=deadline),
+                  args.state_dir, args.history_branch, deadline=deadline,
                   retry_retired_pending=args.retry_retired_pending)
 
 

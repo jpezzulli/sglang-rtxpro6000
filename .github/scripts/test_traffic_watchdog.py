@@ -180,7 +180,8 @@ class WatchdogTests(unittest.TestCase):
 
     def test_deleted_pending_run_retires_reference_and_recovers(self):
         g = FakeGitHub()
-        w.write_json(self.state / 'pending.json', {'run_id': 99, 'requested_at': T.isoformat()})
+        w.write_json(self.state / 'pending.json',
+                     {'run_id': 99, 'requested_at': (T - dt.timedelta(hours=6)).isoformat()})
         with patch.object(g, 'run', side_effect=w.MissingRunResource('404')):
             with self.assertRaises(RuntimeError):w.reconcile(g, self.state, 'traffic-history')
         self.assertFalse((self.state / 'pending.json').exists())
@@ -236,6 +237,35 @@ class WatchdogTests(unittest.TestCase):
         with patch.object(g, 'command', return_value=result):
             self.assertEqual(g.api('actions/runs/99'), {'id': 99})
 
+    def test_github_cli_timeout_clamped_to_remaining_budget(self):
+        from types import SimpleNamespace
+        ok = SimpleNamespace(returncode=0, stdout='')
+        g = w.GitHub('test/repo', 'archive-traffic.yml',
+                     deadline=w.time.monotonic() + 7)
+        with patch.object(w.subprocess, 'run', return_value=ok) as run:
+            g.command(['api', 'repos/test/repo'])
+        self.assertLess(run.call_args.kwargs['timeout'], 8)
+        self.assertGreater(run.call_args.kwargs['timeout'], 6)
+        # Immediately before the cap the true remainder is honored; no floor
+        # may overshoot the remaining budget.
+        g = w.GitHub('test/repo', 'archive-traffic.yml', deadline=300.0)
+        with patch.object(w.time, 'monotonic', return_value=299.95), \
+             patch.object(w.subprocess, 'run', return_value=ok) as run:
+            g.command(['api', 'repos/test/repo'])
+        self.assertLess(run.call_args.kwargs['timeout'], 0.06)
+        # At or after the cap no CLI call is launched at all, including a
+        # replacement dispatch.
+        for moment in (300.0, 300.5):
+            with patch.object(w.time, 'monotonic', return_value=moment), \
+                 patch.object(w.subprocess, 'run', return_value=ok) as run:
+                with self.assertRaises(RuntimeError):
+                    g.command(['workflow', 'run', 'x'])
+                run.assert_not_called()
+        g = w.GitHub('test/repo', 'archive-traffic.yml')
+        with patch.object(w.subprocess, 'run', return_value=ok) as run:
+            g.command(['api', 'repos/test/repo'])
+        self.assertEqual(run.call_args.kwargs['timeout'], 60)
+
     def test_unknown_dispatch_does_not_retry_immediately(self):
         g = FakeGitHub();g.dispatch_failure = True
         with self.assertRaises(RuntimeError):w.reconcile(g, self.state, 'traffic-history')
@@ -247,6 +277,243 @@ class WatchdogTests(unittest.TestCase):
         w.write_json(self.state / 'pending.json', {'run_id': None, 'requested_at': (T-dt.timedelta(minutes=20)).isoformat()})
         with self.assertRaises(RuntimeError):w.reconcile(g, self.state, 'traffic-history')
         self.assertFalse((self.state / 'pending.json').exists())
+        self.assertEqual(g.dispatch_count, 0)
+
+
+class PropagationGitHub(FakeGitHub):
+    """Reproduces the live Dec 9/10 propagation lag after a dispatch: the run
+    detail endpoint 404s for the first `detail_404s` lookups while the Actions
+    listing only mentions the run after `listing_404s` listing fetches."""
+
+    def __init__(self, detail_404s=1, listing_404s=0, run_id=123):
+        super().__init__()
+        self.detail_404s = detail_404s
+        self.listing_404s = listing_404s
+        self.propagation_run_id = run_id
+        self.detail_calls = 0
+        self.listing_calls = 0
+
+    def runs(self):
+        self.listing_calls += 1
+        runs = super().runs()
+        if self.listing_calls > self.listing_404s:
+            runs = runs + [{'id': self.propagation_run_id, 'status': 'in_progress',
+                            'event': 'workflow_dispatch', 'created_at': T.isoformat()}]
+        return runs
+
+    def run(self, run_id):
+        self.detail_calls += 1
+        if self.detail_calls <= self.detail_404s:
+            raise w.MissingRunResource(f'run {run_id} not found')
+        return super().run(run_id)
+
+
+class DispatchPropagationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name)
+        self.clock = patch.object(w, 'now', return_value=T)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        self.sleep = patch.object(w.time, 'sleep')
+        self.sleep.start()
+        self.addCleanup(self.sleep.stop)
+        w.write_json(self.state / 'verified.json', {'run_id': 1})
+
+    def test_detail_404_with_listing_present_keeps_polling_the_same_run(self):
+        # Live defect: dispatch returns an ID, the detail GET 404s ~1-2s later
+        # while the Actions listing already shows it. Must poll, not error out.
+        g = PropagationGitHub(detail_404s=2, listing_404s=1)
+        w.reconcile(g, self.state, 'traffic-history')
+        self.assertEqual(g.dispatch_count, 1)
+        self.assertEqual(w.load_json(self.state / 'verified.json')['run_id'], 123)
+        self.assertFalse((self.state / 'pending.json').exists())
+
+    def test_dispatch_invisible_on_both_endpoints_briefly_still_recovers(self):
+        # Initial propagation: neither endpoint sees the just-dispatched run.
+        # Intent must be retained and the same run polled, no duplicate dispatch.
+        g = PropagationGitHub(detail_404s=3, listing_404s=2)
+        w.reconcile(g, self.state, 'traffic-history')
+        self.assertEqual(g.dispatch_count, 1)
+        self.assertEqual(w.load_json(self.state / 'verified.json')['run_id'], 123)
+        self.assertFalse((self.state / 'pending.json').exists())
+
+    def test_immediate_restart_with_recent_persisted_id_and_double_miss_does_not_duplicate(self):
+        # A prior invocation died just after dispatch with the ID already
+        # persisted. Restarting now must not retire the freshly registered run
+        # while both endpoints temporarily miss it: the persisted requested_at
+        # age (not invocation identity) bounds the protection.
+        g = PropagationGitHub(detail_404s=2, listing_404s=2, run_id=123)
+        w.write_json(self.state / 'pending.json',
+                     {'run_id': 123, 'requested_at': (T - dt.timedelta(seconds=30)).isoformat()})
+        w.reconcile(g, self.state, 'traffic-history', retry_retired_pending=True)
+        self.assertEqual(g.dispatch_count, 0)
+        self.assertEqual(w.load_json(self.state / 'verified.json')['run_id'], 123)
+        self.assertFalse((self.state / 'pending.json').exists())
+
+    def test_grace_boundary_crossing_mid_wait_keeps_protection(self):
+        # Propagation straddling the grace boundary: a double miss is
+        # protected when the lookup loop starts recent, and that protection
+        # must hold for the whole bounded wait of this invocation even after
+        # grace elapses mid-wait, instead of retiring and duplicate-dispatching.
+        clock = {'now': T}
+        g = PropagationGitHub(detail_404s=3, listing_404s=3, run_id=123)
+        w.write_json(self.state / 'pending.json',
+                     {'run_id': 123, 'requested_at': (T - dt.timedelta(minutes=14, seconds=59)).isoformat()})
+        with patch.object(w, 'now', side_effect=lambda: clock['now']), \
+             patch.object(w.time, 'sleep',
+                          side_effect=lambda seconds: clock.update(
+                              now=clock['now'] + dt.timedelta(seconds=seconds))):
+            w.reconcile(g, self.state, 'traffic-history', retry_retired_pending=True)
+        self.assertEqual(g.dispatch_count, 0)
+        self.assertEqual(w.load_json(self.state / 'verified.json')['run_id'], 123)
+        self.assertFalse((self.state / 'pending.json').exists())
+
+    def test_persistent_detail_listing_disagreement_fails_with_pending_retained(self):
+        g = PropagationGitHub(detail_404s=1000, listing_404s=1)
+        with self.assertRaises(RuntimeError):
+            w.reconcile(g, self.state, 'traffic-history', wait_seconds=0)
+        self.assertEqual(w.load_json(self.state / 'pending.json')['run_id'], 123)
+        self.assertEqual(g.dispatch_count, 1)
+
+    def test_observed_run_protection_sticks_through_inconsistent_reads(self):
+        # An old pending ID seen once in the recovery listing stays protected
+        # for the whole bounded wait even if a later read disagrees (detail
+        # 404 and the ID momentarily absent); only a never-observed, absent
+        # old ID may retire and redispatch.
+        class StickyGitHub(FakeGitHub):
+            def __init__(self):
+                super().__init__()
+                self.detail_calls = 0
+                self.listing_calls = 0
+
+            def run(self, run_id):
+                self.detail_calls += 1
+                if self.detail_calls < 3:
+                    raise w.MissingRunResource(f'run {run_id} not found')
+                return super().run(run_id)
+
+            def runs(self):
+                self.listing_calls += 1
+                ids = [99] if self.listing_calls != 2 else []
+                return super().runs() + [
+                    {'id': i, 'status': 'in_progress', 'event': 'workflow_dispatch',
+                     'created_at': T.isoformat()} for i in ids]
+
+        g = StickyGitHub()
+        w.write_json(self.state / 'pending.json',
+                     {'run_id': 99, 'requested_at': (T - dt.timedelta(hours=6)).isoformat()})
+        w.reconcile(g, self.state, 'traffic-history')
+        self.assertEqual(g.dispatch_count, 0)
+        self.assertEqual(w.load_json(self.state / 'verified.json')['run_id'], 99)
+        self.assertFalse((self.state / 'pending.json').exists())
+
+    def test_poll_sleep_clamped_and_pending_retained_at_wait_cap(self):
+        # The polling sleep is truncated to the remaining budget and the
+        # unresolved cap fails with the pending ID retained.
+        fake = {'t': 1000.0}
+
+        def advance(seconds):
+            fake['t'] += seconds
+        g = FakeGitHub(status='in_progress')
+        w.write_json(self.state / 'pending.json',
+                     {'run_id': 55, 'requested_at': T.isoformat()})
+        with patch.object(w.time, 'monotonic', side_effect=lambda: fake['t']), \
+             patch.object(w.time, 'sleep', side_effect=advance) as slept:
+            with self.assertRaises(RuntimeError):
+                w.reconcile(g, self.state, 'traffic-history', wait_seconds=10)
+        self.assertEqual([c.args[0] for c in slept.call_args_list], [10])
+        self.assertEqual(w.load_json(self.state / 'pending.json')['run_id'], 55)
+
+    def test_retired_retry_shares_the_original_deadline(self):
+        # The in-invocation recovery after retiring a terminal run must not
+        # restart the wait budget: one monotonic deadline spans both legs.
+        fake = {'t': 1000.0}
+
+        def advance(seconds):
+            fake['t'] += seconds
+        g = FakeGitHub()
+        def run(run_id):
+            if run_id == 77:
+                return {'id': 77, 'status': 'completed', 'conclusion': 'failure',
+                        'html_url': 'https://github.com/test/repo/actions/runs/77'}
+            return {'id': run_id, 'status': 'in_progress', 'conclusion': None,
+                    'html_url': 'https://github.com/test/repo/actions/runs/' + str(run_id)}
+        g.run = run
+        w.write_json(self.state / 'pending.json',
+                     {'run_id': 77, 'requested_at': (T - dt.timedelta(hours=6)).isoformat()})
+        with patch.object(w.time, 'monotonic', side_effect=lambda: fake['t']), \
+             patch.object(w.time, 'sleep', side_effect=advance) as slept:
+            with self.assertRaises(RuntimeError):
+                w.reconcile(g, self.state, 'traffic-history', wait_seconds=10,
+                            retry_retired_pending=True)
+        self.assertEqual([c.args[0] for c in slept.call_args_list], [10])
+        self.assertEqual(g.dispatch_count, 1)
+        self.assertEqual(w.load_json(self.state / 'pending.json')['run_id'], 123)
+
+    def test_id_resolved_from_listing_stays_protected_when_old(self):
+        # An exact ID already observed in the initial Actions listing (adopted
+        # active run, or resolution of a run_id=None intent) is protected even
+        # when its persisted age is old: one later inconsistent read must not
+        # retire it and dispatch a duplicate.
+        class ResolvedGitHub(FakeGitHub):
+            def __init__(self, entry_status):
+                super().__init__()
+                self.entry_status = entry_status
+                self.detail_calls = 0
+                self.listing_calls = 0
+
+            def runs(self):
+                self.listing_calls += 1
+                if self.listing_calls == 1:
+                    return [{'id': 99, 'status': self.entry_status,
+                             'event': 'workflow_dispatch',
+                             'created_at': (T - dt.timedelta(hours=6)).isoformat()}]
+                return super().runs()
+
+            def run(self, run_id):
+                self.detail_calls += 1
+                if self.detail_calls < 2:
+                    raise w.MissingRunResource(f'run {run_id} not found')
+                return super().run(run_id)
+
+        old = (T - dt.timedelta(hours=6)).isoformat()
+        for pending_state, status in [(None, 'in_progress'),
+                                      ({'run_id': None, 'requested_at': old}, 'completed')]:
+            with self.subTest(status=status, pending=pending_state):
+                (self.state / 'pending.json').unlink(missing_ok=True)
+                if pending_state:
+                    w.write_json(self.state / 'pending.json', pending_state)
+                g = ResolvedGitHub(status)
+                w.reconcile(g, self.state, 'traffic-history')
+                self.assertEqual(g.dispatch_count, 0)
+                self.assertEqual(w.load_json(self.state / 'verified.json')['run_id'], 99)
+                self.assertFalse((self.state / 'pending.json').exists())
+
+    def test_cli_budget_exhaustion_keeps_known_pending(self):
+        # The budget guard raising before a CLI call must not retire the
+        # unresolved known pending ID.
+        g = FakeGitHub()
+        def run(run_id):
+            raise RuntimeError('Traffic watchdog wait budget exhausted; skipping GitHub CLI call')
+        g.run = run
+        w.write_json(self.state / 'pending.json',
+                     {'run_id': 55, 'requested_at': (T - dt.timedelta(hours=6)).isoformat()})
+        with self.assertRaises(RuntimeError):
+            w.reconcile(g, self.state, 'traffic-history', wait_seconds=0)
+        self.assertEqual(w.load_json(self.state / 'pending.json')['run_id'], 55)
+        self.assertEqual(g.dispatch_count, 0)
+
+    def test_resumed_run_absent_from_both_endpoints_still_retires(self):
+        # Genuinely missing older runs keep existing retirement/recovery.
+        g = PropagationGitHub(detail_404s=1000, listing_404s=1000)
+        w.write_json(self.state / 'pending.json',
+                     {'run_id': 99, 'requested_at': (T - dt.timedelta(hours=6)).isoformat()})
+        with self.assertRaises(RuntimeError):
+            w.reconcile(g, self.state, 'traffic-history')
+        self.assertFalse((self.state / 'pending.json').exists())
+        w.reconcile(FakeGitHub(), self.state, 'traffic-history', wait_seconds=0)
         self.assertEqual(g.dispatch_count, 0)
 
 
