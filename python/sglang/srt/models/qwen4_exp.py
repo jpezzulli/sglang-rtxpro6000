@@ -3,8 +3,9 @@
 import ctypes
 import math
 import mmap
+import re
 from contextlib import nullcontext
-from typing import Any, Iterable, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import msgspec
 import sympy
@@ -2318,6 +2319,73 @@ def _expert_params_mapping_lookup(
 # filenames, shard count and quantization. The scale alone stays on the GPU.
 PLE_HOST_RAM_KEY_HINTS = (".ple.ple_embedding.ngram_embedding.shard_",)
 
+# Same key grammar the load path matches, with the module prefix and shard
+# index exposed (the row placement below needs both).
+_PLE_SHARD_KEY = re.compile(r"^(.*)\.ngram_embedding\.shard_(\d+)\.weight$")
+
+
+def _PLE_SHARD_KEY_MATCH(name: str) -> Optional[Tuple[str, int]]:
+    match = _PLE_SHARD_KEY.match(name)
+    return (match.group(1), int(match.group(2))) if match else None
+
+
+
+class _PleDirectFiller:
+    """Loader-facing classify/fill pair over the reader in ple_direct_reader.
+
+    The gate is global TP1, checked when the loader asks (the real
+    tensor-parallel group, not the attention TP group an embedding can sit on
+    under attention DP); beyond it, the opt-in flag and the actual pinned FP8
+    destinations are the contract. A file that is not pure FP8 PLE rows
+    declines whole and the caller reads it with the stock reader; once a pure
+    file is selected, a direct-read failure is an error, not a fallback.
+    """
+
+    def __init__(self, model: "Qwen4ExpForConditionalGeneration") -> None:
+        self._model = model
+        self._global_tp1: Optional[bool] = None
+        self._plans: Dict[str, list] = {}
+
+    def _supported(self) -> bool:
+        if self._global_tp1 is None:
+            self._global_tp1 = get_tp_group().world_size == 1
+        return self._global_tp1
+
+    def classify(self, path: str) -> bool:
+        from sglang.srt.model_loader import ple_direct_reader
+
+        if not self._supported():
+            return False
+        # The plan doubles as the classification: a pure FP8 shard with a
+        # straight-byte-copy destination for every key selects, anything else
+        # (mixed keys, foreign dtype, clipped placement, unreadable header)
+        # declines and stays on the stock reader.
+        plan = ple_direct_reader.plan_direct_fill(
+            path, self._model._ple_direct_destination
+        )
+        if plan is None:
+            self._plans.pop(path, None)
+            return False
+        self._plans[path] = plan
+        return True
+
+    def fill(self, path: str) -> Optional[List[Tuple[str, torch.Tensor]]]:
+        from sglang.srt.model_loader import ple_direct_reader
+
+        if not self._supported():
+            return None
+        plan = self._plans.pop(path, None)
+        if plan is None:
+            plan = ple_direct_reader.plan_direct_fill(
+                path, self._model._ple_direct_destination
+            )
+            if plan is None:
+                return None
+        # Selected by classify: any direct-I/O or setup failure raises here
+        # with the file named, it is not retried buffered.
+        ple_direct_reader.direct_fill(path, plan)
+        return [(key, dest) for key, _, _, dest in plan]
+
 
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
@@ -2418,6 +2486,87 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         ):
             return PLE_HOST_RAM_KEY_HINTS
         return ()
+
+    def _ple_direct_tables(self) -> Dict[str, Tuple[object, int]]:
+        """prefix -> (pinned host embedding, checkpoint shard rows), cached.
+
+        Only tables that live in the pinned host table take part in the direct
+        fill; anything else stays out of the map so its shard goes to the
+        buffered reader.
+        """
+        tables = getattr(self, "_ple_direct_tables_cache", None)
+        if tables is None:
+            text_config = getattr(self.config, "text_config", self.config)
+            num_sync_shards = int(
+                getattr(
+                    text_config,
+                    "split_ngram_parts",
+                    getattr(self.config, "split_ngram_parts", 512),
+                )
+            )
+            tables = {}
+            for mod_name, mod in self.named_modules():
+                if not isinstance(mod, Qwen4ExpNGramEmbedding):
+                    continue
+                emb = mod.ngram_embedding
+                if not isinstance(emb, Qwen4ExpPinnedHostEmbedding):
+                    continue
+                shard_size = (
+                    emb.org_vocab_size + num_sync_shards - 1
+                ) // num_sync_shards
+                tables[mod_name] = (emb, shard_size)
+            self._ple_direct_tables_cache = tables
+        return tables
+
+    def _ple_direct_destination(
+        self, name: str, dtype: torch.dtype, shape: Tuple[int, ...]
+    ) -> Optional[torch.Tensor]:
+        """Pinned-table rows the bytes of checkpoint tensor ``name`` map to.
+
+        Returns the destination slice when the placement is the whole tensor
+        (a full shard row range inside this rank's vocabulary window), else
+        None so the file goes to the buffered reader. The name is canonicalized
+        exactly as ``load_weights`` canonicalizes the keys it hands to
+        ``load_qwen4_exp_ple_shard`` (checkpoints name the backbone
+        ``model.language_model.layers.*``, the instantiated modules are
+        ``model.layers.*``), and MTP keys are skipped there as well, so a
+        tensor that would never reach the PLE shard branch here declines too.
+        """
+        if "mtp" in name:
+            return None
+        if "language_model" in name:
+            name = name.replace("model.language_model.", "model.")
+        match = _PLE_SHARD_KEY_MATCH(name)
+        if match is None or len(shape) != 2:
+            return None
+        table = self._ple_direct_tables().get(match[0])
+        if table is None:
+            return None
+        emb, shard_size = table
+        rows = shape[0]
+        row_start = match[1] * shard_size
+        row_end = row_start + rows
+        tp_start = emb.shard_indices.org_vocab_start_index
+        tp_end = emb.shard_indices.org_vocab_end_index
+        if row_start < tp_start or row_end > tp_end:
+            return None
+        weight = emb.weight.data
+        if weight.dtype != dtype or weight.shape[1] != shape[1]:
+            return None
+        return weight[row_start - tp_start : row_end - tp_start]
+
+    @property
+    def ple_direct_fill(self) -> "_PleDirectFiller":
+        """Two-step direct fill of PLE shards, captured by the loader's Source.
+
+        ``classify(path)`` plans pure FP8 row shards for the pinned table
+        without writing any bytes. The loader drains earlier buffered files
+        before ``fill(path)`` reads the selected shard and returns its
+        (key, table view) pairs. A selected read raises on failure. Mixed
+        shards use the ordinary CPU reader. The experimental switch
+        (``SGLANG_PLE_DIRECT_FILL=1``) applies to global TP1.
+        """
+        return _PleDirectFiller(self)
 
     def post_load_weights(self) -> None:
         """Install the final rowwise-FP8 head before draft head sharing."""
