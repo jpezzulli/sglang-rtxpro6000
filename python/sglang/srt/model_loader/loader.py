@@ -832,21 +832,34 @@ class DefaultModelLoader(BaseModelLoader):
             device = torch.device("cuda", torch.cuda.current_device())
         else:
             device = target_device
+        # The residue of a FastSafetensors load is enumerated by that reader,
+        # which returns tensors in the order the file stores them; the CPU
+        # iterators sort the names. Two colliding expert scalars are resolved by
+        # the key that arrives last, so the plan is built on the order of the
+        # reader that will serve the checkpoint - and the host-RAM hints say
+        # which shards that reader will not see: the same hints classify them to
+        # the host entry in _get_weights_iterator below (see
+        # partition_safetensors_files_by_key_hints). Hand the planner the hints,
+        # not a header walk it would pay twice: the cold pass refuses a shard
+        # mixing host-RAM rows and expert keys before any write, and a cache hit
+        # carries the hints in its identity, which is that refusal's certificate.
+        key_order = (
+            "data_offset"
+            if self.load_config.load_format is LoadFormat.FASTSAFETENSORS
+            else "sorted"
+        )
+        host_ram_hints = (
+            getattr(resolved.source, "host_ram_key_hints", None) or ()
+            if self.load_config.load_format is LoadFormat.FASTSAFETENSORS
+            else ()
+        )
         try:
             plan = moe_bulk_loader.make_bulk_plan(
                 model,
                 resolved.weight_files,
                 device,
-                # The residue of a FastSafetensors load is enumerated by that
-                # reader, which returns tensors in the order the file stores them;
-                # the CPU iterators sort the names. Two colliding expert scalars
-                # are resolved by the key that arrives last, so the plan has to be
-                # built on the order of the reader that will serve this checkpoint.
-                key_order=(
-                    "data_offset"
-                    if self.load_config.load_format is LoadFormat.FASTSAFETENSORS
-                    else "sorted"
-                ),
+                key_order=key_order,
+                host_ram_hints=host_ram_hints,
             )
         except moe_bulk_loader.BulkRefused as error:
             moe_bulk_loader.log_bulk_refusal(str(error))
