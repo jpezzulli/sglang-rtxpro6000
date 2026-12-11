@@ -6,7 +6,7 @@
     "published": false,
     "publication_approved": false,
     "release_candidate": true,
-    "container": "Pending. No 3.2.2 image has been built or checked, so there is no manifest digest, image size or image parity result for this release yet. The versioned image default in the launch files, environment examples and configurator already says v3.2.2; the pennyroyal-v3.2.2 tag is cut at publication.",
+    "container": "Candidate build in progress. The versioned image and release tag are pending.",
     "latest_published_release": {
       "version": "3.2.1",
       "tag": "pennyroyal-v3.2.1",
@@ -16,33 +16,55 @@
   "source": {
     "previous_release_tag": "pennyroyal-v3.2.1",
     "previous_release_commit": "dedee1858d1d4173cef65bfd460f9f100094dcbe",
-    "candidate_ref": "work/3.2.2-frspec-launcher",
+    "candidate_ref": "work/3.2.2-integrated",
     "native_qualified": "0e1ce6eadcf24143a9274debb22ed9fe0f43759d",
     "accepted": "2026-12-11",
-    "accepted_note": "John accepted focused native testing of this source on one RTX PRO 6000 on 2026-12-11: warm starts, cold prefill and retrieval, cache restore, dependent tool calls and vision. No new full reasoning or throughput campaign is claimed for this release.",
-    "upstream_package_version": "0.5.24.dev848+g50e2de963 \u2014 the stale editable metadata of the qualified checkout. It is the SGLang package version, not a Penny Royal release and not the image identity; the image derives its own 0.5.19+g<image revision>.",
-    "image_build_revision": "pending; no 3.2.2 build source has been designated",
-    "release_tag": "pennyroyal-v3.2.2, to be cut at publication",
-    "dependency_baseline": "docker/pennyroyal/native-baseline.json, inspected 2026-12-11 in /opt/sglang/.worktrees/3.2.2-candidate/.venv with its own bin/python (CPython 3.12.13, linux-x86_64), importing the tested source from that checkout's python directory. 232 native distributions plus the image-only types-PyYAML at its existing pin, from a pip list --format=json capture whose SHA-256 is 0f570bd6dc484b08e6834c2d45aad5de1f7cc16db9f336364d0d93c14e0fe3c1. No shared runtime pin moved; the only listing change is the stale editable SGLang metadata string, and the superseded candidate overlay and PYTHONPATH metadata was dropped with the environment it described.",
+    "accepted_note": "Focused native qualification on December 11 used the launcher and runtime at native_qualified. The integrated revision includes startup defaults, bulk placement fallbacks and a v3 bulk plan.",
+    "upstream_package_version": "0.5.24.dev864+gd8828e6a9",
+    "image_build_revision": "d8828e6a9a9ad78e21589b83fc2febf32da856cd",
+    "release_tag": "pennyroyal-v3.2.2",
+    "dependency_baseline": {
+      "pins": "docker/pennyroyal/native-baseline.json",
+      "pins_sha256": "1feda86ca86e1c53d88104bebf08d845e3fad4f6a9d97d8517ebf974432a5edd",
+      "python": "3.12.13",
+      "platform": "linux-x86_64",
+      "inspected": "2026-12-11",
+      "native_distributions": 232,
+      "native_inventory_sha256": "0f570bd6dc484b08e6834c2d45aad5de1f7cc16db9f336364d0d93c14e0fe3c1",
+      "qualification_editable_version": "0.5.24.dev848+g50e2de963",
+      "native_only_development_tools": 14,
+      "image_only": [
+        "types-PyYAML==6.0.12.20260906"
+      ],
+      "shared_external_versions_changed": 0
+    },
     "flashinfer": {
       "distribution": "flashinfer_python[cu13]==0.7.5.post1",
       "sm120_aot_module": "flashinfer/data/aot/fused_moe_120/fused_moe_120.so",
       "sm120_aot_sha256": "5561e4cccf43bfc9a7ec40940b089beeeefbb769509603b9622f2c307e0904de",
-      "note": "the tested module in the qualified native environment, byte-for-byte the same AOT capture the 3.2.1 native environment carried: the accepted 4,096-row packed gate/up selection moves Python sources (flashinfer/fused_moe/runners.py and the SM12x CuTe DSL producer), not the compiled fused_moe_120 payload, so 3.2.2 claims no new native AOT build even though its accepted sources and their digests moved. The module hashes recorded for the 3.2.1 local and hosted images (ea9e6794... and d406af11...) are separate build evidence and are not this hash."
+      "note": "The native SM120 module matches 3.2.1. The new 4,096-row choice is in the Python runner and CuTe DSL sources."
     }
   },
   "changes": [
-    "Faster Flash-Next starts on the qualified single-GPU path: validated packed expert scales are reused from disk on warm starts, target expert weights can be placed in bulk with RAM-guarded page-cache reads and a cached scatter plan, and the host PLE rows are read early and in parallel with target weight loading while host pinning is deferred.",
-    "Native and built-in container FR-Spec launches run in one Python process: the GPU-grant guard and the NIXL FILE namespace derivation happen in the interpreter that then calls the SGLang CLI, so no second or third interpreter starts before the server. A startup file mounted by the operator keeps the existing route.",
-    "Two kernel-path selections: the packed M64 gate/up expert path is selected for 4,096-row Flash-Next prefill, and SM120 MIX2 and FP8 GEMV launches signal their dependent launches at block exit for programmatic dependent launch.",
-    "Two accepted upstream ports from Jim Smith: QSA MTP draft-decode index rows are written valid-first (port of sgl-project/sglang#56455), and ordinary BF16 PLE short-conv prefill runs packed varlen instead of padding to the longest request (port of sgl-project/sglang#43032)."
+    "Single-GPU FR-Spec reuses validated packed expert scales and a bulk placement plan. Parallel RAM PLE reads overlap GPU weight loading.",
+    "Native and built-in Docker FR-Spec startup share one Python process for GPU checks, NIXL cache identity and server launch.",
+    "Packed gate/up projections use 64-row tiles for 4,096-row prefill. With dependent launches enabled, SM120 MIX2 and FP8 GEMV rely on block-exit completion.",
+    "Jim Smith ported the upstream QSA draft position fix and packed PLE short convolution for mixed-length prefill batches."
   ],
-  "excluded": "The daily-traffic watchdog retry bound at a8d6a77a rides on this branch as maintenance and is not part of the 3.2.2 runtime story, so the public notes do not claim it.",
   "defaults_and_policy": {
-    "mtp_width_policy": "tiered, unchanged, still the public default on the native-MTP recipes",
-    "diagnostics": "off in published defaults; an operator's loaded local profile is a separate preference",
-    "startup_settings": "SGLANG_MOE_BULK_LOAD with SGLANG_MOE_BULK_PAGE_CACHE, SGLANG_PLE_EARLY_READ and SGLANG_SM12X_PACKED_SCALE_CACHE are approved as the defaults on the qualified TP1 path, with every override preserved; standalone direct reads stay opt-in (SGLANG_PLE_DIRECT_FILL) and TP2 startup is unchanged.",
-    "public_speed_claims": "none published for start-up: only two warm boots of the accepted source were timed, and the 4 min 43.7 s cold figure belongs to the predecessor revision aeeaae6c1ad."
+    "mtp_width_policy": "tiered",
+    "diagnostics": "off",
+    "tp1_frspec": "Bulk expert loading, RAM-guarded page-cache reads, early reads for RAM-backed PLE and automatic scale caching for packed weights.",
+    "startup_cache": {
+      "root_native": "$CACHE_BASE/sglang",
+      "root_container": "/cache/sglang",
+      "subdirectories": [
+        "bulk_plan",
+        "packed_scales"
+      ],
+      "requires_nixl": false
+    },
+    "tp2_startup": "unchanged"
   },
   "native_qualification": {
     "date": "2026-12-11",
@@ -53,7 +75,7 @@
     "scale_mode": "packed",
     "hicache_gb": 37,
     "gpu_kv_tokens": 1335936,
-    "scope": "focused testing: launch, cold prefill, retrieval, cache restore, tools and vision. The full reasoning and throughput campaigns were not re-run.",
+    "scope": "Focused TP1 startup, decode, cold prefill, retrieval, restore, dependent tools and vision.",
     "decode": {
       "C1": {
         "mean_tok_s": 206.53,
@@ -65,7 +87,7 @@
         "sampled_peak_tok_s": 759.88,
         "complete_full_concurrency_intervals": 146
       },
-      "note": "Single-run figures for the accepted source at the 37 GB host cache. The December 8 packed-scale run at 97cfa361d02 reported 210.05 / 381.27 at C1 and 660.46 / 771.26 at C6 with a 32 GB host cache; host cache size, source and start path all differ, so that pairing is an observation and not a matched before-and-after."
+      "note": "Native rates include complete active intervals only. The six-request window excludes batch fill and drain."
     },
     "cold_prefill": [
       {
@@ -96,12 +118,7 @@
         "2:47.6",
         "2:13.8"
       ],
-      "warm_boot_note": "Both timings end at a generated READY reply over the LAN on the accepted source, with the packed-scale and bulk-plan caches already populated: 48 packed expert-scale entries occupying 3.88 GiB, and one 16 MiB bulk scatter plan on the qualification host. No cold boot of the accepted source was timed.",
-      "cold_boot_predecessor_only": {
-        "to_lan_ready": "4:43.7",
-        "source": "aeeaae6c1ad",
-        "note": "kept as dated history for the predecessor revision, not a 3.2.2 measurement"
-      }
+      "warm_boot_note": "Measured to a generated READY over the LAN on 0e1ce6eadcf with 48 cached packed-scale entries (3.88 GiB) and one 16 MiB plan."
     }
   },
   "packed_gate_up_tile": {
@@ -122,78 +139,86 @@
     "note": "warm-kernel cold-prefix pairings recorded with the accepted kernel source on December 10, 2026: the long prefill gains 4.2 s and the short one gives up 0.2 s, so the selection is scoped to that dispatch rather than made a general rule. The packed 64-row gate/up output matched the qualified 32-row bytes bit for bit on balanced and skewed frozen routing with actual scales."
   },
   "tp2": {
-    "coverage": "CPU launcher and configuration checks on this release; the two-card GPU reports remain those of the 3.2.0 test image",
-    "change": "TP2 startup is unchanged, including the opt-out of bulk placement until its own GPU qualification"
+    "coverage": "CPU launch and configuration checks. Prior two-GPU reports used the 3.2.0 test image.",
+    "change": "Startup defaults unchanged."
   },
   "pull_requests": [
     {
       "number": 228,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/228",
       "change": "QSA MTP draft-decode rows valid-first (port of sgl-project/sglang#56455)",
-      "disposition": "incorporated for candidate qualification at 721b0d50; the contributor PR remains open"
+      "disposition": "included in integrated source, awaiting merge",
+      "contributor": "Jim Smith (@jhsmith409)"
     },
     {
       "number": 229,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/229",
       "change": "Packed varlen PLE short-conv prefill (port of sgl-project/sglang#43032)",
-      "disposition": "incorporated for candidate qualification at 50e2de96; the contributor PR remains open"
+      "disposition": "included in integrated source, awaiting merge",
+      "contributor": "Jim Smith (@jhsmith409)"
     },
     {
       "number": 231,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/231",
       "change": "Signal SM120 dependent launches at block exit",
-      "disposition": "incorporated at a0daf59f; the PR remains open on its stacked base"
+      "disposition": "included in integrated source, awaiting merge"
     },
     {
       "number": 232,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/232",
       "change": "Select M64 gate/up for 4,096-row packed expert prefill",
-      "disposition": "incorporated at 2066fc43; the PR remains open on its stacked base"
+      "disposition": "included in integrated source, awaiting merge"
     },
     {
       "number": 233,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/233",
       "change": "Support direct reads for Flash-Next host PLE shards",
-      "disposition": "incorporated at df939569; the PR remains open on its stacked base"
+      "disposition": "included in integrated source, awaiting merge"
     },
     {
       "number": 234,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/234",
       "change": "Reuse validated packed expert scales on warm starts",
-      "disposition": "incorporated at acd2e8ab; the PR remains open on its stacked base"
+      "disposition": "included in integrated source, awaiting merge"
     },
     {
       "number": 235,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/235",
       "change": "Overlap early RAM PLE reads with target weight loading",
-      "disposition": "incorporated at 97f42a2c; the PR remains open on its stacked base"
+      "disposition": "included in integrated source, awaiting merge"
     },
     {
       "number": 236,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/236",
       "change": "Load TP1 Flash-Next experts in bulk",
-      "disposition": "incorporated at e1698ee9; the PR remains open on its stacked base"
+      "disposition": "included in integrated source, awaiting merge"
     },
     {
       "number": 237,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/237",
       "change": "Parallelize RAM PLE reads and defer host pinning",
-      "disposition": "incorporated at aeeaae6c with the abort-cleanup correction at 86ebc4cb; the PR remains open on its stacked base"
+      "disposition": "included in integrated source, awaiting merge"
     },
     {
       "number": 238,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/238",
       "change": "Start native and built-in Docker FR-Spec in one Python process",
-      "disposition": "incorporated at 0e1ce6ea; the PR remains open on its stacked base"
+      "disposition": "included in integrated source, awaiting merge"
+    },
+    {
+      "number": 239,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/239",
+      "change": "Update release references, baseline metadata and documentation",
+      "disposition": "included in integrated source, awaiting merge"
+    },
+    {
+      "number": 240,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/240",
+      "change": "Enable automatic startup caching and parallel loading on single-GPU FR-Spec",
+      "disposition": "included in integrated source, awaiting merge"
     }
   ],
-  "pending_gates": [
-    "Designate the image build revision and build the candidate locally from that exact source and recipe, then compare its installed versions against docker/pennyroyal/native-baseline.json with scripts/pennyroyal/dependency_parity.py check. Missing, extra or mismatched runtime dependencies block the release; only explained development, build or platform-only differences are allowed.",
-    "Verify the startup banner in the built candidate container. The native half is done offline: sourcing configs/pennyroyal/startup-summary.sh and calling pennyroyal_version_banner prints 'Penny Royal 3.2.2 | source <checked-out revision>' on a clean tree and adds ', locally modified' when the tree is dirty; both forms were observed on room101, with this preparation applied as commits and with it uncommitted. The built-image half is open.",
-    "Record the checked revision of the beta configurator and of CONFIGURATION.md on the release item, per the release checklist.",
-    "Run the hosted GitHub Actions build from the exact revision, verify the image, its digest and the GPU smoke, and only then cut the tag and promote the versioned image; the status stays pending until the hosted checks pass.",
-    "Verify the public README, release and installation links after the tag exists: BUILD.md and the container guide currently download launch files at pennyroyal-v3.2.2, which is not published yet.",
-    "John approves the final release notes and publication."
-  ],
-  "coordination": "The image-default and launch/setup version references moved in the first commit of this patch (penny_config.DEFAULT_IMAGE, launch/run.sh default and help, compose.yaml, .env.example, CONFIGURE.md, CONFIGURATION.md, test_penny_recipes.RELEASED_IMAGE). The separate startup-settings change owns the wiring of the new bulk, early-read and packed-scale-cache settings into the launch paths, the environment examples and the configurator template; any overlap on those lines is reconciled there."
+  "credits": {
+    "bulk_loader_and_parallel_ple_reader": "Adapted from aiueo52’s Hyperburst work. See PROVENANCE.md for source revisions."
+  }
 }

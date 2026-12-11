@@ -15,11 +15,10 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 
 ## What's new in 3.2.2
 
-*Release candidate. No tag, image or digest exists yet; [3.2.1](RELEASE_NOTES_3.2.1.md) remains the published release.*
-
-- **Faster Flash-Next starts on one GPU.** Validated packed expert scales are reused from disk on warm starts, the target expert weights are placed in bulk with a cached scatter plan, and the host PLE table is read early and in parallel with the target weights. Two warm boots of the qualified source were replying over the LAN in **2:47.6** and **2:13.8**. [3.2.2 notes](RELEASE_NOTES_3.2.2.md#faster-flash-next-starts-on-one-gpu) · [aiueo52's Hyperburst lineage](PROVENANCE.md#322-startup-and-prefill-source)
-- **FR-Spec starts in one Python process.** The GPU-grant guard and the NIXL FILE namespace derivation now run in the interpreter that calls the SGLang CLI, instead of two extra interpreters ahead of the server, on the native recipe and the container's built-in startup.
-- **Two kernel selections and two upstream fixes.** Flash-Next's 4,096-row prefill dispatch takes the packed 64-row gate/up tile, and the SM120 MIX2 and FP8 GEMV kernels rely on block-exit completion when you enable `SGLANG_TRITON_PDL=1`. Jim Smith ported the QSA draft-row correction (upstream #56455) and the packed varlen PLE prefill (upstream #43032). [Measurements](RESULTS.md#penny-royal-322)
+- **Faster restarts on one GPU.** Flash-Next now saves the packed expert scales and the plan for loading expert weights. On the next start, Penny validates and reuses both while it reads the RAM-backed embedding table in parallel. Keep your usual cache directory across restarts, even if you turn NIXL off. [How it works](RELEASE_NOTES_3.2.2.md#faster-flash-next-starts-on-one-gpu) · [Credit to aiueo52’s Hyperburst work](PROVENANCE.md#322-startup-and-prefill-source)
+- **Less startup overhead.** The native and built-in Docker launchers now check GPU access and set up the NIXL cache in the Python process that starts FR-Spec. This saves two interpreter launches.
+- **Long-prompt prefill.** A change to the packed expert kernel cut prefill time by 4.2 seconds in our 490K-token test. The 64K test took 0.2 seconds longer. [Paired measurements](RESULTS.md#penny-royal-322)
+- **Two fixes from Jim Smith.** His upstream ports keep draft tokens visible to attention on short contexts and let the embedding layer process mixed-length prompts without padding every prompt to the longest one. [#228](https://github.com/jpezzulli/sglang-rtxpro6000/pull/228) · [#229](https://github.com/jpezzulli/sglang-rtxpro6000/pull/229)
 
 ## What's new in 3.2.1
 
@@ -35,14 +34,21 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 - **Native NEXTN supports `min_p` sampling.** FR-Spec narrows the vocabulary the head searches to 65,536 tokens. The target still verifies proposals against its full vocabulary.
 - **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
 
-[3.2.2 draft notes](RELEASE_NOTES_3.2.2.md) · [3.2.1 release notes](RELEASE_NOTES_3.2.1.md) · [3.2.0 notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
+[3.2.2 release notes](RELEASE_NOTES_3.2.2.md) · [3.2.1 release notes](RELEASE_NOTES_3.2.1.md) · [3.2.0 notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
 
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
 
 ## Performance
 
-The 3.2.2 candidate was qualified on one RTX PRO 6000 with packed expert scales, adaptive width at xhigh, six request slots, 36 Mamba slots and 37 GB HiCache: native mean / sampled peak decode was **206.53 / 279.30 tok/s** at one request and **652.89 / 759.88** across six, with **1,335,936** GPU KV tokens. This was focused testing of the changed startup path, not a new throughput campaign. [3.2.2 settings and interval counts](RESULTS.md#penny-royal-322)
+On December 11, we tested 3.2.2 on one 96 GB RTX PRO 6000 with packed scales, adaptive width, xhigh reasoning, six request slots, 36 Mamba slots and 37 GB HiCache. Automatic sizing left room for **1,335,936 GPU KV tokens**.
+
+| Active requests | Native mean tok/s | Sampled peak tok/s | Complete decode intervals |
+|---|---:|---:|---:|
+| One | 206.53 | 279.30 | 157 |
+| Six, aggregate | 652.89 | 759.88 | 146 |
+
+[3.2.2 settings and interval counts](RESULTS.md#penny-royal-322)
 
 In the published 3.2.1 single-GPU qualification with the model’s default FP8 expert scales, native mean / sampled peak decode was **225.67 / 398.24 tok/s** at one request, **555.17 / 728.77** across four, and **665.52 / 1,114.15** across six. [3.2.1 settings and interval counts](RESULTS.md#penny-royal-321)
 
@@ -66,7 +72,7 @@ The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six reque
 
 ## Qualification
 
-[3.2.2 qualification](RESULTS.md#penny-royal-322) covers the December 11 native run on the accepted candidate source: cold prefill and retrieval, NIXL restore, dependent tool calls and vision on one GPU, with two-GPU launch checks on CPU. [3.2.1 qualification](RESULTS.md#penny-royal-321) covers the December 8 native run, cache recovery, and GPU checks on both the local and hosted images. The table below records the December 3 qualification of 3.2.0.
+[3.2.2 qualification](RESULTS.md#penny-royal-322) covered cold prefill and retrieval, NIXL restore, dependent tool calls and vision on one GPU. We checked the two-GPU launch configuration on CPU. [3.2.1 qualification](RESULTS.md#penny-royal-321) covers the December 8 native run, cache recovery, and GPU checks on both the local and hosted images. The table below records the December 3 qualification of 3.2.0.
 
 | December 3 check | Result on one RTX PRO 6000 |
 |---|---|

@@ -6,8 +6,8 @@
 |---|---|
 | Upstream | `https://github.com/sgl-project/sglang.git` |
 | Public documentation and distribution branch | `pennyroyal-main-sm120-final`; continues above the runtime release tag |
-| Current release | The latest published release is [Penny Royal 3.2.1](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.1), December 9, 2026. [Release notes](RELEASE_NOTES_3.2.1.md). Penny Royal 3.2.2 is a release candidate: the `pennyroyal-v3.2.2` tag is not cut and no 3.2.2 image has been built or checked. [Draft release notes](RELEASE_NOTES_3.2.2.md) |
-| 3.2.2 candidate | Native qualification ran on `0e1ce6eadcf24143a9274debb22ed9fe0f43759d` (branch `work/3.2.2-frspec-launcher`), accepted December 11, 2026 on one RTX PRO 6000: starts, cold prefill and retrieval, NIXL restore, dependent tool calls and vision. Two-GPU coverage on this release is CPU launch checks. [Release record](release-3.2.2.json) · [Results](RESULTS.md#penny-royal-322) |
+| 3.2.2 source | [Release notes](RELEASE_NOTES_3.2.2.md) · [Integrated native and image build source](https://github.com/jpezzulli/sglang-rtxpro6000/commit/d8828e6a9a9ad78e21589b83fc2febf32da856cd) · [Release record](release-3.2.2.json) |
+| 3.2.2 qualification | On December 11 we tested startup, cold prefill and retrieval, NIXL restore, dependent tools and vision at `0e1ce6eadcf24143a9274debb22ed9fe0f43759d` on one RTX PRO 6000. Two-GPU checks covered launcher configuration on CPU. [Native results](RESULTS.md#penny-royal-322) |
 | 3.2.1 qualification | Native suite at `5a1ce0d3004` with the model’s default FP8 scales. Matched packed-capacity switchback at `e62c1305904`. The TP1 packed-default build source is `b98b459f0a9ce3170a9b42714ffb8bf33e8d1673`. [Release record](release-3.2.1.json) · [Results](RESULTS.md#penny-royal-321) |
 | 3.2.1 hosted image | [Build 48244830401](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48244830401) from `b98b459f0a9`. The one-GPU serving check used OCI index `sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88`. [`v3.2.1` digest promotion](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48312983236) · [Package and GPU checks](release-3.2.1.json) |
 | 3.2 qualification and published image | Native tests used `8e3106c31d127c2422882853988fdfbb046cce8f`. The verified image came from `f51946489275906880cb8dde2ba3587073f18f24` and is published as `v3.2.0` at index digest `sha256:ed9014de1bed79554b58a1309557b68343340f0079a5f61354b31e7962457281`. [Results](RESULTS.md#penny-royal-32-december-3-2026) · [Package checks and image promotion](release-3.2.json) |
@@ -74,8 +74,7 @@ Jim Smith (@jhsmith409) introduced us to Lesilva’s Flash-Next repository. Penn
 
 The bulk expert-weight placement in `python/sglang/srt/model_loader/moe_bulk_loader.py`
 and the early RAM PLE read in `python/sglang/srt/model_loader/ple_direct_reader.py`
-are Penny's adaptation of
-**aiueo52's** Hyperburst work, not a rewrite of it: the data plane (coalesced
+adapt **aiueo52's** Hyperburst work. The data plane (coalesced
 extents, aligned reads into pinned slots, one non-blocking host-to-device copy
 per extent, batched descriptor-table scatter, reader pool) comes from the bulk
 expert loader on `aiueo52/sglang-rtxpro6000` branch `flash-next-fast`
@@ -88,13 +87,12 @@ in-process reader's completion handoff moved to where the rows are first
 consumed. The carried expert routing tables, placement engine and stock-loader
 comparison, and sorted-key shard visitation come from the earlier private port
 (`refs/archive/pennyroyal-startup-202612/3.2-tp-bulk-experts-20261201`,
-`d708b7f3612`, `25975e210a3`, `be98bfb6f88`). The qualified TP1 FR-Spec launch ships
-this bulk path by default: the guards decide eligibility, anything outside it logs one
-reason and stays on the ordinary loader, and the launch keeps an explicit opt-out.
-Standalone direct PLE fill (`SGLANG_PLE_DIRECT_FILL`) is the separate opt-in.
+`d708b7f3612`, `25975e210a3`, `be98bfb6f88`). The single-GPU FR-Spec recipe selects bulk placement
+automatically on eligible checkpoints. The loader falls back to ordinary placement
+for mixed host PLE and expert shards or narrower, unpadded down projections.
+The v3 plan key includes the host placement hints.
 
-The two accepted upstream ports ride in the candidate for qualification:
-Jim Smith (**@jhsmith409**) authored both, keeping upstream authorship —
+Jim Smith (**@jhsmith409**) contributed two upstream ports.
 QSA MTP draft-decode index rows written valid-first is a port of
 [sgl-project/sglang#56455](https://github.com/sgl-project/sglang/pull/56455)
 (hnyls2002), carried at [#228](https://github.com/jpezzulli/sglang-rtxpro6000/pull/228),
