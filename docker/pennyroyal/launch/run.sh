@@ -27,7 +27,7 @@
 #                              The two choices are separate and must agree.
 #   --nvme-ple                 keep the io_uring-permitting seccomp setting for the
 #                              independent NVMe PLE reader while NIXL is off
-#   --image NAME               container image (default: v3.2.1)
+#   --image NAME               container image (default: v3.2.2)
 #   --port HOST_PORT           published server port (default: 8001)
 #   --gpu IDS                  GPU id list, e.g. 0 or 0,1 (default: 0)
 #   --models DIR               host models root, mounted read-only at /models
@@ -73,7 +73,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # --- Your host settings ------------------------------------------------------
-IMAGE="${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1}"
+IMAGE="${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2}"
 STARTUP="${PENNYROYAL_STARTUP:-$SCRIPT_DIR/config/start-flash-next-frspec.sh}"
 # Empty means: use the NIXL config the selected startup script names itself.
 NIXL_CONFIG="${PENNYROYAL_NIXL_CONFIG:-}"
@@ -174,7 +174,7 @@ fi
 
 # Forward the execution-path overrides the Flash-Next startup files read at
 # dispatch (the TP2 target MoE runner choice and the four wide verify levers, which
-# 3.2.1 defaults on for the two-rank launch) so the downloadable image can still run
+# 3.2.1 and later default on for the two-rank launch) so the downloadable image can still run
 # the CUTLASS control or drop one lever without editing the mounted script. Same rule
 # as the two forwards above: set, each travels as one quoted -e pair; unset or empty
 # adds nothing and the startup file's own setting or the qualified default decides.

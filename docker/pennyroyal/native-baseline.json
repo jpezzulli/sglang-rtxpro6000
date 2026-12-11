@@ -1,14 +1,15 @@
 {
  "schema": 1,
  "qualified": {
-  "environment": "/opt/sglang/candidates/megamoe-3.2-20261202/venv",
-  "inspected": "2026-12-03",
+  "environment": "/opt/sglang/.worktrees/3.2.2-candidate/.venv",
+  "interpreter": "/opt/sglang/.worktrees/3.2.2-candidate/.venv/bin/python",
+  "inspected": "2026-12-11",
   "python": "3.12.13",
   "platform": "linux-x86_64",
-  "sglang_source": "8e3106c31d127c2422882853988fdfbb046cce8f",
+  "sglang_source": "0e1ce6eadcf24143a9274debb22ed9fe0f43759d",
   "distributions": 232,
-  "note": "the qualified native release environment of the accepted 3.2 source (public 3.1.7 lineage, no upstream rebase claimed): interpreter 3.12.13 with the FastSafetensors overlay on the path above and the accepted source first on PYTHONPATH; one entry per installed distribution; a release build installs exactly this and the image check compares what it installed against it",
-  "overlay": "/opt/sglang/candidates/startup-3.2-fastsafetensors-20261202/packages"
+  "package_list_sha256": "0f570bd6dc484b08e6834c2d45aad5de1f7cc16db9f336364d0d93c14e0fe3c1",
+  "note": "the qualified native release environment of the accepted 3.2.2 source (no upstream rebase claimed): interpreter 3.12.13 at the path above, importing the tested source from that checkout's python directory; one entry per installed distribution; every shared runtime pin unchanged from the 3.2 baseline, so the only listing difference below is the stale editable SGLang metadata string, with types-PyYAML the single image-only addition at the pin the image already ships; package_list_sha256 covers the `pip list --format=json` capture these entries were derived from; a release build installs exactly this and the image check compares what it installed against it"
  },
  "packages": {
   "aiohappyeyeballs": {"version": "2.7.1"},
@@ -197,7 +198,7 @@
   "setuptools-scm": {"version": "10.2.1", "class": "build"},
   "sgl-deep-ep": {"version": "0.1.2", "note": "plain PyPI wheel; the SGLang cu130 index publishes the same version as 0.1.2+cu130/0.1.5.post3+cu130, which the qualified baseline does not carry"},
   "sgl-deep-gemm": {"version": "0.1.5.post3", "note": "plain PyPI wheel; the SGLang cu130 index publishes the same version as 0.1.2+cu130/0.1.5.post3+cu130, which the qualified baseline does not carry"},
-  "sglang": {"version": "0.5.24.dev641+g87c35c28e", "class": "source-editable", "version_base": "0.5.19", "note": "provenance only, never a runtime source: stale editable metadata installed at an earlier origin (g87c35c28e); the imported source is the release head and the image derives its own checkout version as 0.5.19+g<image revision> (version_base), which is the published image version-base convention and is separate from the Penny Royal 3.2.0 user version and from this stale native string"},
+  "sglang": {"version": "0.5.24.dev848+g50e2de963", "class": "source-editable", "version_base": "0.5.19", "note": "provenance only, never a runtime source: stale editable metadata installed at an earlier origin (g50e2de963); the tested source is imported from the qualified checkout's python directory at release revision 0e1ce6eadcf2, and the image derives its own checkout version as 0.5.19+g<image revision> (version_base), which is the published image version-base convention and is separate from the Penny Royal 3.2.2 user version and from this stale native string"},
   "sglang-kernel": {"version": "0.4.6.post1", "origin": "https://files.pythonhosted.org/packages/d9/d9/fd8d0b81f6e14bb1f5afcdbe99e7cd8a3862b7b70450660217ad70df59ee/sglang_kernel-0.4.6.post1-cp310-abi3-manylinux2014_x86_64.whl", "sha256": "5fee1007113c988bf6d448eca4706f7959631d449a429eb790a70bf89ab0ef04", "note": "exact PyPI wheel; the qualified version carries no local build tag, and the SGLang cu130 index's 0.4.6.post1+cu130 sibling is a different build"},
   "shellingham": {"version": "1.5.4"},
   "six": {"version": "1.17.0"},

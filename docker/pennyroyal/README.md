@@ -52,10 +52,10 @@ is copied out of the image and no image rebuild is needed.
 
 ## Get the launch files
 
-Use the launch files from the same release as the image. These commands download the Penny Royal 3.2.1 launcher and configuration templates.
+Use the launch files from the same release as the image. These commands download the Penny Royal 3.2.2 launcher and configuration templates. Penny Royal 3.2.2 is a release candidate: the `pennyroyal-v3.2.2` ref and the `v3.2.2` image tag both arrive at publication, so today's matched pair is the `pennyroyal-v3.2.1` launch files with the published 3.2.1 image. [Draft notes](../../RELEASE_NOTES_3.2.2.md) · [Release record](../../release-3.2.2.json)
 
 ```bash
-RELEASE_REF='pennyroyal-v3.2.1'
+RELEASE_REF='pennyroyal-v3.2.2'
 BASE="https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
@@ -152,12 +152,14 @@ requested there by name instead of ignoring it.
 
 ## Start and verify
 
-From your launch folder, start the tested image with the default Flash-Next FR-Spec recipe. It needs only the target checkpoint.
+From your launch folder, start the tested image with the default Flash-Next FR-Spec recipe. It needs only the target checkpoint. Start the release the launch files came from: with the 3.2.2 files above, that is the 3.2.2 image, whose digest is recorded in the release record once the image is built and checked.
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88'
+IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2'
 ./run.sh --image "$IMAGE"
 ```
+
+For the published 3.2.1 release, pair the 3.2.1 launch files with that release's verified digest instead: `IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88'`.
 
 For Compose, set `PENNYROYAL_IMAGE` to the same reference.
 
