@@ -112,6 +112,7 @@ def check_visible_devices(options: dict[str, Any]) -> None:
     counted as what this launch can actually use.
     """
     import torch
+
     from sglang.srt.utils import resolve_mm_preprocess_device
 
     tp_size = int(options["tp_size"])
