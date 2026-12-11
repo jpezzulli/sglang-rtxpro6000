@@ -234,6 +234,11 @@ export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-true}"
 # NVMe preflight imports Torch, Triton, FlashInfer and SGLang. Activate their
 # durable cache locations before selecting the optional backend.
 source "$SCRIPT_DIR/ple-backend.sh"
+# The qualified TP1 fast-startup defaults (bulk expert placement in page-cache
+# mode, the early RAM-PLE read, the packed-scale warm start under $CACHE_BASE)
+# are one shared selection, called after the PLE backend and the runner so the
+# FR-Spec entry points cannot drift; every default yields to an exported value.
+pennyroyal_frspec_qualified_load "$TP_SIZE" "$PENNY_PLE_BACKEND"
 # No KV-token preset: unset or blank MAX_TOTAL_TOKENS leaves the pool to the
 # sizing SGLang profiles from the free memory, within the static memory fraction
 # below. A deliberately exported cap stays opt-in and is still validated, and
