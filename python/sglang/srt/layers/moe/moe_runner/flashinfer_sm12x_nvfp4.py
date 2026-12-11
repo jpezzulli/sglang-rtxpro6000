@@ -393,6 +393,7 @@ class Sm12xNvfp4Experts:
         intermediate_size: int,
         runner_config: MoeRunnerConfig,
         compress: bool = False,
+        scale_cache: Optional[tuple] = None,
     ) -> Optional[str]:
         """Publish the donor's view onto the layer's own resident storage.
 
@@ -476,6 +477,7 @@ class Sm12xNvfp4Experts:
                     intermediate_size=intermediate_size,
                 ),
                 device=w13_weight.device,
+                scale_cache=scale_cache,
             )
         if self.scales is None:
             # The incumbent path: write the donor's bytes back into the registered
@@ -541,7 +543,12 @@ class Sm12xNvfp4Experts:
         return declined
 
     def _pack_scales(
-        self, prepared: dict, *, geometry: ScaleGeometry, device: torch.device
+        self,
+        prepared: dict,
+        *,
+        geometry: ScaleGeometry,
+        device: torch.device,
+        scale_cache: Optional[tuple] = None,
     ) -> Optional[str]:
         """Compress this layer's prepared scales, or explain why it is not profitable.
 
@@ -550,14 +557,37 @@ class Sm12xNvfp4Experts:
         once per layer, after the gate/up reorder, and the layer's prepared tensors can
         be released as soon as it returns.  Nothing here aliases them: the container
         owns its bytes.
+
+        ``scale_cache`` is the opt-in warm start (see :mod:`.sm12x_csf_cache`): a
+        ``(cache, tag, identity)`` triple, or None when the launch did not name
+        ``SGLANG_SM12X_PACKED_SCALE_CACHE``.  On a hit the encode is skipped and the
+        stored container is published; every refusal to use the file -- absent, stale
+        identity, corrupt or incomplete bytes -- restores nothing, and the layer packs
+        exactly as it would with the cache off, then stores what it packed once the
+        same proofs below accept it.  The hit path is *not* trusted: it runs the same
+        ``dispatch_check`` and the same byte-exact expansion against this load's
+        prepared scales before the boot may say "encode skipped", so the cache
+        replaces the encode and never the verification, and a re-packed reload
+        (``self.scales`` already set) never consults it.  A store the filesystem
+        refuses (permission, full disk, failed fsync or rename) is one warning, not a
+        failed boot: the layer already holds the container this load packed and
+        proved, and the cache is bytes any later launch can rebuild.  A caller that
+        addressed a geometry the container disagrees with, or a device fault during
+        the publish's host copy, still raises like the pack's own would.
         """
         if self.scales is not None:
             return None  # a reload keeps the container it already published
         w13_sf = prepared["w1_scale"].view(torch.uint8)
         w2_sf = prepared["w2_scale"].view(torch.uint8)
-        scales = Sm12xCompressedScales.pack(
-            geom=geometry, w13_sf=w13_sf, w2_sf=w2_sf, device=device
-        )
+        scales, timing = None, {}
+        if scale_cache is not None:
+            cache, tag, identity = scale_cache
+            scales = cache.restore(tag, identity, device, timing=timing)
+        restored = scales is not None
+        if scales is None:
+            scales = Sm12xCompressedScales.pack(
+                geom=geometry, w13_sf=w13_sf, w2_sf=w2_sf, device=device
+            )
         if scales is None:
             return (
                 "the container would not be smaller than the prepared scales, so the "
@@ -572,19 +602,61 @@ class Sm12xNvfp4Experts:
         # packed layer that did not round-trip here would otherwise serve a different
         # model than the one that was loaded, silently.
         scales.expand_into(verify_against=(w13_sf, w2_sf))
+        if restored:
+            # Said only now: the file's bytes have cleared this load's own proofs.
+            logger.info(
+                "flashinfer_sm12x_nvfp4_penny restored this layer's packed expert "
+                "block scales from the warm cache (%s): encode skipped -- %d B read "
+                "in %.3f s (file verify %.3f s, rebuild %.3f s)",
+                cache.path_for(tag, identity).name,
+                timing.get("bytes", 0),
+                timing.get("read_seconds", 0.0),
+                timing.get("verify_seconds", 0.0),
+                timing.get("rebuild_seconds", 0.0),
+            )
         if not _scale_scratch_is_needed(self.runner, geometry):
             # The covered route: the packed decode launch and both modular staging
             # producers read the container, and no dispatch this runner can reach lands on
             # an operator that reads expanded scales, so the byte-exact check above was the
             # scratch's last reader.  Give it up: the layer publishes a 16-byte stand-in as
             # its prepared views and the end of the weight load returns the whole
-            # allocation, before the KV pool is sized.
+            # allocation, before the KV pool is sized.  A restored container claimed the
+            # same canonical scratch a fresh pack would, so it releases the same way.
             scales.release_scratch()
         self.scales = scales
-        logger.info(
-            "flashinfer_sm12x_nvfp4_penny packed this layer's expert block scales: %s",
-            scales.report(),
-        )
+        if scale_cache is not None and not restored:
+            # Prove it to this load first, then let the next one skip the encode: the
+            # store publishes atomically, so a crash or a concurrent writer mid-store
+            # leaves the previous entry (or none) serving, never these bytes half-written.
+            try:
+                path = cache.store(tag, identity, scales, timing=timing)
+            except OSError as error:
+                # The warm start is an optimization over a layer this load has already
+                # packed and proved in memory. Atomic replacement keeps any visible
+                # entry complete, even if the final directory fsync fails.
+                logger.warning(
+                    "flashinfer_sm12x_nvfp4_penny could not store this layer's packed "
+                    "expert block scales in the warm cache at %s (%s): this launch "
+                    "keeps the container it just packed; until the entry appears, every "
+                    "boot re-encodes this layer",
+                    cache.path_for(tag, identity),
+                    error,
+                )
+            else:
+                logger.info(
+                    "flashinfer_sm12x_nvfp4_penny stored this layer's packed expert "
+                    "block scales for warm start: %s (%d B, %.3f s serialize + "
+                    "%.3f s publish)",
+                    path.name,
+                    timing.get("bytes", 0),
+                    timing.get("serialize_seconds", 0.0),
+                    timing.get("write_seconds", 0.0),
+                )
+        if not restored:
+            logger.info(
+                "flashinfer_sm12x_nvfp4_penny packed this layer's expert block scales: %s",
+                scales.report(),
+            )
         return None
 
     def forward(
