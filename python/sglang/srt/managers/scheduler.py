@@ -5379,6 +5379,17 @@ def run_scheduler_process(
         display_dp_rank=display_dp_rank,
         display_moe_ep_rank=display_moe_ep_rank,
     )
+    # Opt-in (SGLANG_PLE_EARLY_READ=1): map the host PLE table and start its row
+    # read now, before the CUDA context and the model build, so the bytes stream
+    # while the launch sets up and loads the target weights. The model's pinned
+    # allocation takes this mapping as its own storage and the first consumer of
+    # a row waits for the read, so the table is never read mid-flight. No-op
+    # unless the qualified Flash-Next launch asks for it (ple_direct_reader).
+    from sglang.srt.model_loader.ple_direct_reader import (
+        start_early_read_from_server_args,
+    )
+
+    start_early_read_from_server_args(server_args)
     parent_process = psutil.Process().parent()
 
     # Set up tracing
