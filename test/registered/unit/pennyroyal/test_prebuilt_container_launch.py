@@ -487,7 +487,7 @@ def test_a_standalone_direct_fill_keeps_its_own_ple_read(tmp_path):
         # Direct fill off in every non-truthy spelling: the early read defaults.
         ("direct fill refused", {"SGLANG_PLE_DIRECT_FILL": "0"}, "1"),
         ("direct fill blank", {"SGLANG_PLE_DIRECT_FILL": ""}, "1"),
-        ("direct fill not a word", {"SGLANG_PLE_DIRECT_FILL": "tr ue"}, "1"),
+        ("direct fill not a word", {"SGLANG_PLE_DIRECT_FILL": "tr\x20ue"}, "1"),
         # Both named: the operator's value stands, no substitution either way.
         (
             "both chosen",
