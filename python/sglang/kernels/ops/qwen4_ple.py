@@ -23,8 +23,22 @@ def pinned_gather_ptr(weight: torch.Tensor) -> int:
     native Linux it is the host address itself. Tables allocated through
     ``cudaHostAlloc`` (``torch`` pinned memory) stay device-visible at their
     own UVA ``data_ptr()``, so they need no alias.
+
+    A table an early read handed over is page-locked in the model's post-load
+    hook, so its alias slot can hold three things: an address, None for a
+    registration still pending or one that failed, and nothing at all for a table
+    that never needed an alias. Only the last two fall back to ``data_ptr()``; a
+    pending or failed one fails closed here rather than handing the kernel a host
+    address the device may not be able to read.
     """
-    return getattr(weight, "_ple_device_ptr", None) or weight.data_ptr()
+    ptr = getattr(weight, "_ple_device_ptr", 0)
+    if ptr is None:
+        raise RuntimeError(
+            "fused PLE gather has no usable device alias for this host table: its "
+            "registration is taken in the model's post-load hook, and is either "
+            "still pending or failed"
+        )
+    return ptr or weight.data_ptr()
 
 
 @triton.jit
