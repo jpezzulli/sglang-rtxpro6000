@@ -201,9 +201,8 @@ def direct_fill(path: str, plan, stats: Optional[dict] = None) -> None:
                 file_pos = file_start + pos
                 aligned_pos = file_pos - (file_pos % _ALIGNMENT)
                 want = min(nbytes - pos, _CHUNK - _ALIGNMENT)
-                count = (
-                    (want + (file_pos - aligned_pos) + _ALIGNMENT - 1)
-                    & ~(_ALIGNMENT - 1)
+                count = (want + (file_pos - aligned_pos) + _ALIGNMENT - 1) & ~(
+                    _ALIGNMENT - 1
                 )
                 buf = mm[:count]
                 read = _pread_aligned(fd, buf, count, aligned_pos, file_size)

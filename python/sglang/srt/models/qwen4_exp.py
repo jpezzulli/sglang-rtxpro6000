@@ -2329,7 +2329,6 @@ def _PLE_SHARD_KEY_MATCH(name: str) -> Optional[Tuple[str, int]]:
     return (match.group(1), int(match.group(2))) if match else None
 
 
-
 class _PleDirectFiller:
     """Loader-facing classify/fill pair over the reader in ple_direct_reader.
 
