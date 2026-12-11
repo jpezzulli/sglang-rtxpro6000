@@ -1,7 +1,7 @@
 # GitHub traffic archive
 
 Repository: `jpezzulli/sglang-rtxpro6000`. Launch: **2026-08-24**.
-Collected: **2026-12-11T11:16:03Z**. Coverage through **2026-12-09** (UTC).
+Collected: **2026-12-11T15:04:20Z**. Coverage through **2026-12-09** (UTC).
 
 Counts are exact sums of GitHub-reported daily counts for the covered dates; the newest dates may be partial and GitHub can revise the overlapping window.
 
@@ -166,7 +166,7 @@ Not yet exposed: 2026-12-10, 2026-12-11.
 | /jpezzulli/sglang-rtxpro6000/discussions | 32 | 12 |
 | /jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.1 | 25 | 20 |
 
-[Latest full snapshot](snapshots/2026-12-11/2026-12-11T111603Z-48771440746-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
+[Latest full snapshot](snapshots/2026-12-11/2026-12-11T150420Z-48809295534-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
 
 Snapshots retain the aggregate totals, daily arrays, referrers and popular paths as reported together in each collection. They overlap and must not be added together.
 
