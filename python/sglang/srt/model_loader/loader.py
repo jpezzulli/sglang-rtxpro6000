@@ -607,7 +607,7 @@ class DefaultModelLoader(BaseModelLoader):
     def _host_ram_weights_iterator(
         self,
         hf_weights_files: List[str],
-        source: DefaultModelLoader.Source,
+        source: "DefaultModelLoader.Source",
         **cpu_kwargs,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Host-RAM files: the CPU reader, or the experimental direct fill.
@@ -616,20 +616,35 @@ class DefaultModelLoader(BaseModelLoader):
         into the pinned table it already owns, that file's rows are filled
         here and its (key, table view) pairs are yielded instead of a freshly
         materialized tensor; the model's own placement then self-copies and
-        accounts the key exactly as it does for a reader tensor. Classification
+        accounts the key exactly as it does for a reader tensor. A table that took
+        the opt-in early read (``SGLANG_PLE_EARLY_READ=1``, see
+        ``ple_direct_reader.claim_early_table``) also comes through here: its row
+        files are handed over without a second payload read, and a mixed shard
+        contributes only its own tensors, read by name
+        (``ple_direct_reader.read_residual_keys``) -- but a shard the early read
+        does not cover is only direct-read when ``SGLANG_PLE_DIRECT_FILL=1`` says
+        so, and otherwise goes to the CPU reader like any other file. The
+        completion handoff of a claimed read is taken here, once, at the entry of
+        the run: the ordinary files ahead of it have already streamed by the point
+        this generator is first pulled, and nothing in the run may write table rows
+        before the read that is filling them has finished. Classification
         is non-mutating and a direct fill is only attempted after every
         already-pending file has been yielded through the CPU reader (the
         consumer applies an item before pulling the next, so the run is fully
-        applied when the sub-iterator is exhausted). Files that are not pure
-        FP8 PLE rows (Orca's mixed 00009 shard included) go over whole to the
-        CPU reader in the incoming order; once a pure file is selected, a
-        direct-read failure propagates as an error rather than re-reading
-        buffered behind the operator's back. The FastSafetensors run order and
-        the loaded-key accounting are unchanged either way.
+        applied when the sub-iterator is exhausted). Mixed files without
+        verified early rows go to the CPU reader whole, in the incoming
+        order. A failure after selecting a direct read propagates to the
+        caller. Both paths preserve the FastSafetensors run order and
+        loaded-key accounting.
         """
         filler = (
-            source.ple_direct_fill if ple_direct_reader.direct_fill_enabled() else None
+            source.ple_direct_fill
+            if ple_direct_reader.direct_fill_enabled()
+            or ple_direct_reader.early_read_adopted()
+            else None
         )
+        if filler is not None:
+            ple_direct_reader.finish_early_read()
         if filler is None:
             yield from self._cpu_weights_iterator(hf_weights_files, **cpu_kwargs)
             return
@@ -639,7 +654,9 @@ class DefaultModelLoader(BaseModelLoader):
         for path in hf_weights_files:
             if filler.classify(path):
                 if buffered_run:
-                    yield from self._cpu_weights_iterator(buffered_run, **cpu_kwargs)
+                    yield from self._cpu_weights_iterator(
+                        buffered_run, **cpu_kwargs
+                    )
                     buffered_run = []
                 entries = filler.fill(path)
                 if entries is not None:
@@ -843,8 +860,8 @@ class DefaultModelLoader(BaseModelLoader):
 
     @staticmethod
     def _attach_ple_direct_fill(
-        source: DefaultModelLoader.Source, model: nn.Module
-    ) -> DefaultModelLoader.Source:
+        source: "DefaultModelLoader.Source", model: nn.Module
+    ) -> "DefaultModelLoader.Source":
         """Bind the experimental direct filler to a startup-primary source.
 
         Attached only on the paths that own the freshly built model's first

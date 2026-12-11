@@ -855,8 +855,26 @@ def _allocate_pinned_table(
     if nbytes == 0:
         empty_table = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
         return empty_table, empty_table.data_ptr()
-    buf = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-    raw = torch.frombuffer(buf, dtype=torch.uint8)
+    from sglang.srt.model_loader import ple_direct_reader
+
+    # The opt-in early read (SGLANG_PLE_EARLY_READ=1) already has these rows on
+    # the way into a mapping of its own; taking it here does not wait for that
+    # read, so the model build goes on and the rows keep streaming beside the
+    # target weights. The registration below still describes the same
+    # PORTABLE|MAPPED mapping and its resolved device alias, and it lands during
+    # the model build, ahead of the HiCache host pool's own registration later in
+    # scheduler init; the first byte anybody reads from the table waits for the
+    # read to finish (ple_direct_reader.finish_early_read). Anything else -- no
+    # reader, a table the read does not fit -- maps fresh memory and loads through
+    # the ordinary route.
+    adopted = ple_direct_reader.claim_early_table(shape, dtype)
+    if adopted is None:
+        buf = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        raw = torch.frombuffer(buf, dtype=torch.uint8)
+    else:
+        # The early mapping covers the checkpoint extent plus slack for the
+        # table's padding rows, which stay the zeros they were mapped as.
+        buf, raw = adopted
     registered = False
     try:
         err = torch.cuda.cudart().cudaHostRegister(
@@ -881,7 +899,10 @@ def _allocate_pinned_table(
                     int(unreg),
                     raw.data_ptr(),
                 )
-        buf.close()
+        if not ple_direct_reader.release_early_table(
+            buf, "PLE host table registration failed"
+        ):
+            buf.close()
         raise
     _PINNED_TABLE_BUFFERS.append(buf)
     return raw.view(dtype).view(shape), device_ptr
@@ -2334,21 +2355,37 @@ class _PleDirectFiller:
 
     The gate is global TP1, checked when the loader asks (the real
     tensor-parallel group, not the attention TP group an embedding can sit on
-    under attention DP); beyond it, the opt-in flag and the actual pinned FP8
-    destinations are the contract. A file that is not pure FP8 PLE rows
-    declines whole and the caller reads it with the stock reader; once a pure
-    file is selected, a direct-read failure is an error, not a fallback.
+    under attention DP); beyond it, the opt-in flags and the actual pinned FP8
+    destinations are the contract. Each switch buys exactly what it says: rows an
+    adopted early read placed byte-exactly are handed over without a second
+    payload read (see ``ple_direct_reader.claim_early_table``), and reading a file
+    that is *not* covered still needs ``SGLANG_PLE_DIRECT_FILL=1`` -- with the
+    early read alone, an uncovered or failed shard goes to the CPU reader the load
+    format picked, buffered selection and all. Once a file is selected, a
+    direct-read failure is an error, not a fallback.
+
+    A file that is not pure -- real Orca's 00009, 4.1 GiB of n-gram rows beside a
+    two-byte scale -- is selected when the early read placed all of its rows, and
+    then only its residual tensors are read, by name.
     """
 
     def __init__(self, model: "Qwen4ExpForConditionalGeneration") -> None:
         self._model = model
         self._global_tp1: Optional[bool] = None
-        self._plans: Dict[str, list] = {}
+        self._plans: Dict[str, Tuple[list, List[str], bool]] = {}
 
     def _supported(self) -> bool:
         if self._global_tp1 is None:
             self._global_tp1 = get_tp_group().world_size == 1
         return self._global_tp1
+
+    def _select(self, ple_direct_reader, path: str, planned):
+        """(rows, residual, covered) when this file is ours to place, else None."""
+        rows, residual = planned
+        covered = ple_direct_reader.already_read(path, rows)
+        if not covered and (residual or not ple_direct_reader.direct_fill_enabled()):
+            return None
+        return rows, residual, covered
 
     def classify(self, path: str) -> bool:
         from sglang.srt.model_loader import ple_direct_reader
@@ -2356,16 +2393,22 @@ class _PleDirectFiller:
         if not self._supported():
             return False
         # The plan doubles as the classification: a pure FP8 shard with a
-        # straight-byte-copy destination for every key selects, anything else
-        # (mixed keys, foreign dtype, clipped placement, unreadable header)
-        # declines and stays on the stock reader.
-        plan = ple_direct_reader.plan_direct_fill(
+        # straight-byte-copy destination for every key is ours when its rows are
+        # already in place or this process asked for a direct read, and a mixed
+        # one (real Orca's 00009) is ours only when the early read placed its
+        # rows. Anything else -- uncovered mixed keys, foreign dtype, clipped
+        # placement, unreadable header -- declines whole and stays on the reader
+        # the load format picked.
+        planned = ple_direct_reader.plan_shard(
             path, self._model._ple_direct_destination
         )
-        if plan is None:
+        selected = (
+            None if planned is None else self._select(ple_direct_reader, path, planned)
+        )
+        if selected is None:
             self._plans.pop(path, None)
             return False
-        self._plans[path] = plan
+        self._plans[path] = selected
         return True
 
     def fill(self, path: str) -> Optional[List[Tuple[str, torch.Tensor]]]:
@@ -2373,17 +2416,27 @@ class _PleDirectFiller:
 
         if not self._supported():
             return None
-        plan = self._plans.pop(path, None)
-        if plan is None:
-            plan = ple_direct_reader.plan_direct_fill(
+        selected = self._plans.pop(path, None)
+        if selected is None:
+            planned = ple_direct_reader.plan_shard(
                 path, self._model._ple_direct_destination
             )
-            if plan is None:
+            selected = (
+                None
+                if planned is None
+                else self._select(ple_direct_reader, path, planned)
+            )
+            if selected is None:
                 return None
-        # Selected by classify: any direct-I/O or setup failure raises here
-        # with the file named, it is not retried buffered.
-        ple_direct_reader.direct_fill(path, plan)
-        return [(key, dest) for key, _, _, dest in plan]
+        rows, residual, covered = selected
+        # Selected by classify: any direct-I/O or setup failure raises here with
+        # the file named, it is not retried buffered. Covered rows are not read a
+        # second time; what a covered mixed shard still owes is its own tensors.
+        if not covered:
+            ple_direct_reader.direct_fill(path, rows)
+        return [(key, dest) for key, _, _, dest in rows] + (
+            ple_direct_reader.read_residual_keys(path, residual)
+        )
 
 
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
@@ -2562,13 +2615,22 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         without writing any bytes. The loader drains earlier buffered files
         before ``fill(path)`` reads the selected shard and returns its
         (key, table view) pairs. A selected read raises on failure. Mixed
-        shards use the ordinary CPU reader. The experimental switch
-        (``SGLANG_PLE_DIRECT_FILL=1``) applies to global TP1.
+        shards without early coverage use the ordinary CPU reader. The switch
+        (``SGLANG_PLE_DIRECT_FILL=1``) applies to global TP1; the early-read
+        switch (``SGLANG_PLE_EARLY_READ=1``) reaches it the same way, to hand
+        rows over that a completed early read already placed.
         """
         return _PleDirectFiller(self)
 
     def post_load_weights(self) -> None:
         """Install the final rowwise-FP8 head before draft head sharing."""
+        from sglang.srt.model_loader import ple_direct_reader
+
+        # The second half of the early-read barrier: every weight has been placed,
+        # so a host PLE table that is still being streamed must be complete before
+        # anything can gather from it, and before the HiCache host pool registers
+        # its own pinned buffers next. No-op when no early read was claimed.
+        ple_direct_reader.finish_early_read()
         from sglang.kernels.ops.gemm.sm120_online_fp8 import (
             online_fp8_enabled,
             replace_linear_weight_rowwise_fp8,
@@ -2700,6 +2762,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             nonlocal warned_ple_downcast
             if ".ngram_embedding.shard_" not in name:
                 return False
+            from sglang.srt.model_loader import ple_direct_reader
+
+            # Whatever route delivered the tensor, these rows land in the host
+            # table: a claimed early read that is still streaming into it goes
+            # first, so no placement can overwrite rows on their way (the host-RAM
+            # run already took this handoff at its entry; this is the same memoised
+            # call for any other path here).
+            ple_direct_reader.finish_early_read()
             import re
 
             match = re.search(r"\.ngram_embedding\.shard_(\d+)\.weight$", name)
