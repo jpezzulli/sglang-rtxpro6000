@@ -88,8 +88,10 @@ in-process reader's completion handoff moved to where the rows are first
 consumed. The carried expert routing tables, placement engine and stock-loader
 comparison, and sorted-key shard visitation come from the earlier private port
 (`refs/archive/pennyroyal-startup-202612/3.2-tp-bulk-experts-20261201`,
-`d708b7f3612`, `25975e210a3`, `be98bfb6f88`). Penny's guards keep it opt-in: an
-unsupported topology logs one reason and stays on the stock loader.
+`d708b7f3612`, `25975e210a3`, `be98bfb6f88`). The qualified TP1 FR-Spec launch ships
+this bulk path by default: the guards decide eligibility, anything outside it logs one
+reason and stays on the ordinary loader, and the launch keeps an explicit opt-out.
+Standalone direct PLE fill (`SGLANG_PLE_DIRECT_FILL`) is the separate opt-in.
 
 The two accepted upstream ports ride in the candidate for qualification:
 Jim Smith (**@jhsmith409**) authored both, keeping upstream authorship —

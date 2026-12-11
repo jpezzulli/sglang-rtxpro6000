@@ -75,12 +75,13 @@ the existing route.
 December 11 on one 96 GB RTX PRO 6000, packed scales, native NEXTN with FR-Spec,
 adaptive width at xhigh, six request slots, 36 Mamba slots and the 37 GB host cache:
 **1,335,936** GPU KV tokens, decode mean **206.53 tok/s** at one request and **652.89
-tok/s** aggregate across six, a cold 63,906-token prompt answering `READY` 5.16 s after
-submission and a cold 489,921-token prompt reaching first token in 42.94 s with all
-three needle answers, and a fresh process that restored **31,936 of 31,940 KV tokens**
-with its Mamba state and returned those same three answers. The dependent tool-call and
-vision checks passed. This was focused testing of the changed startup path; two-GPU
-coverage here is CPU launch checks. [Settings, interval counts and the tile
+tok/s** aggregate across six. A cold 63,906-token prompt, kernels warm, reached first
+token 5.16 s after submission and then replied `READY`; a cold 489,921-token prompt
+reached first token in 42.94 s and returned all three needle answers. A fresh process
+restored **31,936 of 31,940 KV tokens** with its Mamba state and returned those same
+three answers. The dependent tool-call and vision checks passed. This was focused
+testing of the changed startup path; two-GPU coverage here is CPU launch checks.
+[Settings, interval counts and the tile
 pairing](RESULTS.md#penny-royal-322) · [Release record](release-3.2.2.json)
 
 ## Updating
