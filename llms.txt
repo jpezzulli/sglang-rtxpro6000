@@ -1,6 +1,6 @@
 # Penny Royal 3.2
 
-> Penny Royal is an SGLang-derived runtime for long-context agents on NVIDIA RTX PRO 6000 Blackwell. The supported model is Qwen3.8 Flash-Next NVFP4 with its in-checkpoint NEXTN head. The published release is 3.2.1, qualified on one 96 GB GPU. Penny Royal 3.2.2 is a release candidate: no tag, image or digest exists yet. Community TP2 GPU results cover the 3.2.0 TP2 test image, and both 3.2.1 and 3.2.2 carry CPU TP2 launch checks.
+> Penny Royal is an SGLang-derived runtime for long-context agents on NVIDIA RTX PRO 6000 Blackwell. The supported model is Qwen3.8 Flash-Next ModelOpt NVFP4 with its in-checkpoint NEXTN head and original checkpoint shard layout. User-repacked checkpoints are unsupported. The published release is 3.2.1, qualified on one 96 GB GPU. Penny Royal 3.2.2 is a release candidate: no tag, image or digest exists yet. Community TP2 GPU results cover the 3.2.0 TP2 test image, and both 3.2.1 and 3.2.2 carry CPU TP2 launch checks.
 
 ## Run Penny Royal 3.2
 

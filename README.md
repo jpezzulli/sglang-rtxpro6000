@@ -95,7 +95,7 @@ The native qualification used a single inference GPU. The subsequent two-GPU tes
 | Native | [Build the runtime and get the weights](BUILD.md), then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec). |
 | Guided setup | [Use the beta configurator](CONFIGURE.md) to write the same configuration files for either installation. |
 
-Penny Royal 3.2 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. The default `next` recipe enables FR-Spec. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
+Penny Royal 3.2 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. Support covers checkpoint files as distributed, with their original shard layout. User-repacked checkpoints are unsupported. The default `next` recipe enables FR-Spec. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
 
 Image preprocessing can use the CPU or a separate Ampere or Ada GPU. [Media setup](RUN.md#cpu-model-gpu-or-secondary-gpu-media-preprocessing)
 
