@@ -645,9 +645,11 @@ class EarlyPleReader:
             mm = self._mm if release else None
             if release:
                 self._mm = self._raw = None
-        self._done.set()
-        if mm is not None:
-            _close_mapping(mm)
+        try:
+            if mm is not None:
+                _close_mapping(mm)
+        finally:
+            self._done.set()
 
     def claim(
         self, shape: Tuple[int, ...], dtype: torch.dtype

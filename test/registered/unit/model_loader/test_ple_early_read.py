@@ -501,8 +501,6 @@ class TestEarlyGates(PleEarlyTestCase):
 class TestEarlyClaim(PleEarlyTestCase):
     def test_the_claim_does_not_wait_for_the_read(self):
         ckpt = self._checkpoint()
-        self._start(ckpt)
-        reader = ple_direct_reader._EARLY_READER
         hold, release = threading.Event(), threading.Event()
         real = ple_direct_reader.EarlyPleReader._read_file
 
@@ -512,6 +510,8 @@ class TestEarlyClaim(PleEarlyTestCase):
             return real(self, path, entries)
 
         with mock.patch.object(ple_direct_reader.EarlyPleReader, "_read_file", blocked):
+            self._start(ckpt)
+            reader = ple_direct_reader._EARLY_READER
             raw, buf = self._claim(ckpt)
             self.assertTrue(hold.wait(10), "the read should still be running")
             # The claim handed over the read's own mapping, and only one mapping
@@ -544,13 +544,26 @@ class TestEarlyClaim(PleEarlyTestCase):
 
     def test_a_shard_that_breaks_mid_read_leaves_the_rows_uncovered(self):
         ckpt = self._checkpoint()
-        self._start(ckpt)
-        raw, buf = self._claim(ckpt)
-        # The plan is taken already, so shrinking a shard now is a read failure,
-        # not a plan failure: the barrier reports it and the loader reads the rows.
-        with open(ckpt.pure_b, "r+b") as f:
-            f.truncate(os.path.getsize(ckpt.pure_b) - 8)
-        self.assertFalse(ple_direct_reader.finish_early_read())
+        hold, release = threading.Event(), threading.Event()
+        real = ple_direct_reader.EarlyPleReader._read_file
+
+        def read_shard(reader, path, entries):
+            if path == ckpt.pure_b:
+                hold.set()
+                if not release.wait(10):
+                    raise AssertionError("the test did not release the shard reader")
+            return real(reader, path, entries)
+
+        with mock.patch.object(ple_direct_reader.EarlyPleReader, "_read_file", read_shard):
+            self._start(ckpt)
+            try:
+                raw, buf = self._claim(ckpt)
+                self.assertTrue(hold.wait(10))
+                with open(ckpt.pure_b, "r+b") as f:
+                    f.truncate(os.path.getsize(ckpt.pure_b) - 8)
+            finally:
+                release.set()
+            self.assertFalse(ple_direct_reader.finish_early_read())
         self.assertFalse(
             ple_direct_reader.already_read(
                 ckpt.pure_b, _plan_of(ckpt, raw, ckpt.pure_b, [3, 4])
@@ -580,8 +593,6 @@ class TestEarlyClaim(PleEarlyTestCase):
 
     def test_an_inflight_timeout_is_loud_and_keeps_one_mapping(self):
         ckpt = self._checkpoint()
-        self._start(ckpt)
-        reader = ple_direct_reader._EARLY_READER
         hold, release = threading.Event(), threading.Event()
         real = ple_direct_reader._pread_into
 
@@ -591,6 +602,8 @@ class TestEarlyClaim(PleEarlyTestCase):
             return real(view, fd, dst, src, length)
 
         with mock.patch.object(ple_direct_reader, "_pread_into", slow):
+            self._start(ckpt)
+            reader = ple_direct_reader._EARLY_READER
             raw, buf = self._claim(ckpt)
             self.assertTrue(hold.wait(10))
             with self.assertRaises(RuntimeError):
@@ -909,8 +922,6 @@ class TestEarlySkipInLoadPath(PleEarlyTestCase):
 
     def test_the_run_entry_handoff_precedes_a_declined_file(self):
         ckpt = self._checkpoint()
-        reader_started = self._start(ckpt)
-        reader = ple_direct_reader._EARLY_READER
         hold, release = threading.Event(), threading.Event()
         order = []
         real_read_file = ple_direct_reader.EarlyPleReader._read_file
@@ -952,6 +963,8 @@ class TestEarlySkipInLoadPath(PleEarlyTestCase):
         for spy in spies:
             spy.start()
         try:
+            self._start(ckpt)
+            reader = ple_direct_reader._EARLY_READER
             raw, buf = self._claim(ckpt)
             self.assertTrue(hold.wait(10))
             # The run's first file holds no n-gram row, so it is declined without
@@ -967,6 +980,7 @@ class TestEarlySkipInLoadPath(PleEarlyTestCase):
                 )
             )
         finally:
+            release.set()
             for spy in reversed(spies):
                 spy.stop()
         self.assertEqual(order[0], "reading")
@@ -977,8 +991,6 @@ class TestEarlySkipInLoadPath(PleEarlyTestCase):
 
     def test_a_timeout_stays_a_failure_on_the_next_handoff(self):
         ckpt = self._checkpoint()
-        self._start(ckpt)
-        reader = ple_direct_reader._EARLY_READER
         hold, release = threading.Event(), threading.Event()
         real_read_file = ple_direct_reader.EarlyPleReader._read_file
 
@@ -988,6 +1000,8 @@ class TestEarlySkipInLoadPath(PleEarlyTestCase):
             return real_read_file(self, path, entries)
 
         with mock.patch.object(ple_direct_reader.EarlyPleReader, "_read_file", blocked):
+            self._start(ckpt)
+            reader = ple_direct_reader._EARLY_READER
             self._claim(ckpt)
             self.assertTrue(hold.wait(10))
             for attempt in (1, 2):
