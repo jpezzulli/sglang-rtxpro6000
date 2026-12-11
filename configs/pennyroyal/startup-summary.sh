@@ -73,7 +73,13 @@ pennyroyal_startup_summary() {
     true) online='rowwise FP8 (explicit)' ;;
     false) online='off (explicit opt-out)' ;;
     *)
-      if [[ "${ONLINE_FP8_PRECISION:-false}" == rowwise_fp8 ]]; then
+      if [[ "${ONLINE_FP8_PRECISION:-}" == launcher ]]; then
+        # The FR-Spec launch resolves the effective precision inside the
+        # process that serves, because that is where the runtime's own
+        # eligibility logic already lives; the launcher reports what it
+        # resolved as it starts (scripts/pennyroyal/frspec_launch.py).
+        online='resolved by the launcher'
+      elif [[ "${ONLINE_FP8_PRECISION:-false}" == rowwise_fp8 ]]; then
         online='rowwise FP8 (automatic)'
       else
         online='off (automatic: eligibility not met)'

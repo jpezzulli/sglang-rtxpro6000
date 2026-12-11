@@ -489,6 +489,11 @@ class StartupSummaryTest(unittest.TestCase):
     ) -> tuple[list[str], str]:
         scalar_values = {
             "SGLANG_EXE": str(executable),
+            # The FR-Spec block execs its launcher with the venv interpreter, so
+            # the same recording stub stands in for it; the flags ahead of the
+            # '--' separator are dropped below.
+            "PYTHON": str(executable),
+            "FRSPEC_LAUNCHER": str(ROOT / "scripts/pennyroyal/frspec_launch.py"),
             "SCRIPT_DIR": str(ROOT / "configs" / "pennyroyal"),
             "TARGET_MODEL": "/models/target model [v1]",
             "DRAFT_MODEL": "/models/draft model (small)",
@@ -558,6 +563,12 @@ class StartupSummaryTest(unittest.TestCase):
                 # launches in test_request_capacity.py and
                 # test_frspec_kv_capacity.py.
                 "TOKEN_CAP_ARGS=()",
+                # The FR-Spec recipe's launcher flags: the entry the recipe builds
+                # before it adds the namespace group. Their values are the
+                # launcher's own contract (scripts/pennyroyal/test_frspec_launch.py)
+                # and are cut from the captured argv below, so the comparison stays
+                # what it always was: the server's own launch line.
+                'LAUNCHER_ARGS=(--tp-size "$TP_SIZE")',
                 # The optional image preprocessing cache expands to nothing when
                 # the pair is unset, which is the default launch this comparison
                 # is about; the flag pairs themselves are launched for real in
@@ -588,7 +599,10 @@ class StartupSummaryTest(unittest.TestCase):
         )
         payload = capture.read_bytes()
         self.assertTrue(payload.endswith(b"\0"))
-        return [item.decode() for item in payload[:-1].split(b"\0")], result.stdout
+        argv = [item.decode() for item in payload[:-1].split(b"\0")]
+        if argv and argv[0] != "serve" and "--" in argv:
+            argv = argv[argv.index("--") + 1 :]
+        return argv, result.stdout
 
 
 if __name__ == "__main__":

@@ -134,7 +134,10 @@ def test_the_qfn_recipe_selects_the_backend_without_widening_the_interface():
     grow an argument interface of its own.  Extra invocation arguments would be
     applied after this script had already derived its NIXL FILE namespace, chunk
     size and device list from the original values, so the same-version CUTLASS
-    control runs the same recipe through the existing SGLANG_EXE wrapper instead.
+    control selects the runner through PENNY_MOE_RUNNER_BACKEND, which the shared
+    helper honors over any topology default.  (The recipe hands that line to its
+    launcher in place of an external SGLang wrapper: one interpreter counts the
+    GPUs, derives the namespace and serves.)
     """
     recipes = REPO / "configs" / "pennyroyal"
     qfn = (recipes / "serve-flash-next-frspec.sh").read_text()
@@ -149,8 +152,9 @@ def test_the_qfn_recipe_selects_the_backend_without_widening_the_interface():
     assert "flashinfer_sm12x_nvfp4" in selector and "flashinfer_cutlass" in selector
     assert 'launch_args+=("$@")' not in qfn, "$@ was added to the launcher interface"
     assert (
-        'exec "$SGLANG_EXE" "${launch_args[@]}"' in qfn
-    ), "the wrapper mechanism the control relies on must stay as it was"
+        'exec "$PYTHON" "$FRSPEC_LAUNCHER" "${LAUNCHER_ARGS[@]}" -- "${launch_args[@]}"'
+        in qfn
+    ), "the launch line must still reach the server through one interpreter"
     assert (
         "--moe-runner-backend" not in (recipes / "serve-flash-next.sh").read_text()
     ), "the accepted Fast Startup launcher is untouched by this change"

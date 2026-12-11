@@ -113,7 +113,13 @@ mkdir -p "$TILELANG_CACHE_DIR"
 # Docker/NVIDIA select the permitted host GPUs. Preserve all of those logical
 # devices so an optional cuda:1 media processor is not hidden by the recipes'
 # native single-GPU default. An explicit CUDA_VISIBLE_DEVICES still wins.
-if [[ -z ${CUDA_VISIBLE_DEVICES:-} ]]; then
+# The FR-Spec profile is the one route that does not pay a separate interpreter
+# for that answer: its recipe already names every device the launch needs (a
+# logical device per model rank, plus a dedicated media device outside them) and
+# its launcher counts the grant through the same torch view the server gets,
+# before it reads a weight. A container that was granted no GPU at all is
+# reported there.
+if [[ -z ${CUDA_VISIBLE_DEVICES:-} && "$profile" != next ]]; then
   CUDA_VISIBLE_DEVICES="$("$PYTHON" -c 'import torch; print(",".join(map(str, range(torch.cuda.device_count()))))')"
   [[ -n "$CUDA_VISIBLE_DEVICES" ]] || {
     echo 'No NVIDIA GPU is visible. Check the host Container Toolkit and GPU selection.' >&2
