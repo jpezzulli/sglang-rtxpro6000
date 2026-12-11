@@ -2,21 +2,21 @@
 
 Package: [`ghcr.io/jpezzulli/sglang-rtxpro6000`](https://github.com/users/jpezzulli/packages/container/package/sglang-rtxpro6000).
 Published: **2026-09-15**. First captured: **2026-09-16T12:21:06Z**.
-Latest capture: **2026-12-11T11:16:08Z**.
+Latest capture: **2026-12-11T15:04:25Z**.
 
 | Metric | Latest reported | Change from previous archived day |
 | --- | ---: | ---: |
-| Package total downloads | 24,796 | +181 |
-| Version `build-b976bb329cfc1376b7d4589d55871f586d460ad4`, `v2.5.0` | 1,338 | +5 |
+| Package total downloads | 24,846 | +231 |
+| Version `build-b976bb329cfc1376b7d4589d55871f586d460ad4`, `v2.5.0` | 1,345 | +12 |
 | Version `build-2d6689abdac6f200091e9aa1ae65e95b86d9dd82`, `v2.5.1` | 1,149 | +2 |
 | Version `build-5cd0818abf27cc524ee15b1fedb23070855d9ea6`, `v2.5.2` | 1,431 | +6 |
-| Version `build-d00d88efc8d6281b12be4f4073126aec95038c55`, `v2.5.3` | 1,891 | +1 |
+| Version `build-d00d88efc8d6281b12be4f4073126aec95038c55`, `v2.5.3` | 1,897 | +7 |
 | Version `build-5d33142c1f3fd3df1548b9682f728fcdd8c7a710`, `v3.0.0` | 985 | +5 |
 | Version `build-6ade93c1a4c52b595ada318466bc41ae190b2709`, `v3.0.1` | 2,743 | +9 |
-| Version `build-6b501b800181756890561fe3107c2ed551c1d302`, `v3.0.2` | 714 | +7 |
+| Version `build-6b501b800181756890561fe3107c2ed551c1d302`, `v3.0.2` | 724 | +17 |
 | Version `build-fe5f02ccacb50d3aea10bea2044a9816292e120f`, `v3.1.0` | 214 | +0 |
 | Version `build-94219ff8a381d54a827e0d488e6bc3233079e78d`, `v3.1.1` | 193 | +0 |
-| Version `build-fe35e1d817d1875c57d0cfa54c950427104b4d31`, `v3.1.2` | 420 | +10 |
+| Version `build-fe35e1d817d1875c57d0cfa54c950427104b4d31`, `v3.1.2` | 421 | +11 |
 | Version `build-ec1f64e850f31f33decee6d925ab2d57a52341c3`, `v3.1.3` | 724 | +0 |
 | Version `build-d777f943062c30d3a52cf247694d6276916b3d23`, `v3.1.4` | 355 | +0 |
 | Version `build-6825003f79580f54f433a8bdc0ca53b812f6dbee`, `v3.1.5` | 277 | +0 |
@@ -118,6 +118,6 @@ These are GitHub package download counters, not unique users, successful install
 | 2026-12-08 | 2026-12-08T10:55:17Z | 24,138 | +261 |
 | 2026-12-09 | 2026-12-09T11:20:10Z | 24,341 | +203 |
 | 2026-12-10 | 2026-12-10T14:27:22Z | 24,615 | +274 |
-| 2026-12-11 | 2026-12-11T11:16:08Z | 24,796 | +181 |
+| 2026-12-11 | 2026-12-11T15:04:25Z | 24,846 | +231 |
 
 GitHub exposes these counters on the public package pages. Its documented Packages REST responses provide package/version metadata but do not include download counters, so this collector validates and archives the public HTML representation. A markup change fails the package step loudly; the preceding repository-traffic step remains safely committed.
