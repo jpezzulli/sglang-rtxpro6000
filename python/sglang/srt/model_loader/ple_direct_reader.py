@@ -21,11 +21,13 @@ is unchanged: the existing placement code copies a destination view onto its own
 rows and records the key like any other reader's tensor.
 
 The second half of this module is the independently selectable early read
-(``SGLANG_PLE_EARLY_READ=1``): the scheduler process maps the table once and
-streams its rows into that mapping while the launch sets up CUDA, builds the model
-and reads the target weights, and the model's pinned-table allocation takes the
-mapping as its own storage -- without waiting, so the read overlaps the target
-weights instead of holding the model build. The completion handoff is taken where
+(``SGLANG_PLE_EARLY_READ=1``): the scheduler entry hands the checkpoint to one
+reader thread, which plans the table, maps it once and streams its rows into that
+mapping while the launch sets up CUDA, builds the model and reads the target
+weights, and the model's pinned-table allocation takes the mapping as its own
+storage -- waiting for the plan and the mapping only, so the read overlaps the
+target weights instead of holding the model build, and without page-locking it,
+so the registration waits until the rows are in place. The completion handoff is taken where
 the rows are first consumed, so no gather reads a row that is still arriving.
 Selection there is by logical key rather than by file purity: a mixed shard's
 rows come from the early read and only its unrelated tensors, named, are read by
@@ -35,6 +37,7 @@ opened twice.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import json
 import logging
@@ -55,7 +58,8 @@ logger = logging.getLogger(__name__)
 # of the device block size; 4096 covers every Linux filesystem we run on, at
 # the cost of reading at most a page of neighbor data per range edge.
 _ALIGNMENT = 4096
-# Reusable page-aligned bounce buffer; also the largest direct read issued.
+# Reusable page-aligned bounce buffer; also the largest direct read issued, and
+# the size of one early-read extent.
 _CHUNK = 8 << 20
 _MAX_HEADER = 100 << 20
 
@@ -67,6 +71,10 @@ _DTYPE = torch.float8_e4m3fn
 # Kept as a module attribute so tests can simulate a platform without
 # direct I/O.
 _O_DIRECT = getattr(os, "O_DIRECT", None)
+
+
+def _round_alignment(size: int) -> int:
+    return (size + _ALIGNMENT - 1) & ~(_ALIGNMENT - 1)
 
 
 def _enabled(value: Optional[str]) -> bool:
@@ -303,27 +311,38 @@ def fill_shard(
 # reader is commit a1c213c4c15b8e10bcf3697ada90f2efba97d1f6.
 # Copyright 2026 aiueo52 and contributors, Apache License 2.0.
 #
-# The port keeps the donor's shape -- plan the table from the checkpoint index,
-# stream the row bytes into one anonymous mapping off-thread, hand that mapping to
-# the model's pinned-table allocation, and take the completion handoff where the
-# rows are first consumed -- and drops what the candidate startup path does not
-# have: the prefork/launcher process, memfd handoff, plan cache, THP variants and
-# the always-bounced read. Reads go through direct_fill (the O_DIRECT machinery
-# above) by default, or a plain preadv where the operator asks for the page cache
-# or the filesystem refuses direct I/O.
+# The port keeps the donor's read: one shared list of 8 MiB extents over every
+# planned row range, sorted by (file, offset) and pulled off one cursor by the
+# workers, each holding one page-aligned bounce buffer and landing its bytes with
+# libc memcpy through ctypes -- a ctypes call releases the GIL, the memoryview
+# slice assignment this replaces did not, and the launch's own threads are the
+# ones that paid for it. Each file is read its own way, though: a shard that
+# asked for the page cache, or refused direct I/O at its open or at its first
+# read, has its payload pread straight into the mapping, with no bounce and no
+# copy, and the refused extent is not bounced either.
+#
+# What the port drops is what the candidate startup path does not have: the
+# prefork/launcher process, the memfd handoff, the plan cache and the THP variants.
 #
 # Ordering, because three parties touch the same pages:
-#   1. start_early_read() plans the table and maps it -- once, here -- and the
-#      reader thread starts filling it;
-#   2. claim_early_table() hands that one mapping to the pinned-table allocation,
-#      which registers it PORTABLE|MAPPED and resolves its device alias. It does
-#      not wait, so the rows keep streaming while the target weights load;
+#   1. start_early_read() hands the checkpoint to a reader thread, which plans the
+#      table and maps it -- once, there -- and starts filling it, so the scheduler
+#      entry returns while the index and the shard headers are still being read;
+#   2. claim_early_table() hands that one mapping to the pinned-table allocation
+#      as its own storage, without waiting, so the rows keep streaming while the
+#      target weights load. Page-locking a table whose rows are still arriving
+#      would pin bytes that are on their way, so the PORTABLE|MAPPED registration
+#      and its device alias move to the model's post-load hook (see
+#      qwen4_exp.Qwen4ExpPinnedHostEmbedding._register_host_table), which runs
+#      after the barrier below and after any ordinary read that has to refill
+#      rows this one did not place;
 #   3. finish_early_read() is the completion barrier, taken once at the entry of
 #      the host-RAM run (before any file's reader is chosen, so a declined file
 #      cannot have its rows overwritten mid-read), again by anything that places a
 #      row, and again from the model's post-load hook. No gather can read a row
-#      that is still arriving, and the registration is complete before the HiCache
-#      host pool pins its own buffers.
+#      that is still arriving, and the post-load registration above lands at the
+#      same point, so the table is page-locked before graph capture and before
+#      the HiCache host pool pins its own buffers.
 # The mapping is never replaced: a claim that does not fit aborts the read and
 # releases this mapping, and the table then goes the ordinary route.
 # ---------------------------------------------------------------------------
@@ -487,6 +506,203 @@ def _pread_into(view: memoryview, fd: int, dst: int, src: int, length: int) -> N
         done += n
 
 
+def _load_memcpy():
+    """libc memcpy. A ctypes call releases the GIL for the copy; a memoryview
+    slice assignment holds it, and the whole startup pays in stalls."""
+    libc = ctypes.CDLL(None)
+    fn = libc.memcpy
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    fn.restype = ctypes.c_void_p
+    return fn
+
+
+def _buffer_addr(buf) -> int:
+    """Base address of a mapping, without copying or owning an export."""
+    ref = ctypes.c_char.from_buffer(buf)
+    addr = ctypes.addressof(ref)
+    del ref
+    return addr
+
+
+class _ExtentSink:
+    """Where one extent lands: the final table mapping, plus this worker's bounce.
+
+    One per worker. The bounce belongs to the worker that uses it and is only
+    allocated when some file actually reads direct, so a buffered extent stays
+    what it is: one positional read of exactly the payload, with no bounce and
+    no copy.
+    """
+
+    def __init__(self, mm: mmap.mmap, base: int, memcpy) -> None:
+        self.view = memoryview(mm)
+        self.addr = base
+        self.memcpy = memcpy
+        self.bounce: Optional[mmap.mmap] = None
+        self.bounce_view: Optional[memoryview] = None
+        self.bounce_addr = 0
+
+    def bounce_pair(self):
+        if self.bounce is None:
+            self.bounce = mmap.mmap(-1, _CHUNK + 2 * _ALIGNMENT)
+            self.bounce_view = memoryview(self.bounce)
+            self.bounce_addr = _buffer_addr(self.bounce)
+        return self.bounce_view, self.bounce_addr
+
+    def close(self) -> None:
+        # Release the export before the mapping, or the close is refused.
+        if self.bounce_view is not None:
+            self.bounce_view.release()
+        if self.bounce is not None:
+            self.bounce.close()
+        self.view.release()
+
+
+# What a filesystem says when it will not do direct I/O at all, or not for this
+# file: either way that one shard goes to the page cache and the read goes on.
+_REFUSALS = (errno.EINVAL, errno.EOPNOTSUPP)
+
+
+class _ShardSource:
+    """One shard file of the early read, landing its own extents.
+
+    O_DIRECT when the launch asked for it and the filesystem takes it. A refusal
+    at open settles the file to the page cache before its first extent, and a
+    refusal at the first read settles it and the same extent is read buffered,
+    so no extent of a refused file is ever bounced or memcpy'd. Every range is a
+    pread, so the workers share one fd and no seek.
+    """
+
+    def __init__(self, path: str, direct: bool) -> None:
+        self.path = path
+        self.fd = None
+        self.fell_back = False
+        # A fallback that could not be completed: every later read of this file is
+        # this failure, not another attempt over a descriptor that is gone.
+        self.error: Optional[OSError] = None
+        self.file_size = os.path.getsize(path)
+        self.direct = bool(direct and _O_DIRECT is not None)
+        # A source's mode is settled at its first read, and published under
+        # _probe: no worker can see a half-swapped fd or a mode that changes
+        # under it.
+        self.probed = not self.direct
+        self._probe = threading.Lock()
+        try:
+            self._open()
+        except OSError as exc:
+            if not self.direct or exc.errno not in _REFUSALS:
+                raise
+            self._to_buffered(exc)
+
+    def _open(self) -> None:
+        self.fd = os.open(self.path, os.O_RDONLY | (_O_DIRECT if self.direct else 0))
+
+    def _to_buffered(self, exc: OSError) -> None:
+        """Put this file on the page cache, and publish it only once it can read.
+
+        The direct descriptor is given up whether or not the buffered one opens (a
+        leaked fd would outlive both), but the settled mode and its descriptor are
+        published together, after the reopen worked: a reader that gets past the
+        probe gate must never find an fd that is not there yet. A reopen that
+        fails leaves the source broken and says so, so the read dies on that error
+        instead of trying direct again over a cleared descriptor.
+        """
+        old, self.fd = self.fd, None
+        try:
+            fd = os.open(self.path, os.O_RDONLY)
+        except OSError as reopen:
+            self.error = reopen
+            raise
+        finally:
+            if old is not None:
+                os.close(old)
+        self.fd = fd
+        self.direct = False
+        # Settled from this extent onward: buffered, no bounce, no copy.
+        self.probed = True
+        self.fell_back = True
+        logger.info(
+            "PLE early read of %s falls back to the page cache: %s",
+            os.path.basename(self.path),
+            exc,
+        )
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def read_extent(self, sink: _ExtentSink, dst: int, src: int, length: int) -> None:
+        """Land one extent of this file at ``dst``, this file's own way.
+
+        Direct: an aligned read into the worker's bounce and libc memcpy into the
+        table (both release the GIL). Buffered: exactly the payload, pread
+        straight into the final mapping.
+        """
+        if self.error is not None:
+            raise self.error
+        if not self.probed:
+            with self._probe:
+                if self.error is not None:
+                    raise self.error
+                if not self.probed:
+                    try:
+                        self._direct(sink, dst, src, length)
+                    except OSError as exc:
+                        if exc.errno not in _REFUSALS:
+                            raise
+                        # Publishes the settled descriptor with the mode, or fails.
+                        self._to_buffered(exc)
+                        self._buffered(sink, dst, src, length)
+                    else:
+                        # A direct read that worked settles the mode. Without this
+                        # the gate stays open for the rest of the read and every
+                        # later extent of this one shard is serialised behind a
+                        # lock that has nothing left to protect.
+                        self.probed = True
+                    return
+        if self.direct:
+            self._direct(sink, dst, src, length)
+        else:
+            self._buffered(sink, dst, src, length)
+
+    def _buffered(self, sink: _ExtentSink, dst: int, src: int, length: int) -> None:
+        _pread_into(sink.view, self.fd, dst, src, length)
+
+    def _direct(self, sink: _ExtentSink, dst: int, src: int, length: int) -> None:
+        bounce, bounce_addr = sink.bounce_pair()
+        lo = src & ~(_ALIGNMENT - 1)
+        lead = src - lo
+        with bounce[: _round_alignment(lead + length)] as view:
+            self._pread(view, lo, lead + length)
+        sink.memcpy(sink.addr + dst, bounce_addr + lead, length)
+
+    def _pread(self, view: memoryview, start: int, required: int) -> None:
+        """Read the aligned range ``[start, start + len(view))`` into ``view``.
+
+        ``required`` payload bytes have to be there: only the aligned tail slop
+        that is past the end of the file may come back short, and a read that
+        reaches the known end of the file stops there (the same EOF rule
+        ``_pread_aligned`` uses on the serial route) rather than asking again: the
+        answer at that offset is not reliably a clean zero, and an unaligned tail
+        retry on a direct descriptor comes back as EINVAL, which looks exactly
+        like a filesystem that has stopped supporting direct I/O. Once the mode is
+        settled, a direct refusal is an I/O error rather than a fallback: the
+        filesystem has already been given its chance to say no.
+        """
+        done = 0
+        while done < len(view):
+            n = os.preadv(self.fd, [view[done:]], start + done)
+            if n <= 0:
+                if start + done >= self.file_size:
+                    break
+                raise OSError(errno.EIO, "short safetensors read")
+            done += n
+            if start + done >= self.file_size:
+                break
+        if done < required:
+            raise OSError(errno.EIO, "short safetensors read")
+
+
 def _close_mapping(mm: mmap.mmap) -> None:
     """Close a mapping nobody adopted. A view the collector has not gotten to is
     worth less than a startup that dies over it: this read is already given up on,
@@ -500,31 +716,42 @@ def _close_mapping(mm: mmap.mmap) -> None:
 class EarlyPleReader:
     """One background read of a checkpoint's PLE rows into one host mapping.
 
-    The mapping is made here, before the thread starts: the read never allocates a
-    second one, and a claim that does not fit -- or any other give-up -- settles the
-    workers and releases this one, so a startup that cannot use the early read does
-    not also pay for the table it is about to map itself. After a claim the mapping
-    *is* the model's table, so a read that breaks afterwards leaves the rows
-    uncovered for the loader to read rather than failing the startup.
+    Everything the read needs is made on its own thread -- the plan from the
+    checkpoint index, the one mapping, the worker start -- so the scheduler entry
+    that constructs this returns while the plan is still being read. Two points
+    are published, and only the first one is waited for: ``_ready`` says the
+    table layout and the mapping exist and a claim can take them (the payload may
+    still be arriving), ``_done`` says the payload settled.
+
+    There is never a second mapping: a claim that does not fit, a plan that
+    cannot be made, and any other give-up settle the workers and release the one
+    mapping (or never make it at all), so a startup that cannot use the early
+    read does not also pay for the table it is about to map itself. After a claim
+    the mapping *is* the model's table, so a read that breaks afterwards leaves
+    the rows uncovered for the loader to read rather than failing the startup,
+    and a table that is already somebody's tensor is never unmapped underneath it
+    (see ``detach_early_table``).
+
+    The rows are streamed by ``_read_extents``: one shared extent cursor, one
+    bounded bounce buffer and one libc memcpy per worker, each shard read its own
+    way (see the port note above).
     """
 
     def __init__(self, model_dir: str, environ: Mapping = os.environ) -> None:
-        self.table, self._files = _early_plan(model_dir)
+        self._model_dir = model_dir
         self._direct = _enabled(environ.get("SGLANG_PLE_EARLY_DIRECT", "1"))
         try:
             threads = int(environ.get("SGLANG_PLE_EARLY_THREADS", "8"))
         except (TypeError, ValueError):
             threads = 8
         self._threads = max(1, min(16, threads))
-        self._mm: Optional[mmap.mmap] = mmap.mmap(
-            -1,
-            int(self.table["map_bytes"]),
-            flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
-        )
-        self._raw: Optional[torch.Tensor] = torch.frombuffer(
-            self._mm, dtype=torch.uint8
-        )
+        # Filled in on the thread, under _lock, together with _ready.
+        self.table: Dict[str, object] = {}
+        self._files: Dict[str, List[Tuple[str, int, int, int]]] = {}
+        self._mm: Optional[mmap.mmap] = None
+        self._raw: Optional[torch.Tensor] = None
         self._lock = threading.Lock()
+        self._ready = threading.Event()
         self._done = threading.Event()
         self._abort = threading.Event()
         self._ranges: Dict[str, Set[Tuple[str, int, int, int]]] = {}
@@ -532,6 +759,8 @@ class EarlyPleReader:
         self._ended = False
         self._claimed = False
         self._give_up = False
+        self._keep_mapping = False
+        self._direct_used = False
         self._thread = threading.Thread(
             target=self._run, name="ple-early-read", daemon=True
         )
@@ -550,80 +779,59 @@ class EarlyPleReader:
     def mapping(self) -> Optional[mmap.mmap]:
         return self._mm
 
-    def _read_file(self, path: str, entries: List[Tuple[str, int, int, int]]):
-        if self._abort.is_set():
-            raise _Aborted()
-        # One byte per element, so the row stride is the row width.
-        stride = dim = int(self.table["dim"])
-        raw = self._raw
-        covered = {
-            (key, file_start, nbytes, row * stride)
-            for key, file_start, nbytes, row in entries
-        }
-        ordered = sorted(entries, key=lambda entry: entry[1])
-        if self._direct and _O_DIRECT is not None:
-            try:
-                direct_fill(
-                    path,
-                    [
-                        (
-                            key,
-                            file_start,
-                            nbytes,
-                            raw[row * stride : row * stride + nbytes]
-                            .view(_DTYPE)
-                            .view(nbytes // stride, dim),
-                        )
-                        for key, file_start, nbytes, row in ordered
-                    ],
-                )
-                return path, covered
-            except OSError as exc:
-                # A filesystem that will not do direct I/O at all (tmpfs, some
-                # network mounts) costs the page cache, not the whole read.
-                if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
-                    raise
-                logger.info(
-                    "PLE early read of %s falls back to the page cache: %s",
-                    os.path.basename(path),
-                    exc,
-                )
-        fd = os.open(path, os.O_RDONLY)
-        view = memoryview(self._mm)
-        try:
-            for key, file_start, nbytes, row in ordered:
-                if self._abort.is_set():
-                    raise _Aborted()
-                _pread_into(view, fd, row * stride, file_start, nbytes)
-        finally:
-            view.release()
-            os.close(fd)
-        return path, covered
+    def wait_ready(self, timeout_s: float = _EARLY_WAIT_S) -> bool:
+        """True when the table layout and the mapping are published (payload may
+        still be arriving); False when they never were and ``info`` says why."""
+        return self._ready.wait(timeout_s)
 
-    def _run(self) -> None:
-        started = time.monotonic()
-        futures: List = []
-        ok, reason, ranges = False, "", {}
+    def _planned(self, table, files) -> None:
+        """Map the table once and publish the layout: a claim can be taken now."""
+        self._mm = mmap.mmap(
+            -1,
+            int(table["map_bytes"]),
+            flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+        )
         try:
-            with ThreadPoolExecutor(
-                max_workers=self._threads, thread_name_prefix="ple-early"
-            ) as pool:
-                futures = [
-                    pool.submit(self._read_file, path, entries)
-                    for path, entries in sorted(self._files.items())
-                ]
-                for future in futures:
-                    path, covered = future.result()
-                    ranges[path] = covered
-            ok = True
-        except _Aborted:
-            reason = "aborted"
-        except Exception as exc:
-            reason = _early_reason(exc)
-            # Take the traceback off first: it is what keeps the worker frames,
-            # and with them the mapping's exported views, alive.
-            exc.__traceback__ = None
-        del futures[:]
+            self._raw = torch.frombuffer(self._mm, dtype=torch.uint8)
+        except Exception:
+            _close_mapping(self._mm)
+            self._mm = None
+            raise
+        with self._lock:
+            self.table = table
+            self._files = files
+            self._info = dict(
+                self._info,
+                shards=table["shards"],
+                bytes=table["bytes"],
+            )
+        self._ready.set()
+
+    def _settle(
+        self,
+        table: Dict[str, object],
+        ok: bool,
+        reason: str,
+        ranges: Dict[str, Set[Tuple[str, int, int, int]]],
+        started: float,
+    ) -> None:
+        """Record how the read ended, release what nobody adopted, and answer both
+        gates. Every path out of ``_run`` comes through here, so a claim or an
+        abort can never be left waiting on a thread that died on the way.
+        """
+        seconds = round(time.monotonic() - started, 3)
+        if table:
+            # Logged at the I/O, not at whichever handoff happens to notice the
+            # read is over: a host-coverage log is not an I/O duration.
+            logger.info(
+                "PLE early read %s: %d byte(s) in %.2fs (direct=%s)",
+                "complete" if ok else "did not complete",
+                table["bytes"],
+                seconds,
+                self._direct_used,
+            )
+        else:
+            logger.info("PLE early read not started: %s", reason)
         with self._lock:
             if self._give_up:
                 # Somebody gave this read up while the workers were settling: that
@@ -632,16 +840,18 @@ class EarlyPleReader:
             self._info = {
                 "ok": ok,
                 "reason": reason,
-                "shards": self.table["shards"],
-                "bytes": self.table["bytes"],
-                "direct": self._direct,
-                "seconds": round(time.monotonic() - started, 3),
+                "shards": table.get("shards", 0),
+                "bytes": table.get("bytes", 0),
+                "direct": self._direct_used,
+                "seconds": seconds,
             }
             # Ranges are coverage only if the whole read made them so; rows a
             # half-finished read did place are indistinguishable from zeros.
             self._ranges = ranges if ok else {}
             self._ended = True
-            release = self._give_up or (not ok and not self._claimed)
+            release = (
+                self._give_up or (not ok and not self._claimed)
+            ) and not self._keep_mapping
             mm = self._mm if release else None
             if release:
                 self._mm = self._raw = None
@@ -649,20 +859,209 @@ class EarlyPleReader:
             if mm is not None:
                 _close_mapping(mm)
         finally:
+            self._ready.set()
             self._done.set()
 
-    def claim(
-        self, shape: Tuple[int, ...], dtype: torch.dtype
-    ) -> Optional[torch.Tensor]:
-        """Take the mapping as a ``shape``/``dtype`` table, without waiting.
+    def _extents(self):
+        """Shared extent list and per-file coverage of the planned row ranges.
 
-        Fits only a rank-2 table of the checkpoint's own storage dtype and row
-        width, at least as long as the rows it holds and still inside the mapping:
-        a wider row would land every tensor in the wrong place, and a shorter table
-        would drop shards, so those give the read up (see ``abort``) instead of
-        adopting bytes the placement would not find again.
+        Every range is cut into ``_CHUNK`` extents and the whole set is sorted by
+        (file, offset), so the workers walk the shards in order together instead
+        of each taking one file: a table of many small shards is read by every
+        thread, and one big shard is read by all of them at once. Coverage is
+        still proved per planned range, at whatever granularity the extents were
+        cut.
         """
+        # One byte per element, so the row stride is the row width.
+        stride = int(self.table["dim"])
+        extents: List[Tuple[str, int, int, int]] = []
+        covered: Dict[str, Set[Tuple[str, int, int, int]]] = {}
+        for path, entries in self._files.items():
+            ranges = set()
+            for key, file_start, nbytes, row in entries:
+                dst = row * stride
+                ranges.add((key, file_start, nbytes, dst))
+                for pos in range(0, nbytes, _CHUNK):
+                    extents.append(
+                        (path, file_start + pos, min(_CHUNK, nbytes - pos), dst + pos)
+                    )
+            covered[path] = ranges
+        extents.sort()
+        return extents, covered
+
+    def _open_source(self, path: str) -> _ShardSource:
+        return _ShardSource(path, self._direct)
+
+    def _read_extents(self) -> Dict[str, Set[Tuple[str, int, int, int]]]:
+        """Fill the one mapping off the shared cursor (the donor's read).
+
+        Each worker owns one sink of the final mapping and, when some file
+        actually reads direct, one bounce buffer of the biggest extent plus the
+        alignment slop of both its edges and the libc memcpy into the table. A
+        file on the page cache -- asked for, or refusing direct I/O -- needs
+        neither: its positional read is already the whole copy, from its very
+        first extent.
+        """
+        extents, covered = self._extents()
+        items = iter(extents)
+        memcpy = _load_memcpy() if self._direct and _O_DIRECT is not None else None
+        map_bytes = int(self.table["map_bytes"])
+        lock = threading.Lock()
+        stop = threading.Event()
+        errors: List[BaseException] = []
+        sources: Dict[str, _ShardSource] = {}
+        try:
+            for path in sorted(self._files):
+                sources[path] = self._open_source(path)
+
+            def failed(exc: BaseException) -> None:
+                # Take the traceback off: it is what keeps the worker frames, and
+                # with them the mapping's exported views, alive during cleanup.
+                exc.__traceback__ = None
+                with lock:
+                    errors.append(exc)
+                stop.set()
+
+            def worker() -> None:
+                sink = None
+                try:
+                    sink = _ExtentSink(self._mm, self.base, memcpy)
+                    while not stop.is_set():
+                        if self._abort.is_set():
+                            raise _Aborted()
+                        with lock:
+                            item = next(items, None)
+                        if item is None:
+                            break
+                        path, src, length, dst = item
+                        if dst < 0 or dst + length > map_bytes:
+                            raise OSError(
+                                errno.EIO, "PLE row outside the table mapping"
+                            )
+                        sources[path].read_extent(sink, dst, src, length)
+                except BaseException as exc:
+                    failed(exc)
+                finally:
+                    # Getting the export back is part of the read: a sink that
+                    # cannot close leaves the mapping exported, and that is not a
+                    # table anybody should trust. It is reported, not swallowed --
+                    # and reported without holding the traceback that would keep
+                    # the very export cleanup is about.
+                    if sink is not None:
+                        try:
+                            sink.close()
+                        except BaseException as exc:
+                            failed(exc)
+
+            futures: List = []
+            with ThreadPoolExecutor(
+                max_workers=self._threads, thread_name_prefix="ple-early"
+            ) as pool:
+                futures = [pool.submit(worker) for _ in range(self._threads)]
+            for future in futures:
+                # A worker that never ran, or died outside its own forwarding, is
+                # a failed read too -- it must not leave the whole coverage map
+                # standing as if the extents had landed.
+                try:
+                    future.result()
+                except BaseException as exc:
+                    exc.__traceback__ = None
+                    exc.__context__ = None
+                    exc.__cause__ = None
+                    with lock:
+                        errors.append(exc)
+            del futures[:]
+        finally:
+            self._direct_used = bool(
+                self._direct
+                and _O_DIRECT is not None
+                and all(source.direct for source in sources.values())
+            )
+            for source in sources.values():
+                source.close()
+        if errors:
+            raise errors[0]
+        if next(items, None) is not None:
+            raise OSError(errno.EIO, "PLE early read stopped with extents unread")
+        return covered
+
+    def _run(self) -> None:
+        """Plan, map, read. Whatever happens, both gates get an answer.
+
+        A plan that raises anything unexpected, or a table that cannot be mapped
+        (MemoryError is the boring one), is settled the same way a declined
+        checkpoint is: the claim is woken with the reason and the mapping that was
+        made is closed, so nothing waits on a dead thread and nothing is left
+        mapped twice.
+        """
+        started = time.monotonic()
+        try:
+            table, files = _early_plan(self._model_dir)
+            if self._abort.is_set():
+                # Given up on before the table was ever mapped: no mapping is made.
+                self._settle(
+                    {},
+                    False,
+                    str(self._info.get("reason") or "aborted"),
+                    {},
+                    started,
+                )
+                return
+            self._planned(table, files)
+            logger.info(
+                "PLE early read started: %d shard(s) / %d byte(s) into one host mapping"
+                "%s",
+                table["shards"],
+                table["bytes"],
+                " via O_DIRECT" if self._direct else "",
+            )
+        except BaseException as exc:
+            reason = _early_reason(exc)
+            exc.__traceback__ = None
+            self._settle(self.table, False, reason, {}, started)
+            return
+        ok, reason, ranges = False, "", {}
+        try:
+            ranges = self._read_extents()
+            ok = True
+        except _Aborted:
+            reason = "aborted"
+        except BaseException as exc:
+            reason = _early_reason(exc)
+            exc.__traceback__ = None
+        self._settle(table, ok, reason, ranges, started)
+
+    def claim(
+        self,
+        shape: Tuple[int, ...],
+        dtype: torch.dtype,
+        timeout_s: float = _EARLY_WAIT_S,
+    ) -> Optional[torch.Tensor]:
+        """Take the mapping as a ``shape``/``dtype`` table.
+
+        Waits for the plan and the mapping only, never for the payload: the rows
+        may still be arriving, and whoever reads the first byte of the table takes
+        the completion handoff. None means there is nothing to claim -- the
+        checkpoint was declined, the read was given up on, or it was claimed once
+        already -- and a shape the read cannot hold gives the read up (see
+        ``abort``) instead of adopting bytes the placement would not find again:
+        a wider row would land every tensor in the wrong place, and a shorter
+        table would drop shards.
+
+        A plan that has not published by the deadline is a wedged read, not an
+        absent one: the worker is cancelled and the wait failed loudly rather than
+        waited out or quietly declined. Waiting here would block the startup on
+        the thing that just blocked, and declining would take the ordinary route
+        and map the table a second time beside a mapping the read still has in
+        hand -- the reader keeps custody until it settles, and settling closes it.
+        """
+        if not self.wait_ready(timeout_s):
+            reason = "the table plan and mapping did not publish in %.0fs" % timeout_s
+            self.cancel_late(reason)
+            raise TimeoutError("PLE early read: " + reason)
         table = self.table
+        if not table:
+            return None  # declined, with the reason in info
         shape = tuple(int(d) for d in shape)
         fits = (
             len(shape) == 2
@@ -718,11 +1117,32 @@ class EarlyPleReader:
                 return False
         return True
 
-    def abort(self, reason: str) -> None:
-        """Give this read up: settle the workers, then release the one mapping."""
+    def cancel_late(self, reason: str) -> None:
+        """Give the read up from a caller that is not going to wait for it.
+
+        The same cancellation as ``abort``, minus the ``_done`` wait: on a worker
+        that has just missed the caller's deadline that wait is the hang itself.
+        The reader keeps whatever mapping it has made or is about to make and its
+        own settlement closes it, so the table is never mapped twice and never
+        abandoned open.
+        """
         self._abort.set()
         with self._lock:
             self._give_up = True
+            self._info = dict(self._info, ok=False, reason=reason)
+
+    def abort(self, reason: str, release: bool = True) -> None:
+        """Give this read up: settle the workers, then release the one mapping.
+
+        ``release=False`` is for a table somebody already adopted. Its pages are a
+        live tensor's storage by then, so the read settles and lets go of the
+        bookkeeping without unmapping it: the owner keeps the mapping, and the
+        backing stays as long as the tensor that reads it does.
+        """
+        self._abort.set()
+        with self._lock:
+            self._give_up = True
+            self._keep_mapping = self._keep_mapping or not release
             self._info = dict(self._info, ok=False, reason=reason)
             # Once the thread is done, whoever gives up closes the mapping; while
             # it runs, the thread does it and no mapping is left behind.
@@ -730,7 +1150,7 @@ class EarlyPleReader:
             if self._ended:
                 self._mm = self._raw = None
         self._done.wait()
-        if mm is not None:
+        if mm is not None and release:
             _close_mapping(mm)
 
 
@@ -743,7 +1163,15 @@ _BARRIER_TAKEN = False
 
 
 def start_early_read(model_dir: str, environ: Mapping = os.environ) -> bool:
-    """Plan and start the early read of ``model_dir``; False when it cannot."""
+    """Start the early read of ``model_dir``; False when no reader could start.
+
+    The plan and the mapping are made on the read's own thread, so a checkpoint
+    that holds no readable n-gram table is declined there rather than here: the
+    answer this entry point gives is whether a reader exists at all, and
+    ``claim_early_table`` reports the decline (in its log, and as None) before any
+    payload read and without mapping anything. That is what lets the scheduler
+    entry return while the index and the shard headers are still being read.
+    """
     global _EARLY_READER
     if _EARLY_READER is not None:
         return True
@@ -812,22 +1240,34 @@ def start_early_read_from_server_args(
 
 
 def claim_early_table(
-    shape: Tuple[int, ...], dtype: torch.dtype
+    shape: Tuple[int, ...],
+    dtype: torch.dtype,
+    timeout_s: float = _EARLY_WAIT_S,
 ) -> Optional[Tuple[mmap.mmap, torch.Tensor]]:
     """Adopt the early read's mapping as ``(mapping, table bytes)`` for a table.
 
-    Called by the pinned-table allocation instead of mapping fresh memory, and it
-    never waits: the rows may still be arriving, and the first consumer of them
-    takes the completion handoff (see ``finish_early_read``), so the read overlaps
-    the target weights instead of holding up the model build. Returns None --
-    leaving the ordinary allocation in place -- when there is no reader, the read
-    was already given up on, or the table does not fit it.
+    Called by the pinned-table allocation instead of mapping fresh memory. It
+    waits for the plan and the mapping, and only for those: the rows may still be
+    arriving, and the first consumer of them takes the completion handoff (see
+    ``finish_early_read``), so the read overlaps the target weights instead of
+    holding up the model build. Returns None -- leaving the ordinary allocation in
+    place -- when there is no reader, the checkpoint was declined, the read was
+    already given up on, or the table does not fit it. A plan that has not
+    published within ``timeout_s`` raises TimeoutError instead: the read is
+    wedged, not absent, and a second mapping would be the wrong answer to that.
     """
     global _EARLY_READER, _ADOPTED
     reader, _EARLY_READER = _EARLY_READER, None
     if reader is None:
         return None
-    raw = reader.claim(shape, dtype)
+    try:
+        raw = reader.claim(shape, dtype, timeout_s)
+    except TimeoutError:
+        # Nothing was adopted and the wedged read keeps whatever mapping it made
+        # (or will make) until it settles: stay reachable so the handoff or a
+        # reset can settle it, and let the startup fail on the timeout.
+        _EARLY_READER = reader
+        raise
     if raw is None:
         logger.info("PLE early read not used: %s", reader.info.get("reason"))
         return None
@@ -880,7 +1320,8 @@ def finish_early_read(timeout_s: float = _EARLY_WAIT_S) -> bool:
         return False
     _COVERED = ranges
     logger.info(
-        "PLE early read complete: %d shard(s) / %d byte(s) in %.2fs (direct=%s)",
+        "PLE early read handed over: %d shard(s) / %d byte(s) of host table, read "
+        "in %.2fs (direct=%s)",
         reader.table["shards"],
         reader.table["bytes"],
         reader.info["seconds"],
@@ -902,6 +1343,26 @@ def release_early_table(buf: mmap.mmap, reason: str) -> bool:
         return False
     _ADOPTED = None
     reader.abort(reason)
+    return True
+
+
+def detach_early_table(buf: mmap.mmap, reason: str) -> bool:
+    """Give an adopted table's read up *without* unmapping the table itself.
+
+    Once a model has taken the mapping its pages are that tensor's storage, so
+    closing them under it would leave the table's rows pointing at gone pages --
+    and a startup that dies over a failed pin has no business unmapping memory the
+    model still holds. Here the reader settles and lets go of the bookkeeping,
+    the embedding keeps the mapping it was handed (and the backing with it), and
+    every later gather fails closed because no device alias was ever published.
+    Returns True only for the adopted mapping, as ``release_early_table`` does.
+    """
+    global _ADOPTED
+    reader = _ADOPTED
+    if reader is None or reader.mapping is not buf:
+        return False
+    _ADOPTED = None
+    reader.abort(reason, release=False)
     return True
 
 

@@ -4,6 +4,7 @@ import ctypes
 import math
 import mmap
 import re
+import time
 from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -833,9 +834,76 @@ def _pinned_host_device_ptr(host_ptr: int) -> int:
     return int(device_ptr.value)
 
 
+def _register_pinned_host_table(
+    buf, host_ptr: int, nbytes: int, adopted: bool = False
+) -> int:
+    """Page-lock ``nbytes`` at ``host_ptr`` and return the device address to use.
+
+    One PORTABLE|MAPPED registration of exactly the table bytes, and the alias
+    ``cudaHostGetDevicePointer`` resolves for it (issue #64: distinct from the
+    host address on WSL2, the host address itself under native UVA), taken once,
+    on the rank's model device, and then bound to the table.
+
+    ``adopted`` says the mapping is already somebody's tensor -- a table an early
+    read handed over. A failure then leaves the mapping alone (see
+    ``ple_direct_reader.detach_early_table``): closing it would take the rows out
+    from under the live tensor, so startup dies on the raised error with no alias
+    published instead. Otherwise nothing was published and the mapping of a table
+    that cannot be locked closes here. Either way, a registration CUDA could not
+    undo keeps its pages: the runtime may still hold the registration, and the
+    driver is not asked to drop one when the mapping goes, so the mapping is
+    parked in the process-lifetime registry rather than unmapped out from under it.
+    """
+    from sglang.srt.model_loader import ple_direct_reader
+
+    started = time.monotonic()
+    registered = False
+    try:
+        err = torch.cuda.cudart().cudaHostRegister(
+            host_ptr, nbytes, _CUDA_HOST_REGISTER_PORTABLE_MAPPED
+        )
+        if int(err) != 0:
+            raise RuntimeError(f"cudaHostRegister failed: {err}")
+        registered = True
+        device_ptr = _pinned_host_device_ptr(host_ptr)
+    except Exception:
+        if registered:
+            # The alias lookup failed on an otherwise successfully registered
+            # table: undo the registration before the mapping goes anywhere, so
+            # the runtime never holds a registration over unmapped pages.
+            unreg = torch.cuda.cudart().cudaHostUnregister(host_ptr)
+            if int(unreg) != 0:
+                logger.warning(
+                    "cudaHostUnregister failed (error %d) while unwinding the PLE "
+                    "host table at %#x: CUDA may still hold the registration over "
+                    "these pages, so the mapping is kept for the process instead "
+                    "of being closed",
+                    int(unreg),
+                    host_ptr,
+                )
+                _PINNED_TABLE_BUFFERS.append(buf)
+                raise
+        if adopted:
+            ple_direct_reader.detach_early_table(
+                buf, "PLE host table registration failed"
+            )
+        elif not ple_direct_reader.release_early_table(
+            buf, "PLE host table registration failed"
+        ):
+            buf.close()
+        raise
+    _PINNED_TABLE_BUFFERS.append(buf)
+    logger.info(
+        "PLE host table page-locked: %d byte(s) in %.2fs",
+        nbytes,
+        time.monotonic() - started,
+    )
+    return device_ptr
+
+
 def _allocate_pinned_table(
     shape: Tuple[int, ...], dtype: torch.dtype
-) -> Tuple[torch.Tensor, int]:
+) -> Tuple[torch.Tensor, Optional[int], object]:
     """Page-locked host tensor that locks exactly ``shape``/``dtype`` bytes.
 
     ``torch.empty(..., pin_memory=True)`` goes through the caching host
@@ -844,68 +912,47 @@ def _allocate_pinned_table(
     of unreclaimable host memory (sgl-project/sglang#40626). Map anonymous
     memory of the exact size and register it with CUDA instead.
 
-    Returns the table and the device address of the registration: WSL2
-    aliases ``cudaHostRegister``'d memory at an address distinct from the
-    host pointer, so the gathers must use the resolved alias, not
-    ``data_ptr()`` (issue #64). The alias is bound to the allocation below;
-    the mapping (and thus the alias' validity) spans the whole process.
+    Returns the table, the device address of its registration, and the mapping it
+    lives in. WSL2 aliases ``cudaHostRegister``'d memory at an address distinct
+    from the host pointer, so the gathers must use the resolved alias, not
+    ``data_ptr()`` (issue #64). The alias belongs to the registration, not to the
+    moment of allocation: an adopted early-read table is returned with no alias
+    (None) and gets it from the model's post-load hook, and either way the mapping
+    behind it -- and thus the alias' validity -- spans the whole process.
     """
     shape = tuple(int(d) for d in shape)
     nbytes = math.prod(shape) * torch.empty(0, dtype=dtype).element_size()
     if nbytes == 0:
         empty_table = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
-        return empty_table, empty_table.data_ptr()
+        return empty_table, empty_table.data_ptr(), None
     from sglang.srt.model_loader import ple_direct_reader
 
     # The opt-in early read (SGLANG_PLE_EARLY_READ=1) already has these rows on
     # the way into a mapping of its own; taking it here does not wait for that
     # read, so the model build goes on and the rows keep streaming beside the
-    # target weights. The registration below still describes the same
-    # PORTABLE|MAPPED mapping and its resolved device alias, and it lands during
-    # the model build, ahead of the HiCache host pool's own registration later in
-    # scheduler init; the first byte anybody reads from the table waits for the
-    # read to finish (ple_direct_reader.finish_early_read). Anything else -- no
-    # reader, a table the read does not fit -- maps fresh memory and loads through
-    # the ordinary route.
+    # target weights. It does not lock them either: page-locking a table that is
+    # still being filled pins bytes on their way in and registers a mapping the
+    # ordinary reader may still be about to refill, so the registration -- the
+    # same PORTABLE|MAPPED one, with the same resolved device alias -- moves to
+    # the model's post-load hook, after the completion barrier and after every
+    # write to the rows. The first byte anybody reads from the table still waits
+    # for the read to finish (ple_direct_reader.finish_early_read), and a gather
+    # that somehow runs before the alias is published fails closed. Anything
+    # else -- no reader, a table the read does not fit -- maps fresh memory, is
+    # registered here as it always was, and loads through the ordinary route.
     adopted = ple_direct_reader.claim_early_table(shape, dtype)
     if adopted is None:
         buf = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
         raw = torch.frombuffer(buf, dtype=torch.uint8)
-    else:
-        # The early mapping covers the checkpoint extent plus slack for the
-        # table's padding rows, which stay the zeros they were mapped as.
-        buf, raw = adopted
-    registered = False
-    try:
-        err = torch.cuda.cudart().cudaHostRegister(
-            raw.data_ptr(), nbytes, _CUDA_HOST_REGISTER_PORTABLE_MAPPED
+        return (
+            raw.view(dtype).view(shape),
+            _register_pinned_host_table(buf, raw.data_ptr(), nbytes),
+            buf,
         )
-        if int(err) != 0:
-            raise RuntimeError(f"cudaHostRegister failed: {err}")
-        registered = True
-        device_ptr = _pinned_host_device_ptr(raw.data_ptr())
-    except Exception:
-        if registered:
-            # The alias lookup failed on an otherwise successfully registered
-            # table: undo the registration before releasing the mapping, so
-            # the runtime never holds a registration over unmapped pages.
-            unreg = torch.cuda.cudart().cudaHostUnregister(raw.data_ptr())
-            if int(unreg) != 0:
-                logger.warning(
-                    "cudaHostUnregister failed (error %d) while unwinding the "
-                    "PLE host table at %#x after alias resolution failed; the "
-                    "mapping below still closes, so the driver drops the "
-                    "registration with the pages",
-                    int(unreg),
-                    raw.data_ptr(),
-                )
-        if not ple_direct_reader.release_early_table(
-            buf, "PLE host table registration failed"
-        ):
-            buf.close()
-        raise
-    _PINNED_TABLE_BUFFERS.append(buf)
-    return raw.view(dtype).view(shape), device_ptr
+    # The early mapping covers the checkpoint extent plus slack for the
+    # table's padding rows, which stay the zeros they were mapped as.
+    buf, raw = adopted
+    return raw.view(dtype).view(shape), None, buf
 
 
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
@@ -959,7 +1006,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
 
         source_weight = embedding.weight
         try:
-            host_table, device_ptr = _allocate_pinned_table(
+            host_table, device_ptr, host_mapping = _allocate_pinned_table(
                 source_weight.shape, source_weight.dtype
             )
         except Exception as exc:
@@ -970,11 +1017,19 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         cpu_weight = nn.Parameter(host_table, requires_grad=False)
         for name, value in vars(source_weight).items():
             setattr(cpu_weight, name, value)
+        # The mapping the table lives in, kept for as long as the table is: the
+        # process-lifetime registry below also holds it once registered.
+        self._ple_host_mapping = host_mapping
         # nn.Parameter wrapping drops tensor attributes, so bind the device
         # alias of this registration to the Parameter the gathers read
         # (issue #64); qwen4_ple.pinned_gather_ptr consumes it on the fused
-        # path and the pinned gather below keeps its own resolved copy.
+        # path and the pinned gather below keeps its own resolved copy. A table
+        # an early read handed over is the one exception: it is not page-locked
+        # yet, so it carries no alias at all (None, not an address) until
+        # _register_host_table runs -- and if that attempt fails the alias stays
+        # None, which is how both gathers keep failing closed.
         cpu_weight._ple_device_ptr = device_ptr
+        cpu_weight._ple_ptr_pending = device_ptr is None
         self._gather_weight_ptr = device_ptr
         cpu_weight.weight_loader = self.weight_loader
         self.register_parameter("weight", cpu_weight)
@@ -984,6 +1039,39 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
+
+    def _device_ptr(self) -> int:
+        """Device alias this table was registered under (issue #64)."""
+        ptr = self._gather_weight_ptr
+        if ptr is None:
+            raise RuntimeError(
+                "PLE host table gathered before it was page-locked: the table an "
+                "early read handed over is registered in the model's post-load "
+                "hook, and a row read before then would be read from an address "
+                "the device cannot see"
+            )
+        return ptr
+
+    def _register_host_table(self) -> None:
+        """Page-lock a table an early read handed over, and publish its alias.
+
+        A table that was registered at allocation (no early read, or one that did
+        not fit) has nothing pending, so this is a no-op -- which also makes it
+        safe for a loader that calls the model's post-load hook twice. A failed
+        attempt is spent the same way: the address may be unmapped, or still
+        registered to a CUDA that would answer cudaErrorHostMemoryAlreadyRegistered,
+        and there is no alias to gather by either way, so a second post-load does
+        not register it a second time.
+        """
+        weight = self.weight
+        if not getattr(weight, "_ple_ptr_pending", False):
+            return
+        weight._ple_ptr_pending = False
+        device_ptr = _register_pinned_host_table(
+            self._ple_host_mapping, weight.data_ptr(), weight.nbytes, adopted=True
+        )
+        weight._ple_device_ptr = device_ptr
+        self._gather_weight_ptr = device_ptr
 
     def allocate_output(
         self, shape: Tuple[int, ...], device: torch.device
@@ -1018,7 +1106,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         flat_ids = input_ids.reshape(-1).long()
         if flat_ids.numel():
             _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
-                self._gather_weight_ptr,
+                self._device_ptr(),
                 flat_ids,
                 output,
                 embedding_dim=self.embedding_dim,
@@ -2622,6 +2710,21 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         """
         return _PleDirectFiller(self)
 
+    def _register_adopted_ple_tables(self) -> None:
+        """Page-lock the pinned host PLE tables an early read handed over.
+
+        An adopted table became the model's storage while its rows were still
+        being streamed into it, so its registration is taken here: after the
+        completion barrier, and after every write to the rows -- including the
+        ordinary reader refilling what the early read did not place. It runs on
+        the model-device thread from the post-load hook, so the table is locked
+        before graph capture and before the HiCache host pool pins its own
+        buffers, and a launch with no early read (whose table was registered at
+        allocation) does nothing here.
+        """
+        for embedding, _shard_rows in self._ple_direct_tables().values():
+            embedding._register_host_table()
+
     def post_load_weights(self) -> None:
         """Install the final rowwise-FP8 head before draft head sharing."""
         from sglang.srt.model_loader import ple_direct_reader
@@ -2631,6 +2734,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         # anything can gather from it, and before the HiCache host pool registers
         # its own pinned buffers next. No-op when no early read was claimed.
         ple_direct_reader.finish_early_read()
+        # And now that the rows are all in place, the table an early read handed
+        # over gets the registration it waited for (issue #64 alias included).
+        self._register_adopted_ple_tables()
         from sglang.kernels.ops.gemm.sm120_online_fp8 import (
             online_fp8_enabled,
             replace_linear_weight_rowwise_fp8,

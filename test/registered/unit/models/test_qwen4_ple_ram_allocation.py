@@ -362,7 +362,7 @@ def test_pinned_gather_passes_device_alias_on_wsl2(
     emb = layer.ple_embedding.ngram_embedding
     emb.gather(torch.zeros((2,), dtype=torch.long))
 
-    (grid, args, kwargs), = launches.calls
+    ((grid, args, kwargs),) = launches.calls
     assert grid == (2,)
     # Issue #64: the kernel takes the device alias of the registration, not
     # the host address; TP-local indexing and the output contract are intact.
@@ -383,7 +383,7 @@ def test_pinned_gather_keeps_host_address_when_alias_matches(
     emb = layer.ple_embedding.ngram_embedding
     emb.gather(torch.zeros((2,), dtype=torch.long))
 
-    (grid, args, kwargs), = launches.calls
+    ((grid, args, kwargs),) = launches.calls
     # Native Linux (alias == host pointer): byte-identical to pre-#64 passing
     # the registered host address, so the equal-pointer case is preserved.
     assert args[0] == emb.weight.data_ptr() == cudart.calls[0][0]
@@ -417,14 +417,17 @@ def test_fused_gather_uses_the_registered_alias(monkeypatch):
     table._ple_device_ptr = 0x9000  # distinct alias as resolved on WSL2
     contexts = SimpleNamespace(shape=(2, 3), device=host)
     out = SimpleNamespace(
-        shape=(2, 16, 160), device=host, dtype=torch.bfloat16, is_contiguous=lambda: True
+        shape=(2, 16, 160),
+        device=host,
+        dtype=torch.bfloat16,
+        is_contiguous=lambda: True,
     )
 
     qwen4_ple_module.fused_qwen4_ngram_gather(
         contexts, None, None, None, 1, table, 0, 64, out
     )
 
-    (grid, args, kwargs), = launches.calls
+    ((grid, args, kwargs),) = launches.calls
     assert grid == (32,)
     # The fused gather's weight pointer slot is the alias, not the host address.
     assert args[4] == 0x9000 != table.data_ptr()
@@ -437,6 +440,35 @@ def test_pinned_gather_ptr_falls_back_to_uva_data_ptr():
 
     plain = torch.zeros((4, 8), dtype=torch.bfloat16)
     assert pinned_gather_ptr(plain) == plain.data_ptr()
+
+
+def test_unregister_failure_keeps_the_registered_mapping(
+    tracking_mmap, single_rank, monkeypatch
+):
+    # A registration CUDA could not undo keeps its pages: the driver is not asked
+    # to drop a registration when the mapping goes, so the table's owner becomes
+    # the process-lifetime registry rather than the tensor about to be discarded.
+    events = []
+
+    class StubbornCudart(RecordingCudart):
+        def cudaHostUnregister(self, ptr):
+            events.append(("unregister", int(ptr)))
+            return 17
+
+    def no_alias(ptr):
+        raise RuntimeError("no device alias")
+
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: StubbornCudart())
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setattr(qwen4_exp_module, "_pinned_host_device_ptr", no_alias)
+    del qwen4_exp_module._PINNED_TABLE_BUFFERS[:]
+
+    with pytest.raises(RuntimeError, match="unable to page-lock"):
+        _build_layer(_config())
+
+    assert [event[0] for event in events] == ["unregister"]
+    assert not tracking_mmap[0].closed, "registered pages were not unmapped"
+    assert qwen4_exp_module._PINNED_TABLE_BUFFERS == [tracking_mmap[0]]
 
 
 def test_alias_failure_after_registration_unregisters_before_close(
