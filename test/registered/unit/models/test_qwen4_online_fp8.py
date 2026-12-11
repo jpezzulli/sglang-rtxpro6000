@@ -1,13 +1,14 @@
 from types import SimpleNamespace
 
 import torch
+from torch import nn
+
 from sglang.kernels.ops.gemm.sm120_online_fp8 import (
     configure_online_fp8,
     rowwise_scale_of,
 )
 from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 from sglang.test.ci.ci_register import register_cpu_ci
-from torch import nn
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 

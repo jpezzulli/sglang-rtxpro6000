@@ -27,8 +27,8 @@ Disk throughput and restore timing are measured against this same code on the
 candidate box; nothing here claims a boot time.
 """
 
-import json
 import hashlib
+import json
 from types import SimpleNamespace
 
 import numpy as np

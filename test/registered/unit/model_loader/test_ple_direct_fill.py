@@ -115,9 +115,7 @@ def _model_tree(rows, dim, num_sync_shards, table):
     """A Qwen4Exp root carrying one ple.ple_embedding.ngram_embedding chain,
     built through normal module registration so _ple_direct_tables sees the
     real named_modules() paths (no injected cache)."""
-    root = Qwen4ExpForConditionalGeneration.__new__(
-        Qwen4ExpForConditionalGeneration
-    )
+    root = Qwen4ExpForConditionalGeneration.__new__(Qwen4ExpForConditionalGeneration)
     nn.Module.__init__(root)
     # Orca-shaped: quantization is declared on the outer (HF) config only;
     # the filler must not need anything injected on the model's text config.
@@ -225,8 +223,7 @@ class TestPleDirectReader(CustomTestCase):
             key
             for key, entry in header.items()
             if key != "__metadata__"
-            and (data_start + entry["data_offsets"][0])
-            % ple_direct_reader._ALIGNMENT
+            and (data_start + entry["data_offsets"][0]) % ple_direct_reader._ALIGNMENT
         ]
         self.assertEqual(sorted(unaligned), sorted(keys))  # all unaligned here
         table, place, placed = self._table_and_place(keys)
@@ -322,9 +319,7 @@ class TestPleDirectReader(CustomTestCase):
         path = _write_shard(
             self._dir, "big.safetensors", {_shard_key(CKPT_PREFIX, 0): big}
         )
-        table = torch.zeros(300_000, 40, dtype=torch.uint8).view(
-            torch.float8_e4m3fn
-        )
+        table = torch.zeros(300_000, 40, dtype=torch.uint8).view(torch.float8_e4m3fn)
         real_preadv = os.preadv
 
         def thirded_preadv(fd, buffers, offset):
@@ -358,16 +353,12 @@ class TestPleDirectReader(CustomTestCase):
         table, place, _ = self._table_and_place(keys)
         plan = ple_direct_reader.plan_direct_fill(path, place)
         self.assertIsNotNone(plan)
-        with mock.patch(
-            "os.path.getsize", side_effect=OSError(errno.ENOENT, "gone")
-        ):
+        with mock.patch("os.path.getsize", side_effect=OSError(errno.ENOENT, "gone")):
             # A selected direct load that cannot even be set up fails with
             # the file named; it does not fall back.
             with self.assertRaisesRegex(OSError, path):
                 ple_direct_reader.direct_fill(path, plan)
-        with mock.patch(
-            "mmap.mmap", side_effect=OSError(errno.ENOMEM, "no bounce")
-        ):
+        with mock.patch("mmap.mmap", side_effect=OSError(errno.ENOMEM, "no bounce")):
             with self.assertRaisesRegex(OSError, path):
                 ple_direct_reader.direct_fill(path, plan)
         # None of the failures wrote through the error path.
@@ -401,6 +392,7 @@ class TestPleDirectReader(CustomTestCase):
         # No views are yielded and no buffered retry is attempted: the second
         # tensor's rows are still the untouched zeros.
         self.assertEqual(int(table[4096:].view(torch.uint8).sum()), 0)
+
 
 class TestPleRowPlacement(CustomTestCase):
     """Placement canonicalizes checkpoint names exactly like load_weights."""
@@ -585,7 +577,9 @@ class TestLoaderDispatch(CustomTestCase):
         )
         patches = [
             mock.patch.dict(os.environ, {"SGLANG_PLE_DIRECT_FILL": env}),
-            mock.patch.object(loader_module, "safetensors_weights_iterator", cpu_spy(SERIAL)),
+            mock.patch.object(
+                loader_module, "safetensors_weights_iterator", cpu_spy(SERIAL)
+            ),
             mock.patch.object(
                 loader_module,
                 "buffered_multi_thread_safetensors_weights_iterator",
@@ -633,9 +627,7 @@ class TestLoaderDispatch(CustomTestCase):
         got = weights[key]
         self.assertEqual(got.data_ptr(), self.table.data_ptr())
         expected = safetensors.torch.load_file(self.pure)[key]
-        self.assertTrue(
-            torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
-        )
+        self.assertTrue(torch.equal(got.view(torch.uint8), expected.view(torch.uint8)))
         self.assertIn(f"{CKPT_PREFIX}.ngram_embedding.weight_scale", weights)
 
     def test_startup_paths_carry_the_filler_and_generic_sources_do_not(self):
@@ -645,7 +637,9 @@ class TestLoaderDispatch(CustomTestCase):
                 "sglang.srt.configs.load_config", fromlist=["LoadConfig"]
             ).LoadConfig(load_format="fastsafetensors")
         )
-        source = DefaultModelLoader.Source.init_new(self._model_config(self.folder), root)
+        source = DefaultModelLoader.Source.init_new(
+            self._model_config(self.folder), root
+        )
         self.assertIsNone(source.ple_direct_fill)  # the reload contract
         attached = loader._attach_ple_direct_fill(source, root)
         self.assertIs(attached.ple_direct_fill, source.ple_direct_fill)
@@ -694,9 +688,7 @@ class TestLoaderDispatch(CustomTestCase):
         )
         try:
             with mock.patch("os.preadv", side_effect=flaky_preadv):
-                with self.assertRaisesRegex(
-                    OSError, re.escape(self.pure)
-                ):
+                with self.assertRaisesRegex(OSError, re.escape(self.pure)):
                     for _ in iterator:
                         pass
         finally:
@@ -763,9 +755,7 @@ class TestLoaderDispatch(CustomTestCase):
         # B is the last writer of the shared rows.
         expected = safetensors.torch.load_file(b)[key]
         self.assertTrue(
-            torch.equal(
-                self.table[4:8].view(torch.uint8), expected.view(torch.uint8)
-            )
+            torch.equal(self.table[4:8].view(torch.uint8), expected.view(torch.uint8))
         )
 
 
