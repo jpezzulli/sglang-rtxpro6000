@@ -497,7 +497,7 @@ levels. The model card's own numbers were taken against the official FP8 target
 on one GB300 at block 4, so they still say nothing about this NVFP4, SM120,
 six-request stack — read your resolved token pool and request admission in the
 startup output on your first boot. TP1 is the qualified default. The TP2 defaults
-come from community runs of `v3.2.0-tp2-test`. Two-GPU qualification of 3.2.1
+come from community runs of `v3.2.0-tp2-test`. Two-GPU qualification of 3.2.2
 remains open.
 
 ## CPU, model-GPU, or secondary-GPU media preprocessing

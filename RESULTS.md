@@ -1,11 +1,34 @@
 # Qwen3.8 SGLang benchmarks on one RTX PRO 6000
 
-The December 3 measurements below cover the maintained Qwen3.8 Flash-Next NVFP4 model with its native NEXTN head on one NVIDIA RTX PRO 6000 Blackwell 96 GB GPU (SM120). Earlier campaigns retain their original profiles, settings and methods.
+The measurements below are dated: each section names the source, model and settings of its own run, and the newest one covers the maintained Qwen3.8 Flash-Next NVFP4 model with its native NEXTN head on one NVIDIA RTX PRO 6000 Blackwell 96 GB GPU (SM120). Earlier campaigns retain their original profiles, settings and methods.
 
 **Looking for other users' experience?** [Community results](COMMUNITY-RESULTS.md)
 keeps credited external field reports separate from our measurements, including
 week-long agentic use, Max-Q, both model profiles and multi-GPU deployments.
 The older H3PO raw table remains at its existing link.
+
+## Penny Royal 3.2.2
+
+The December 11 native qualification used source `0e1ce6eadcf`, one RTX PRO 6000, Flash-Next ModelOpt NVFP4 with native NEXTN/FR-Spec and **packed expert scales**, the `adaptive` width policy at xhigh, six request slots and 36 Mamba slots, and the 37 GB HiCache budget used for everyday serving. The shared GPU KV pool held **1,335,936 tokens**. This was focused testing of the changed startup path: cold prefill, long-context retrieval, cache restore, dependent tool calls and vision were re-run, and the full reasoning and throughput campaigns were not.
+
+| Concurrent requests | Native mean tok/s | Sampled peak tok/s | Complete intervals |
+|---|---:|---:|---:|
+| 1 | 206.53 | 279.30 | 157 eligible |
+| 6, full-batch aggregate | 652.89 | 759.88 | 146 with all six generating |
+
+| Cold prompt | Scheduler prefill tok/s | Client time to first token | Result |
+|---|---:|---:|---|
+| 63,906 tokens, after kernel warmup | 14.35K | 5.16 s | `READY` |
+| 489,921 tokens | 12.84K | 42.94 s | 3/3 needle answers |
+
+A fresh process restored **31,936 of 31,940 KV tokens** from NIXL FILE together with the Mamba state, and all three needle answers in the prompt came back. The dependent tool-call and vision checks passed.
+
+- **Start-up.** Two warm boots of the accepted source were answering the LAN readiness check in **2:47.6** and **2:13.8**, with the packed-scale and bulk-plan caches populated on the qualification host: 48 packed expert-scale entries occupying **3.88 GiB** and one **16 MiB** scatter plan. No cold boot of the accepted source was timed, and the **4:43.7** cold figure belongs to the predecessor revision `aeeaae6c1ad`, so this release publishes no cold-start number.
+- **Packed gate/up tile at 4,096 rows.** The paired warm-kernel, cold-prefix runs recorded with the accepted kernel source on December 10 are listed as the 32-row baseline and then the 64-row selection: **4.686 s → 4.888 s** over a 63,906-token scheduler prefill and **44.462 s → 40.261 s** over a 489,921-token one. The long prefill gains **4.2 s** and the short one gives up **0.2 s**, so the tile is scoped to that dispatch rather than made a general policy. The 64-row output matched the qualified 32-row bytes bit for bit on balanced and skewed frozen routing with actual scales.
+- **Comparison to 3.2.1.** The December 8 packed-scale run at `97cfa361d02` reported 210.05 / 381.27 at one request and 660.46 / 771.26 across six at a 32 GB host cache. The two launches differ in host cache size, source and start path, so that pairing is an observation and not a matched before-and-after.
+- **Topology.** Combined 3.2.2 testing covered TP1 on hardware and TP2 launcher configuration on CPU. The two-card GPU reports remain those of the preceding test image. [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+
+[Release record](release-3.2.2.json) · [Draft release notes](RELEASE_NOTES_3.2.2.md)
 
 ## Penny Royal 3.2.1
 
