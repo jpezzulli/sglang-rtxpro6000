@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -33,6 +33,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
     cast,
@@ -122,6 +123,7 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_add_mtp_safetensors,
     multi_thread_pt_weights_iterator,
     np_cache_weights_iterator,
+    partition_files_by_hinted_keys,
     partition_safetensors_files_by_key_hints,
     pt_weights_iterator,
     safetensors_weights_iterator,
@@ -408,6 +410,10 @@ class DefaultModelLoader(BaseModelLoader):
         hf_folder: str
         weight_files: Tuple[str, ...]
         use_safetensors: bool
+        keys_by_file: Optional[Dict[str, Tuple[str, ...]]] = None
+        """Per-shard key selection, from the safetensors headers. Set by the bulk
+        expert loader to keep the keys it placed out of the ordinary read; None
+        means the stock read-everything behaviour."""
 
     counter_before_loading_weights: float = 0.0
     counter_after_loading_weights: float = 0.0
@@ -578,6 +584,7 @@ class DefaultModelLoader(BaseModelLoader):
         prefetch: bool = False,
         prefetch_num_threads: int = 0,
         drop_cache_after_load: bool = False,
+        keys_by_file: Optional[Dict[str, Sequence[str]]] = None,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """The ordinary CPU reader for these files, with the usual settings.
 
@@ -595,6 +602,7 @@ class DefaultModelLoader(BaseModelLoader):
                 prefetch=prefetch,
                 prefetch_num_threads=prefetch_num_threads,
                 drop_cache_after_load=drop_cache_after_load,
+                keys_by_file=keys_by_file,
             )
         return safetensors_weights_iterator(
             hf_weights_files,
@@ -602,6 +610,7 @@ class DefaultModelLoader(BaseModelLoader):
             prefetch=prefetch,
             prefetch_num_threads=prefetch_num_threads,
             drop_cache_after_load=drop_cache_after_load,
+            keys_by_file=keys_by_file,
         )
 
     def _host_ram_weights_iterator(
@@ -650,20 +659,31 @@ class DefaultModelLoader(BaseModelLoader):
             return
         direct_files = 0
         direct_keys = 0
+        skipped_keys = 0
         buffered_run: List[str] = []
         for path in hf_weights_files:
             if filler.classify(path):
                 if buffered_run:
-                    yield from self._cpu_weights_iterator(
-                        buffered_run, **cpu_kwargs
-                    )
+                    yield from self._cpu_weights_iterator(buffered_run, **cpu_kwargs)
                     buffered_run = []
                 entries = filler.fill(path)
                 if entries is not None:
-                    direct_files += 1
-                    direct_keys += len(entries)
-                    yield from entries
-                    continue
+                    keys_by_file = cpu_kwargs.get("keys_by_file")
+                    if keys_by_file is not None:
+                        wanted = keys_by_file.get(path)
+                        if wanted is not None:
+                            # A key the plan placed itself is not this stream's to
+                            # deliver, filler included: the mixed-shard fallback of
+                            # the early PLE read could otherwise hand the model a
+                            # second copy of a row the bulk path already wrote.
+                            kept = [entry for entry in entries if entry[0] in wanted]
+                            skipped_keys += len(entries) - len(kept)
+                            entries = kept
+                    if entries:
+                        direct_files += 1
+                        direct_keys += len(entries)
+                        yield from entries
+                        continue
             buffered_run.append(path)
         if buffered_run:
             yield from self._cpu_weights_iterator(buffered_run, **cpu_kwargs)
@@ -675,6 +695,182 @@ class DefaultModelLoader(BaseModelLoader):
                 direct_keys,
                 len(hf_weights_files) - direct_files,
             )
+        if skipped_keys:
+            logger.info(
+                "PLE direct fill left %d key(s) out of the stream: another reader "
+                "owns them (a bulk expert plan, or the early PLE read)",
+                skipped_keys,
+            )
+
+    def _resolve_source(self, source: Source) -> ResolvedSource:
+        """Stock shard selection for one weight source, index and MTP filters included.
+
+        Shared by the ordinary iterator and by bulk planning so both see the same
+        eligible files in the same order.
+        """
+        hf_folder, weight_files, use_safetensors = self._prepare_weights(
+            source.model_or_path, source.revision, source.fall_back_to_pt
+        )
+        if use_safetensors and source.model_config is not None:
+            weight_files = maybe_add_mtp_safetensors(
+                weight_files,
+                hf_folder,
+                "model.safetensors.index.json",
+                source.model_config.hf_config,
+            )
+        if use_safetensors and getattr(source, "load_key_hints", None):
+            weight_files = filter_safetensors_files_by_key_hints(
+                weight_files,
+                source.load_key_hints,
+            )
+        return DefaultModelLoader.ResolvedSource(
+            source=source,
+            hf_folder=hf_folder,
+            weight_files=tuple(weight_files),
+            use_safetensors=use_safetensors,
+        )
+
+    def _prepare_bulk_load(
+        self, model_config: ModelConfig, model: nn.Module, target_device: torch.device
+    ) -> Tuple[Optional[object], Optional[ResolvedSource]]:
+        """Plan bulk expert placement, or log why it cannot be used.
+
+        The front door is deliberately narrow: a serialized ModelOpt NVFP4 target
+        read from a local safetensors checkpoint on CUDA, with no secondary or
+        draft source. ``--load-format fastsafetensors``, the format the qualified
+        launcher actually passes, is accepted at TP1 only, and only for this
+        target: a bulk-filtered stream cannot go through FastSafetensors (that
+        reader takes whole shards), so the residue is read selectively by key
+        instead (see ``_get_weights_iterator`` below) and the draft keeps
+        its three-shard FastSafetensors route untouched. Topology and layout
+        support is the planner's decision, and it refuses (with a reason in the
+        log) before writing anything, so the ordinary loader path stays available
+        in every unsupported case.
+        """
+        from sglang.srt.model_loader import moe_bulk_loader
+
+        if not envs.SGLANG_MOE_BULK_LOAD.get():
+            # Opt in, so the everyday path is unchanged until somebody asks for
+            # this one; a disabled feature has no business in the loading log.
+            return None, None
+        if (
+            self.load_weights_and_postprocess
+            is not DefaultModelLoader.load_weights_and_postprocess
+        ):
+            # A subclass that replaced the sink also replaced the place the
+            # bulk context wraps; its own stream logic owns the load.
+            moe_bulk_loader.log_bulk_refusal(
+                "this loader subclass drives load_weights_and_postprocess itself"
+            )
+            return None, None
+        if getattr(model, "load_key_hints", None) or getattr(
+            model, "secondary_weights", ()
+        ):
+            moe_bulk_loader.log_bulk_refusal(
+                "consumer reads a key-hinted subset or has secondary weights"
+            )
+            return None, None
+        if (
+            not hasattr(model, "_bulk_expert_weight_router")
+            or hasattr(model, "accepts_mtp_checkpoint_weight")
+            or self.load_config.draft_model_idx is not None
+            or self.load_config.load_format
+            not in (
+                LoadFormat.AUTO,
+                LoadFormat.SAFETENSORS,
+                LoadFormat.FASTSAFETENSORS,
+            )
+            or not os.path.isdir(model_config.model_path)
+            or target_device.type not in ("cuda", "cpu")
+        ):
+            # The draft model is refused by name and by index: its checkpoint is
+            # read by its own loader instance, on its own format, and the
+            # three-shard NEXTN draft keeps FastSafetensors exactly as it ships.
+            moe_bulk_loader.log_bulk_refusal(
+                "unsupported model, load format, checkpoint path or device"
+            )
+            return None, None
+        if (
+            self.load_config.load_format is LoadFormat.FASTSAFETENSORS
+            and get_parallel().tp_size != 1
+        ):
+            # The qualified launcher passes --load-format fastsafetensors, so
+            # this is the format the target actually loads with. Above TP1 the
+            # run order and the collectives around it are the shipped behaviour,
+            # and this plan has no business changing them: decline, and the whole
+            # checkpoint stays on FastSafetensors.
+            moe_bulk_loader.log_bulk_refusal(
+                "FastSafetensors bulk placement is qualified for the TP1 target"
+            )
+            return None, None
+        quant_config = getattr(model, "quant_config", None)
+        if (
+            quant_config is None
+            or quant_config.get_name() != "modelopt_fp4"
+            or not quant_config.is_checkpoint_nvfp4_serialized
+        ):
+            moe_bulk_loader.log_bulk_refusal(
+                "model quantization is not serialized ModelOpt NVFP4"
+            )
+            return None, None
+        if get_model().weight_loader_disable_mmap:
+            moe_bulk_loader.log_bulk_refusal(
+                "filtered safetensors reads need the mmap-backed iterator"
+            )
+            return None, None
+
+        resolved = self._resolve_source(self.Source.init_new(model_config, model))
+        # The bulk source is the primary source of this load, so it carries the
+        # direct filler like the ordinary one does: a shard whose residue is all
+        # PLE rows can still be filled in place, and a mixed shard classifies
+        # itself to the selective CPU reader.
+        self._attach_ple_direct_fill(resolved.source, model)
+        if not resolved.use_safetensors:
+            moe_bulk_loader.log_bulk_refusal("checkpoint is not safetensors")
+            return None, None
+        if target_device.type == "cuda" and target_device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        else:
+            device = target_device
+        try:
+            plan = moe_bulk_loader.make_bulk_plan(
+                model,
+                resolved.weight_files,
+                device,
+                # The residue of a FastSafetensors load is enumerated by that
+                # reader, which returns tensors in the order the file stores them;
+                # the CPU iterators sort the names. Two colliding expert scalars
+                # are resolved by the key that arrives last, so the plan has to be
+                # built on the order of the reader that will serve this checkpoint.
+                key_order=(
+                    "data_offset"
+                    if self.load_config.load_format is LoadFormat.FASTSAFETENSORS
+                    else "sorted"
+                ),
+            )
+        except moe_bulk_loader.BulkRefused as error:
+            moe_bulk_loader.log_bulk_refusal(str(error))
+            return None, None
+        # A shard whose every key belongs to the plan is never opened again, and
+        # the ordinary read takes only the keys the plan left behind.
+        resolved = dataclasses.replace(
+            resolved,
+            weight_files=tuple(
+                path for path in resolved.weight_files if plan.keys_by_file[path]
+            ),
+            keys_by_file=plan.keys_by_file,
+        )
+        logger.info(
+            "MoE bulk load planned: %s; %d of %d shards still need the ordinary "
+            "loader, MoE TP%d rank %d, checkpoint keys in %s order",
+            plan.describe(),
+            len(resolved.weight_files),
+            len(plan.shards),
+            plan.tp_size,
+            plan.tp_rank,
+            plan.shards[0].key_order,
+        )
+        return moe_bulk_loader.BulkLoader(plan, device), resolved
 
     def _get_weights_iterator(
         self,
@@ -688,25 +884,11 @@ class DefaultModelLoader(BaseModelLoader):
         extra_config = self.load_config.model_loader_extra_config
         use_multithread = extra_config.get("enable_multithread_load", True)
         if resolved_source is None:
-            hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
-                source.model_or_path, source.revision, source.fall_back_to_pt
-            )
-            if use_safetensors and source.model_config is not None:
-                hf_weights_files = maybe_add_mtp_safetensors(
-                    hf_weights_files,
-                    hf_folder,
-                    "model.safetensors.index.json",
-                    source.model_config.hf_config,
-                )
-            if use_safetensors and getattr(source, "load_key_hints", None):
-                hf_weights_files = filter_safetensors_files_by_key_hints(
-                    hf_weights_files,
-                    source.load_key_hints,
-                )
-        else:
-            hf_folder = resolved_source.hf_folder
-            hf_weights_files = list(resolved_source.weight_files)
-            use_safetensors = resolved_source.use_safetensors
+            resolved_source = self._resolve_source(source)
+        hf_folder = resolved_source.hf_folder
+        hf_weights_files = list(resolved_source.weight_files)
+        use_safetensors = resolved_source.use_safetensors
+        keys_by_file = resolved_source.keys_by_file
 
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
@@ -721,7 +903,12 @@ class DefaultModelLoader(BaseModelLoader):
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
             configured_prefetch = get_model().weight_loader_prefetch_checkpoints
             start_iterator_prefetch = (
-                configured_prefetch and not startup_prefetch_started
+                configured_prefetch
+                and not startup_prefetch_started
+                # A bulk-filtered stream reads a fraction of each shard; staging
+                # whole shards into the page cache would compete with the bulk
+                # path's own direct reads for no benefit.
+                and keys_by_file is None
             )
             concurrent_prefetch_active = (
                 startup_prefetch_active or start_iterator_prefetch
@@ -759,7 +946,64 @@ class DefaultModelLoader(BaseModelLoader):
                 )
                 use_multithread = False
 
-            if self.load_config.load_format == LoadFormat.FASTSAFETENSORS:
+            staged_on_fastsafetensors = (
+                self.load_config.load_format == LoadFormat.FASTSAFETENSORS
+            )
+            if staged_on_fastsafetensors and keys_by_file is not None:
+                # A bulk plan owns the expert keys, and FastSafetensors has no key
+                # filter: handing it a filtered shard would either read back the
+                # bytes the plan already placed or lose the keys it left. So this
+                # stream keeps the same two readers the unfiltered one picks
+                # between, per run, and neither of them gets a shard whole.
+                # Host-RAM runs - told apart by the key lists the plan already
+                # holds, with no second header scan - still go to the host entry
+                # point, so the PLE direct fill stays available and the early PLE
+                # handoff has one place to sit. Every other run takes the CPU
+                # reader key by key, so an ordinary shard is never queued behind a
+                # filler that is only going to decline it; the file order, and with
+                # it the order the model applies keys in, is the canonical sorted
+                # one the unfiltered route uses.
+                host_ram_hints = getattr(source, "host_ram_key_hints", None)
+                runs = (
+                    partition_files_by_hinted_keys(
+                        sorted(hf_weights_files), keys_by_file, host_ram_hints
+                    )
+                    if host_ram_hints
+                    else [(False, hf_weights_files)]
+                )
+                hosts = sum(len(paths) for holds, paths in runs if holds)
+                logger.info(
+                    "Bulk-filtered weight stream: %d key(s) in %d shard(s) read "
+                    "selectively (%d host-RAM shard(s)); FastSafetensors is not "
+                    "used for this source",
+                    sum(len(keys) for keys in keys_by_file.values()),
+                    len(hf_weights_files),
+                    hosts,
+                )
+                weights_iterator = chain.from_iterable(
+                    (
+                        self._host_ram_weights_iterator(
+                            paths,
+                            source,
+                            use_multithread=use_multithread,
+                            disable_mmap=weight_loader_disable_mmap,
+                            prefetch_num_threads=prefetch_num_threads,
+                            drop_cache_after_load=weight_loader_drop_cache_after_load,
+                            keys_by_file=keys_by_file,
+                        )
+                        if holds
+                        else self._cpu_weights_iterator(
+                            paths,
+                            use_multithread=use_multithread,
+                            disable_mmap=weight_loader_disable_mmap,
+                            prefetch_num_threads=prefetch_num_threads,
+                            drop_cache_after_load=weight_loader_drop_cache_after_load,
+                            keys_by_file=keys_by_file,
+                        )
+                    )
+                    for holds, paths in runs
+                )
+            elif staged_on_fastsafetensors:
                 enable_gds = extra_config.get("enable_gds", True)
                 # Weights a model keeps in host RAM (the offloaded Flash-Next
                 # PLE n-gram table) must not be staged on the GPU first: the
@@ -815,6 +1059,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    keys_by_file=keys_by_file,
                 )
 
         else:
@@ -879,7 +1124,17 @@ class DefaultModelLoader(BaseModelLoader):
         self,
         model_config: ModelConfig,
         model: nn.Module,
+        bulk_source: Optional[ResolvedSource] = None,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
+
+        if bulk_source is not None:
+            # The plan replaced the primary source: it owns the expert keys, so
+            # this stream carries everything else. Secondary sources are refused
+            # for bulk loading, so nothing else is expected here.
+            yield from self._get_weights_iterator(
+                bulk_source.source, resolved_source=bulk_source
+            )
+            return
 
         primary_weights = self._attach_ple_direct_fill(
             DefaultModelLoader.Source.init_new(model_config, model), model
@@ -909,33 +1164,7 @@ class DefaultModelLoader(BaseModelLoader):
             )
         )
 
-        resolved_sources = []
-        for source in sources:
-            hf_folder, weight_files, use_safetensors = self._prepare_weights(
-                source.model_or_path,
-                source.revision,
-                source.fall_back_to_pt,
-            )
-            if use_safetensors and source.model_config is not None:
-                weight_files = maybe_add_mtp_safetensors(
-                    weight_files,
-                    hf_folder,
-                    "model.safetensors.index.json",
-                    source.model_config.hf_config,
-                )
-            if use_safetensors and getattr(source, "load_key_hints", None):
-                weight_files = filter_safetensors_files_by_key_hints(
-                    weight_files,
-                    source.load_key_hints,
-                )
-            resolved_sources.append(
-                DefaultModelLoader.ResolvedSource(
-                    source=source,
-                    hf_folder=hf_folder,
-                    weight_files=tuple(weight_files),
-                    use_safetensors=use_safetensors,
-                )
-            )
+        resolved_sources = [self._resolve_source(source) for source in sources]
         return tuple(resolved_sources)
 
     @staticmethod
@@ -1019,6 +1248,15 @@ class DefaultModelLoader(BaseModelLoader):
         startup_prefetch_active: bool,
     ) -> None:
         """Load real checkpoint values into a capture-ready model."""
+        if envs.SGLANG_MOE_BULK_LOAD.get():
+            from sglang.srt.model_loader import moe_bulk_loader
+
+            # Overlap stages whole shards into the page cache first, and the bulk
+            # path reads around that cache; combining them double-reads the
+            # checkpoint, so the overlap path stays on the stock loader.
+            moe_bulk_loader.log_bulk_refusal(
+                "startup overlap prefetches full checkpoint shards"
+            )
 
         def weights_iterator():
             for resolved_source in resolved_sources:
@@ -1145,15 +1383,34 @@ class DefaultModelLoader(BaseModelLoader):
                     quant_config,
                 )
 
-            self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
+            bulk_loader, bulk_source = (
+                self._prepare_bulk_load(model_config, model, target_device)
+                if envs.SGLANG_MOE_BULK_LOAD.get()
+                else (None, None)
             )
+            if bulk_loader is None:
+                # No plan: call the stock sink with the stock signature, so a
+                # subclass that overrides load_weights_and_postprocess (the RL
+                # loader does) never sees a keyword it does not know, whether
+                # the feature is off or merely declined.
+                self.load_weights_and_postprocess(
+                    model,
+                    self._get_all_weights(model_config, model),
+                    target_device,
+                )
+            else:
+                self.load_weights_and_postprocess(
+                    model,
+                    self._get_all_weights(model_config, model, bulk_source=bulk_source),
+                    target_device,
+                    bulk_loader=bulk_loader,
+                )
 
         self.counter_after_loading_weights = time.perf_counter()
         return model.eval()
 
     @staticmethod
-    def load_weights_and_postprocess(model, weights, target_device):
+    def load_weights_and_postprocess(model, weights, target_device, bulk_loader=None):
         # Used in tests to verify memory savings when using online quantization.
         if is_cuda_alike():
             peak_memory = torch.cuda.max_memory_allocated()
@@ -1182,22 +1439,27 @@ class DefaultModelLoader(BaseModelLoader):
                 for name, loaded_weight in weights
             )
 
-        if is_nvfp4_online or is_modelopt_fp4_online:
-            # Scope exact FP4 quantization math to load-time conversion only;
-            # restore the original environment before serving starts.
-            with temp_set_env(
-                FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH="1",
-                FLASHINFER_NVFP4_4OVER6="1",
-                FLASHINFER_NVFP4_4OVER6_E4M3_USE_256="0",
-                FLASHINFER_NVFP4_4OVER6_ERR_MODE="MSE",
-                FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH="1",
-            ):
+        # The bulk plan places the expert bytes on its own threads while the
+        # model's load_weights consumes everything else. Leaving the context
+        # joins the reader, and a failed placement raises instead of serving a
+        # partially initialized expert table.
+        with bulk_loader.load() if bulk_loader is not None else nullcontext():
+            if is_nvfp4_online or is_modelopt_fp4_online:
+                # Scope exact FP4 quantization math to load-time conversion only;
+                # restore the original environment before serving starts.
+                with temp_set_env(
+                    FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH="1",
+                    FLASHINFER_NVFP4_4OVER6="1",
+                    FLASHINFER_NVFP4_4OVER6_E4M3_USE_256="0",
+                    FLASHINFER_NVFP4_4OVER6_ERR_MODE="MSE",
+                    FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH="1",
+                ):
+                    model.load_weights(weights)
+                if target_device.type == "cuda":
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+            else:
                 model.load_weights(weights)
-            if target_device.type == "cuda":
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-        else:
-            model.load_weights(weights)
 
         # Used in tests to verify memory savings when using online quantization.
         if is_cuda_alike():

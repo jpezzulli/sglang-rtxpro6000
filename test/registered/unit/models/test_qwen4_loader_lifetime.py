@@ -69,6 +69,18 @@ class Model:
         pass
 
 
+# load_weights reads its routing tables through these, so extracting the loader
+# body means extracting the tables too: the point of the AST trick is to run the
+# shipped method, not a paraphrase of it.
+_METHODS = (
+    "load_weights",
+    "_stacked_weight_mapping",
+    "_expert_weight_mappings",
+    "_normalize_load_weight_name",
+    "_is_fused_expert_checkpoint_weight",
+)
+
+
 def real_loader():
     source = (
         Path(__file__).resolve().parents[4] / "python/sglang/srt/models/qwen4_exp.py"
@@ -95,10 +107,18 @@ def real_loader():
         "Qwen3_5GatedDeltaNet": OtherModule,
         "logger": logging.getLogger("qwen4-loader-lifetime-test"),
     }
+    body = [
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name in _METHODS
+    ]
+    assert len(body) == len(_METHODS), "the loader body lost a routing helper"
     exec(  # noqa: S102 -- execute only the repository's method under test
-        compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"),
+        compile(ast.Module(body=body, type_ignores=[]), str(source), "exec"),
         namespace,
     )
+    for name in _METHODS[1:]:
+        setattr(Model, name, namespace[name])
     return namespace["load_weights"]
 
 
