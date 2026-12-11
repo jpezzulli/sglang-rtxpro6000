@@ -131,6 +131,7 @@ from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
 from sglang.srt.model_loader.boot_fast_utils import should_use_page_cache_reads
+from sglang.srt.model_loader.weight_utils import _holds_key_hints
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -511,6 +512,19 @@ class Destination:
         # A column window of every row: strided source, plain destination rows.
         # The source stride is the checkpoint row width, not the destination's:
         # for a w2 slice the two only coincide at MoE TP1.
+        if self.shard_dim and not self.padded and taken < self.window:
+            # A per-rank slice narrower than an unpadded destination keeps the
+            # full destination stride in the ordinary _load_w2: it copies into
+            # narrow(shard_dim, 0, width) of the row and leaves the columns past
+            # this rank's slice exactly as it found them. A region sized to the
+            # payload would stride the next row into that gap and silently pack
+            # the weights; padding is the only gap this plan resets, so decline
+            # the geometry (weight and block scale alike) before execution and
+            # let the ordinary loader copy it.
+            raise BulkRefused(
+                f"{self.name}: checkpoint slice is narrower than the destination "
+                "and the destination is not padded"
+            )
         rows = shape[0]
         source_stride = shape[1] * self.unit
         payload = taken * self.unit
@@ -883,6 +897,7 @@ def make_bulk_plan(
     target_device: torch.device,
     *,
     key_order: str = "sorted",
+    host_ram_hints: Sequence[str] = (),
 ) -> BulkPlan:
     """Plan this rank's bulk placement, or raise :class:`BulkRefused`.
 
@@ -893,6 +908,18 @@ def make_bulk_plan(
     it belongs to the reader that will serve the checkpoint - the CPU iterators
     sort names, FastSafetensors returns tensors as the file stores them.
 
+    ``host_ram_hints`` is the caller's ``host_ram_key_hints`` for a
+    ``key_order == "data_offset"`` load, empty otherwise: the substrings by which
+    the ordinary FastSafetensors dispatch classifies a shard to the host entry
+    (see ``partition_safetensors_files_by_key_hints``), where the CPU reader
+    visits sorted names and an adopted early read hands back its residual in the
+    header's own order - neither of them file order. A shard carrying one of
+    these hints and expert keys would have its colliding gate/up input-scale
+    pair decided by the wrong order, so the header pass refuses it before
+    claiming anything; shards the hints never touch stay eligible. The hints
+    join the cache identity: a hit for identical hints was certified by that
+    same pass, so it re-enumerates no headers.
+
     The header pass and the geometry derivation are the expensive half, and they
     repeat identically on every boot of the same checkpoint, so the plan can be
     kept in the cache directory (see ``_save_plan``). A cache hit is honoured only
@@ -901,6 +928,8 @@ def make_bulk_plan(
     """
     if key_order not in KEY_ORDERS:
         raise BulkRefused(f"unknown checkpoint key order {key_order}")
+    # Only FastSafetensors routes hinted shards through the separate host reader.
+    host_ram = tuple(host_ram_hints) if key_order == "data_offset" else ()
     threads = envs.SGLANG_MOE_BULK_LOAD_THREADS.get()
     block = envs.SGLANG_MOE_BULK_LOAD_BLOCK_MB.get() * MIB
     budget = envs.SGLANG_MOE_BULK_LOAD_BUFFER_MB.get() * MIB
@@ -972,6 +1001,7 @@ def make_bulk_plan(
                 parallel,
                 model,
                 key_order,
+                host_ram,
             )
         except OSError:
             cache_key = None
@@ -995,6 +1025,18 @@ def make_bulk_plan(
     )
 
     for spec in specs:
+        if host_ram and _holds_key_hints(spec.ranges, host_ram):
+            if any(".experts." in name for name in spec.ranges):
+                # The hints classify this shard to the host entry point: the CPU
+                # reader visits sorted names, an adopted early read returns its
+                # residual in header order. Neither is the file order this plan
+                # was selected on, so a colliding gate/up input-scale pair would
+                # land the other scalar; refuse, rather than pick a different
+                # last writer or repack the shard.
+                raise BulkRefused(
+                    f"{os.path.basename(spec.path)} mixes host-RAM keys and "
+                    "expert keys, and its reader does not use file order"
+                )
         for name in spec.order:
             if ".experts." not in name:
                 continue
@@ -1198,13 +1240,18 @@ def _plan_extents(tensors: list, block_bytes: int, index_of: dict) -> list:
 # The scatter-plan cache
 # ---------------------------------------------------------------------------
 
-_CACHE_MAGIC = b"HBBULK02"
-_CACHE_VERSION = "bulk_plan_v2"
+_CACHE_MAGIC = b"HBBULK03"
+_CACHE_VERSION = "bulk_plan_v3"
 # magic | u64 metadata length | u32 checksum | metadata | descriptor tables. The
 # checksum covers the metadata and the descriptor bytes together: a cached
 # descriptor is an address the worker writes through, so one lost bit there is a
 # wrong weight rather than a wrong number, and the file is verified whole before
 # any of it is trusted. v2 is that check; an older file does not match the magic.
+# v3 is the pair of declines added by the PR #236 review - mixed host-RAM shards
+# under the data_offset reader, whose hint set is part of the key, and unpadded
+# w2 slices narrower than the destination - so a descriptor cached before either
+# guard existed is refused whole and the plan is rebuilt through them rather than
+# replayed.
 _CACHE_HEADER = struct.Struct("<QI")
 # A cached plan is metadata plus one descriptor table per extent. Half a gigabyte
 # is generous for a checkpoint with a hundred thousand expert tensors, and it is
@@ -1249,6 +1296,7 @@ def _cache_key(
     parallel,
     model,
     key_order,
+    host_ram,
 ) -> str:
     """A digest of everything the extents were sized against.
 
@@ -1257,13 +1305,17 @@ def _cache_key(
     in here because a cached plan resolves parameter names, and the reader
     settings because they sized the slots and the block the extents were cut on.
     The key order is in here because it decides which of two colliding expert
-    scalars wins: a plan built for one reader is not a plan for the other.
+    scalars wins: a plan built for one reader is not a plan for the other. The
+    host-RAM hints the order was declined against are in here for the same
+    reason: the header pass certified the mix away for these hints only, and a
+    plan cached against another hint set says nothing about this classification.
     """
     quant = getattr(model, "quant_config", None)
     parts = [
         _CACHE_VERSION,
         f"words={_WORDS}",
         f"key_order={key_order}",
+        f"host_ram={sorted(host_ram)}",
         f"block={block}",
         f"plan_block={plan_block}",
         f"budget={budget}",

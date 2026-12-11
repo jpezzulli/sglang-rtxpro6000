@@ -56,7 +56,10 @@ from sglang.srt.model_loader.weight_utils import (
     buffered_multi_thread_safetensors_weights_iterator,
     safetensors_weights_iterator,
 )
-from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+from sglang.srt.models.qwen4_exp import (
+    PLE_HOST_RAM_KEY_HINTS,
+    Qwen4ExpForConditionalGeneration,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=45, suite="base-a-test-cpu")
@@ -382,6 +385,24 @@ def write_checkpoint(folder, contents):
         )
         paths.append(path)
     return tuple(paths)
+
+
+# A real FP8 n-gram row key, matched by the production host-RAM hint.
+PLE_ROW_KEY = (
+    "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight"
+)
+
+
+def fp8_rows(rows=4, columns=8, seed=7):
+    """A tiny real PLE row tensor, the dtype and shape plan_shard expects."""
+    generator = torch.Generator().manual_seed(seed)
+    return (
+        torch.randint(
+            -128, 127, (rows * columns,), dtype=torch.int8, generator=generator
+        )
+        .view(torch.float8_e4m3fn)
+        .reshape(rows, columns)
+    )
 
 
 def reverse_shard_header(path):
@@ -803,6 +824,38 @@ class TestBulkExpertPlacement(BulkAssertions):
                         0,
                         f"down destination past the checkpoint at rank {rank}",
                     )
+
+    def test_a_narrower_unpadded_w2_slice_declines_bulk(self):
+        """A w2 slice narrower than an unpadded destination keeps the ordinary path.
+
+        ``_load_w2`` with no padding copies into ``narrow(shard_dim, 0, width)``
+        of every row: the destination keeps its full row stride and the columns
+        past this rank's slice are left exactly as they were. A bulk region
+        sized to the payload would stride the next row into that gap and pack
+        the weights, so the planner declines the geometry - weight and block
+        scale alike - before a byte is written, and the padded form of the same
+        gap (the one case whose tail the plan resets) stays on the bulk path.
+        """
+        files = self.checkpoint((0,))
+        wider = INTERMEDIATE // 2 + 16  # per-partition width past the checkpoint
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                layer = make_layer(tp_size=2, tp_rank=rank, intermediate=wider)
+                paint([layer])
+                with self.assertRaises(bulk.BulkRefused) as refused, parallel(2, rank):
+                    bulk.make_bulk_plan(Model({0: layer}), files, torch.device("cpu"))
+                self.assertIn("w2_weight", str(refused.exception))
+                self.assertIn("narrower", str(refused.exception))
+                for name in ("w2_weight", "w2_weight_scale"):
+                    self.assertOnlyValue(
+                        getattr(layer, name).data.view(torch.uint8),
+                        SENTINEL,
+                        f"the refused plan wrote rank {rank}'s {name}",
+                    )
+        # The padded form of the same narrower slice is the supported geometry.
+        self.check_matches_stock(
+            files, (0,), tp_size=2, tp_rank=0, padded=True, intermediate=wider
+        )
 
     def test_rotated_filenames_and_shard_spread(self):
         """No filename, shard-count or key-order assumption may leak in."""
@@ -1717,7 +1770,7 @@ class TestPlanCache(BulkAssertions):
             index: make_layer(layer_id=index, **settings) for index in self.layer_ids
         }
 
-    def plan(self, model=None, check=0, key_order="sorted", **settings):
+    def plan(self, model=None, check=0, key_order="sorted", host_hints=(), **settings):
         with parallel(
             settings.pop("tp_size", 1), settings.pop("tp_rank", 0)
         ), mock.patch.object(
@@ -1728,7 +1781,15 @@ class TestPlanCache(BulkAssertions):
                 self.files,
                 torch.device("cpu"),
                 key_order=key_order,
+                host_ram_hints=host_hints,
             )
+
+    def add_key(self, path, name, tensor):
+        """Rewrite one shard to carry one more tensor (a different identity)."""
+        with safetensors.safe_open(path, framework="pt") as handle:
+            keep = {key: handle.get_tensor(key) for key in handle.keys()}
+        keep[name] = tensor
+        safetensors.torch.save_file(keep, path)
 
     def cached(self):
         return sorted(name for name in os.listdir(self.cache) if name.endswith(".bin"))
@@ -1746,7 +1807,7 @@ class TestPlanCache(BulkAssertions):
 
     def test_miss_writes_once_and_the_next_boot_reads_it(self):
         fresh = self.plan()
-        self.assertEqual(b"HBBULK02", open(self.cache_file(), "rb").read(8))
+        self.assertEqual(b"HBBULK03", open(self.cache_file(), "rb").read(8))
         self.assertFalse(fresh.cached)
         self.assertEqual(1, len(self.cached()))
         hit = self.plan()
@@ -1871,6 +1932,82 @@ class TestPlanCache(BulkAssertions):
         # pass and leaves no cache behind to be mistaken for one.
         self.assertFalse(self.plan(check=1).cached)
         self.assertEqual([], self.cached())
+
+    def test_a_pre_fix_cached_plan_is_not_a_hit(self):
+        """v2 descriptors predate both declines, so the schema boundary stops them.
+
+        A v2 file was written before the mixed host-RAM shard and the narrower
+        unpadded w2 slice could refuse a plan, and nothing inside it records
+        either: the bumped magic and version reject the whole representation
+        before a cached descriptor is trusted, so the guards are not bypassable
+        by an old file.
+        """
+        self.plan()
+        self.corrupt(lambda blob: b"HBBULK02" + blob[8:])
+        self.assertFalse(self.plan().cached, "a plan from before the guards ran")
+        self.assertEqual(1, len(self.cached()), "the rebuilt plan replaced the entry")
+        self.assertTrue(self.plan().cached)
+
+    def test_the_host_ram_guard_outranks_a_cache_hit(self):
+        """A cached entry cannot certify a classification it was not keyed on.
+
+        Every shard of this fixture holds expert keys, so a hint present in a
+        shard's header declines the plan. The hint set is part of the cache
+        identity: an entry written without the hints is a miss for a call with
+        them, the header pass runs, and its guard refuses - the cached plan for
+        the other classification is never trusted, and leaves no entry behind.
+        """
+        self.add_key(self.files[0], PLE_ROW_KEY, fp8_rows())
+        with self.assertRaises(bulk.BulkRefused) as refused:
+            self.plan(key_order="data_offset", host_hints=PLE_HOST_RAM_KEY_HINTS)
+        self.assertIn("mixes host-RAM keys and expert keys", str(refused.exception))
+        self.assertEqual([], self.cached(), "a refused plan leaves no cache")
+        self.plan(key_order="data_offset")
+        self.assertTrue(self.plan(key_order="data_offset").cached)
+        with self.assertRaises(bulk.BulkRefused):
+            self.plan(key_order="data_offset", host_hints=PLE_HOST_RAM_KEY_HINTS)
+        self.assertEqual(1, len(self.cached()), "the refusal wrote a second entry")
+
+    def test_a_honoured_hit_enumerates_no_shard_headers(self):
+        """The hints in the identity are the decline's whole certificate.
+
+        A shard the hint classifies but that holds no expert key is not an
+        affected shard, and the cold pass proved that from its header. The hit
+        for the same hints and the same shard identities cannot re-check more
+        than that certificate says, so it opens no header at all - which is the
+        point of the cache.
+        """
+        extra = os.path.join(self.folder, "model-00003-of-00003.safetensors")
+        safetensors.torch.save_file(
+            {PLE_ROW_KEY: fp8_rows(), "lm_head.weight": torch.ones(2)}, extra
+        )
+        self.files = self.files + (extra,)
+        self.assertTrue(
+            self.plan(key_order="data_offset", host_hints=PLE_HOST_RAM_KEY_HINTS).live,
+            "the expert shards stayed on the plan",
+        )
+        calls, real = [], bulk._header_of
+
+        def spy(path, index, key_order="sorted"):
+            calls.append(path)
+            return real(path, index, key_order)
+
+        with mock.patch.object(bulk, "_header_of", spy):
+            hit = self.plan(key_order="data_offset", host_hints=PLE_HOST_RAM_KEY_HINTS)
+        self.assertTrue(hit.cached)
+        self.assertEqual([], calls, "a certified hit re-enumerated a header")
+
+    def test_a_narrower_w2_slice_refuses_even_behind_a_hit(self):
+        # The equal-width plan is cacheable; the same checkpoint on a layer whose
+        # unpadded w2 window is wider than the checkpoint's slice is refused by
+        # the geometry re-derivation before the cached extents can be trusted.
+        self.plan()
+        self.assertTrue(self.plan().cached)
+        with self.assertRaises(bulk.BulkRefused) as refused:
+            self.plan(Model(self.layers(intermediate=INTERMEDIATE + 16)))
+        self.assertIn("w2_weight", str(refused.exception))
+        self.assertIn("narrower", str(refused.exception))
+        self.assertEqual(1, len(self.cached()), "the refused boot left its entry alone")
 
     def test_an_unwritable_cache_is_only_a_slow_boot(self):
         # A directory that cannot be made is not a reason to fail a boot.
@@ -2433,6 +2570,72 @@ class TestResidualStreamOrder(BulkAssertions):
         self.assertEqual(residue, yielded)
         self.assertFalse(set(yielded) & plan.owned)
 
+    def test_a_mixed_shard_declines_the_data_offset_order(self):
+        """A shard served by another order cannot be planned by file order.
+
+        The hints classify a host-RAM shard to the host entry: the CPU reader
+        visits sorted names, and an adopted early read hands the residual back
+        in the header's own order (see ple_direct_reader.read_residual_keys).
+        Neither is the file order this plan was selected on, so a shard mixing
+        a real FP8 PLE row with a physically reversed input-scale pair is
+        declined - before claiming or writing anything, with no repacked-
+        checkpoint fallback. The same fixture planned without the hints shows
+        the base red: data_offset order lands gate's -3.0 where the stream that
+        really serves the shard lands the up_proj scalar.
+        """
+        contents = shard_contents((0,), shards=1, gate_input_scale=-3.0)
+        contents[sorted(contents)[0]][PLE_ROW_KEY] = fp8_rows()
+        files = write_checkpoint(self.folder, contents)
+        gate = expert_key(0, 0, "gate_proj", "input_scale")
+        up = expert_key(0, 0, "up_proj", "input_scale")
+        reverse_pair_in_the_file(files[0], gate, up)
+
+        stock = {0: make_layer()}
+        paint(stock.values())
+        # The host route that actually serves this shard - sorted names - less
+        # the PLE row the expert-only fixture has no table for (the front-door
+        # test consumes that shard whole through the real reader seam).
+        with safetensors.safe_open(files[0], framework="pt") as handle:
+            names = [name for name in handle.keys() if name != PLE_ROW_KEY]
+        place_stock(Model(stock), files, key_order=names)
+
+        refused = {0: make_layer()}
+        paint(refused.values())
+        with self.assertRaises(bulk.BulkRefused) as caught, parallel(
+            1, 0
+        ), mock.patch.object(bulk.envs.SGLANG_MOE_BULK_LOAD_CHECK, "get", lambda: 0):
+            bulk.make_bulk_plan(
+                Model(refused),
+                files,
+                torch.device("cpu"),
+                key_order="data_offset",
+                host_ram_hints=PLE_HOST_RAM_KEY_HINTS,
+            )
+        self.assertIn("mixes host-RAM keys and expert keys", str(caught.exception))
+        self.assertOnlyValue(
+            refused[0].w13_input_scale.data.view(torch.uint8),
+            SENTINEL,
+            "the decline wrote to a destination",
+        )
+
+        flipped = {0: make_layer()}
+        paint(flipped.values())
+        with parallel(1, 0), mock.patch.object(
+            bulk.envs.SGLANG_MOE_BULK_LOAD_CHECK, "get", lambda: 0
+        ):
+            plan = bulk.make_bulk_plan(
+                Model(flipped), files, torch.device("cpu"), key_order="data_offset"
+            )
+            with bulk.BulkLoader(plan, torch.device("cpu")).load():
+                pass
+        self.assertFalse(
+            torch.equal(
+                byte_view(stock[0].w13_input_scale),
+                byte_view(flipped[0].w13_input_scale),
+            ),
+            "the declined order agreed with the stream that serves the shard",
+        )
+
 
 class TestFrontDoor(BulkAssertions):
     """DefaultModelLoader only lets the planner run for the supported profile."""
@@ -2637,6 +2840,124 @@ class TestFrontDoor(BulkAssertions):
                 byte_view(getattr(stock[0], name)),
                 byte_view(getattr(layers[0], name)),
                 f"the packed TP1 target, placed from a FastSafetensors launch: {name}",
+            )
+
+    def _mixed_shard_checkpoint(self):
+        """A reversed input-scale pair that shares a shard with a real PLE row."""
+        contents = shard_contents((0,), shards=2, gate_input_scale=-3.0)
+        gate = expert_key(0, 0, "gate_proj", "input_scale")
+        up = expert_key(0, 0, "up_proj", "input_scale")
+        holder_name = next(n for n, t in contents.items() if gate in t and up in t)
+        contents[holder_name][PLE_ROW_KEY] = fp8_rows()
+        self.files = write_checkpoint(self.folder, contents)
+        holder = self.files[sorted(contents).index(holder_name)]
+        reverse_pair_in_the_file(holder, gate, up)
+        return holder
+
+    def test_fastsafetensors_mixed_shard_declines_bulk(self):
+        """A PLE/expert shard is served by another order, so the plan stands down.
+
+        The qualified launcher's format plans in file order, but the dispatch
+        classifies a shard carrying a host-RAM hint key to the host entry: the
+        CPU reader visits sorted names, and the covered early read hands the
+        residual back in header order (see read_residual_keys). Where gate and
+        up input scales disagree and the file stores them the other way round,
+        those orders pick different last writers, so the front door declines the
+        bulk plan - before any destination is written - and the checkpoint loads
+        as it does with the feature off. Both host modes are driven through the
+        real filler: the plain CPU fallthrough, and the covered residual read
+        with only the table destination and the adoption handoff stubbed.
+        """
+        from sglang.srt.model_loader import ple_direct_reader
+        from sglang.srt.model_loader.loader import DefaultModelLoader, LoadFormat
+        from sglang.srt.models import qwen4_exp
+
+        holder = self._mixed_shard_checkpoint()
+        gate = expert_key(0, 0, "gate_proj", "input_scale")
+        up = expert_key(0, 0, "up_proj", "input_scale")
+        layers = {0: make_layer()}
+        paint(layers.values())
+        self.model = Model(layers)
+        self.model.host_ram_key_hints = PLE_HOST_RAM_KEY_HINTS
+        self.model.ple_direct_fill = qwen4_exp._PleDirectFiller(self.model)
+        # The stubbed pinned-table destination (no embedding module here) and,
+        # below, the covered handoff; the filler logic and the residual read
+        # themselves are the shipped ones.
+        self.model._ple_direct_destination = lambda name, dtype, shape: (
+            torch.zeros(shape, dtype=dtype)
+            if ".ngram_embedding.shard_" in name and dtype is torch.float8_e4m3fn
+            else None
+        )
+        for covered in (False, True):
+            with self.subTest(early_read=covered), mock.patch.object(
+                ple_direct_reader, "direct_fill_enabled", lambda: False
+            ), mock.patch.object(
+                ple_direct_reader, "early_read_adopted", lambda: covered
+            ), mock.patch.object(
+                ple_direct_reader, "finish_early_read", lambda: covered
+            ), mock.patch.object(
+                ple_direct_reader, "already_read", lambda path, plan: covered
+            ), mock.patch.object(
+                qwen4_exp, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+            ), self.assertLogs(
+                bulk.logger, level="INFO"
+            ) as logged:
+                loader, source = self._prepare(load_format=LoadFormat.FASTSAFETENSORS)
+                self.assertEqual((None, None), (loader, source))
+                self.assertTrue(
+                    any(
+                        "refused" in line and os.path.basename(holder) in line
+                        for line in logged.output
+                    ),
+                    logged.output,
+                )
+                # The stock route in this mode: the mixed shard goes to the host
+                # entry, and the colliding pair arrives with the winner last -
+                # sorted names on the CPU fallthrough, header order through the
+                # covered residual, and both put up_proj after gate_proj.
+                staged_source = self.stock_source()
+                DefaultModelLoader._attach_ple_direct_fill(
+                    staged_source.source, self.model
+                )
+                yielded = self._reader_of(
+                    staged_source, lambda files, **kwargs: iter(())
+                )
+            self.assertEqual(
+                [gate, up],
+                [name for name in yielded if name in (gate, up)],
+                "the declined checkpoint lost the ordinary reader's last writer",
+            )
+        self.assertOnlyValue(
+            layers[0].w13_input_scale.data.view(torch.uint8),
+            SENTINEL,
+            "the declined bulk plan wrote to a destination",
+        )
+
+    def test_fastsafetensors_host_only_shard_keeps_the_plan(self):
+        """A shard classified to the host says nothing about the other shards.
+
+        The decline is per affected shard: an expert shard the host-RAM hint
+        never touches is the pure-expert case, and it stays on the bulk plan -
+        which is the shape of the qualified checkpoints, none of whose expert
+        shards carry PLE rows.
+        """
+        from sglang.srt.model_loader.loader import LoadFormat
+
+        contents = shard_contents((0,), shards=2)
+        contents["model-00003-of-00003.safetensors"] = {
+            PLE_ROW_KEY: fp8_rows(),
+            "lm_head.weight": torch.ones(2, dtype=torch.float32),
+        }
+        self.files = write_checkpoint(self.folder, contents)
+        self.model.host_ram_key_hints = PLE_HOST_RAM_KEY_HINTS
+        loader, source = self._prepare(load_format=LoadFormat.FASTSAFETENSORS)
+        self.assertIsInstance(loader, bulk.BulkLoader)
+        self.assertTrue(loader.plan.live, "the expert shards stayed on the plan")
+        self.assertIn(PLE_ROW_KEY, source.keys_by_file[self.files[2]])
+        for path in self.files[:2]:
+            self.assertFalse(
+                any(".experts." in key for key in source.keys_by_file[path]),
+                "an expert key fell back with the untouched shard",
             )
 
     def test_fastsafetensors_switch_off_keeps_the_stock_route(self):
