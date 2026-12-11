@@ -327,6 +327,17 @@ pennyroyal_check_tp_devices "$TP_SIZE" "$SGLANG_MM_PREPROCESS_DEVICE"
 # NVMe preflight imports Torch, Triton, FlashInfer and SGLang. Activate their
 # durable cache locations before selecting the optional backend.
 source "$IMAGE_CONFIGS/ple-backend.sh"
+# The qualified TP1 fast-startup defaults (bulk expert placement in page-cache
+# mode, the early RAM-PLE read, the packed-scale warm start under $CACHE_BASE)
+# are the image helper's selection, so this file and the recipe it mirrors
+# cannot drift, and every default yields to an exported value -- an explicitly
+# empty cache directory included, which is the warm start's own opt-out. An
+# image published before the selection carries no function to call and no
+# reader for these names, so this ask, like the fraction selector's, leaves
+# such an image the launch it has always given.
+if declare -F pennyroyal_frspec_qualified_load > /dev/null; then
+  pennyroyal_frspec_qualified_load "$TP_SIZE" "$PENNY_PLE_BACKEND"
+fi
 # No KV-token preset: unset or blank MAX_TOTAL_TOKENS (including the empty
 # value Compose forwards) leaves the pool to the sizing SGLang profiles from
 # the free memory, within the static memory fraction the launch line sets. A

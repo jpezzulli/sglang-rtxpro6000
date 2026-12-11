@@ -801,6 +801,68 @@ class SharedImageCacheLaunchPathTest(unittest.TestCase):
             self.assertNotIn("--mm-preprocess-cache", text, launcher)
 
 
+class QualifiedTP1PLEIsolationTest(unittest.TestCase):
+    """One NVMe-only case the launched-route checks cannot reach.
+
+    The route checks in
+    test/registered/unit/pennyroyal/test_prebuilt_container_launch.py pin the
+    qualified defaults, the blank and spelled-out opt-outs and the packed-only
+    cache on the RAM backend, which is the only backend a stand-in image can
+    boot. The NVMe overlay owns its own PLE bytes and its own reader, so this
+    pins the one thing those routes cannot show: the qualified launch names no
+    early read when the resolved backend is nvme -- and an explicit value still
+    ships there, because the launcher defaults and never decides.
+    """
+
+    def _resolved_on_nvme(self, preset: dict[str, str] = {}) -> dict[str, str]:
+        import subprocess
+
+        names = (
+            "SGLANG_MOE_BULK_LOAD",
+            "SGLANG_MOE_BULK_PAGE_CACHE",
+            "SGLANG_PLE_EARLY_READ",
+            "SGLANG_SM12X_PACKED_SCALE_CACHE",
+        )
+        helper = CONFIGS / "qfn-execution.sh"
+        self.assertTrue(helper.is_file(), f"execution helper missing: {helper}")
+        prelude = "; ".join(
+            [f"unset {name}" for name in names]
+            + [f"export {name}={shlex.quote(value)}" for name, value in preset.items()]
+        )
+        # set -e and the runner first, exactly as both FR-Spec entry points do.
+        script = (
+            f"set -euo pipefail; {prelude}; export CACHE_BASE=/cache; "
+            f'source "{helper}"; '
+            "pennyroyal_frspec_moe_runner 1 frspec; "
+            "pennyroyal_frspec_qualified_load 1 nvme; "
+            "for name in " + " ".join(names) + '; do printf "%s=%s " "$name" '
+            '"${!name-__absent__}"; done; echo'
+        )
+        run = subprocess.run(
+            ["bash", "-c", script, "bash"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return dict(pair.split("=", 1) for pair in run.stdout.split())
+
+    def test_the_nvme_backend_keeps_its_own_ple_read(self):
+        resolved = self._resolved_on_nvme()
+        self.assertEqual(resolved["SGLANG_PLE_EARLY_READ"], "__absent__")
+        # The rest of the fast front does not touch PLE and still ships.
+        self.assertEqual(resolved["SGLANG_MOE_BULK_LOAD"], "1")
+        self.assertEqual(resolved["SGLANG_MOE_BULK_PAGE_CACHE"], "1")
+        self.assertEqual(
+            resolved["SGLANG_SM12X_PACKED_SCALE_CACHE"], "/cache/sglang/packed_scales"
+        )
+        # A value exported anyway passes through, like every value here: the
+        # runtime's own --ple-offload-embedding gate, not the launcher, decides
+        # that an NVMe launch has no host-RAM table to fill.
+        chosen = self._resolved_on_nvme({"SGLANG_PLE_EARLY_READ": "1"})
+        self.assertEqual(chosen["SGLANG_PLE_EARLY_READ"], "1")
+
+
 class DFlash2RoutedWidthRecipeTest(unittest.TestCase):
     """The Flash-Next DFlash2 launch paths carry the qualified routed profile:
     the FR-Spec map, the fixed width policy, the widest routed launch width, and
