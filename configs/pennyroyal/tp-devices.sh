@@ -14,15 +14,29 @@
 # dedicated extra device. Uses the same $PYTHON/torch view of
 # CUDA_VISIBLE_DEVICES the server will see. Fail-closed guidance only: sets no
 # environment, reserves no device, and adds no orchestration layer.
-pennyroyal_check_tp_devices() {
-  local tp_size="$1" preprocess="${2:-cpu}" required device_count preprocess_index
-  required="$tp_size"
+#
+# The FR-Spec recipe is the one launch that does not call the guard below: it
+# hands the same check to its launcher (scripts/pennyroyal/frspec_launch.py),
+# which reads the device count in the process that then serves, and takes the
+# required count from pennyroyal_required_devices for the device list it
+# defaults to.
+pennyroyal_required_devices() {
+  # The devices one launch needs: a rank per model GPU, and a dedicated
+  # media device that sits outside the model range. Prints the count.
+  local tp_size="$1" preprocess="${2:-cpu}" preprocess_index
   if [[ "$preprocess" == cuda:* ]]; then
     preprocess_index="${preprocess#cuda:}"
     if [[ "$preprocess_index" =~ ^[0-9]+$ ]] && (( preprocess_index >= tp_size )); then
-      required=$(( preprocess_index + 1 ))
+      printf '%s\n' "$(( preprocess_index + 1 ))"
+      return
     fi
   fi
+  printf '%s\n' "$tp_size"
+}
+
+pennyroyal_check_tp_devices() {
+  local tp_size="$1" preprocess="${2:-cpu}" required device_count
+  required="$(pennyroyal_required_devices "$tp_size" "$preprocess")"
   device_count="$("$PYTHON" -c 'import torch; print(torch.cuda.device_count())')"
   if ! [[ "$device_count" =~ ^[0-9]+$ ]]; then
     echo "Could not read the visible CUDA device count from $PYTHON; refusing to launch TP_SIZE=$tp_size." >&2

@@ -654,11 +654,24 @@ class RecipeHiCacheSizeTests(unittest.TestCase):
         )
         block = "\n".join(source[start:])
         # Drop the summary source/exec tail and print the array instead, so a
-        # stub binary is never needed and nothing is executed.
+        # stub binary is never needed and nothing is executed. The FR-Spec recipe
+        # execs its launcher, which takes its own flags ahead of the '--' that
+        # starts this same array (the launcher contract itself is pinned in
+        # scripts/pennyroyal/test_frspec_launch.py), so that line stands for the
+        # launch array too.
         block = block.replace('source "$SCRIPT_DIR/startup-summary.sh"\n', "")
-        self.assertIn('exec "$SGLANG_EXE" "${launch_args[@]}"', block)
+        launcher_exec = (
+            'exec "$PYTHON" "$FRSPEC_LAUNCHER" "${LAUNCHER_ARGS[@]}" '
+            '-- "${launch_args[@]}"'
+        )
+        expected_exec = (
+            launcher_exec
+            if recipe == "serve-flash-next-frspec.sh"
+            else 'exec "$SGLANG_EXE" "${launch_args[@]}"'
+        )
+        self.assertIn(expected_exec, block)
         block = block.replace(
-            'exec "$SGLANG_EXE" "${launch_args[@]}"',
+            expected_exec,
             "printf '%s\\0' \"${launch_args[@]}\"",
         )
         lines = ["set -euo pipefail", "pennyroyal_startup_summary() { :; }"]
@@ -668,6 +681,10 @@ class RecipeHiCacheSizeTests(unittest.TestCase):
         )
         lines.append("TOKEN_CAP_ARGS=(--max-total-tokens 824384)")
         lines.append("PLE_ARGS=(--ple-offload-embedding)")
+        # The FR-Spec block expands the launcher's own flag array; the values are
+        # the launcher's contract, not this launch line, so the fixture states the
+        # default entry the recipe builds before it adds the namespace group.
+        lines.append('LAUNCHER_ARGS=(--tp-size "$TP_SIZE")')
         # The FR-Spec block selects its target MoE runner and its static memory
         # fraction from TP_SIZE through the real shared helper, exactly as the recipe
         # does, profile claim and all; bind them the same way (bash

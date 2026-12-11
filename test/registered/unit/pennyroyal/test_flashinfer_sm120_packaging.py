@@ -56,7 +56,7 @@ GDN_EXPORT = (
 GDN_RESOLVE = (
     'if [[ "$FLASHINFER_GDN_FP16_ACCUM_MMA" == 1 ]]; then GDN_FP16_ACCUM_MMA=on; fi'
 )
-GDN_FIELD = '--field "gdn_fp16_accum_mma=$GDN_FP16_ACCUM_MMA" \\'
+GDN_FIELD = '--field "gdn_fp16_accum_mma=$GDN_FP16_ACCUM_MMA"'
 DIGEST = re.compile(r"\A[0-9a-f]{64}\Z")
 COMPAT = "patches/asan-include-compat.patch"
 COMPAT_PATH = "flashinfer/data/csrc/nv_internal/cpp/common/memoryUtils.cu"
@@ -936,7 +936,9 @@ def test_next_recipes_default_the_accepted_gdn_mode_and_27b_does_not():
         assert lines.index(GDN_EXPORT) < first_start, script
         # The mode changes the computation, so it has to change the persisted
         # identity too: resolved to the mode it actually selects, then named in
-        # the recipe's existing namespace field list, before the helper runs.
+        # the recipe's existing namespace field list, before the derivation runs
+        # -- one field per line, with the helper's line continuations or with the
+        # launcher's array, which is how the FR-Spec recipe now spells it.
         assert GDN_RESOLVE in lines, script
         assert GDN_FIELD in text, script
         assert text.index("GDN_FP16_ACCUM_MMA=off") < text.index(GDN_FIELD), script
@@ -946,7 +948,9 @@ def test_next_recipes_default_the_accepted_gdn_mode_and_27b_does_not():
             i for i, line in enumerate(lines) if "gdn_mtp_cache_mode=none" in line
         ]
         field_at = [
-            i for i, line in enumerate(lines) if line.strip() == GDN_FIELD.strip()
+            i
+            for i, line in enumerate(lines)
+            if line.strip().rstrip("\\").strip() == GDN_FIELD
         ]
         assert len(sibling) == len(field_at) == 1, (script, sibling, field_at)
         assert field_at[0] == sibling[0] + 1, (

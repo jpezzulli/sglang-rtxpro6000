@@ -412,6 +412,16 @@ def test_recipes_source_and_run_the_tp_guard():
     for name in RECIPES:
         source = (CONFIGS / name).read_text()
         assert 'source "$SCRIPT_DIR/tp-devices.sh"' in source, name
+        if name == "serve-flash-next-frspec.sh":
+            # The FR-Spec guard moved into the launcher's one interpreter: the
+            # recipe sizes its default device list with the same rule and hands
+            # the topology to the launcher, which refuses a grant short of it
+            # before the checkpoint is read.
+            required = source.index("pennyroyal_required_devices")
+            assert required < source.index("export CUDA_DEVICE_ORDER"), name
+            assert '--tp-size "$TP_SIZE"' in source, name
+            assert "pennyroyal_check_tp_devices" not in source, name
+            continue
         call = source.index("pennyroyal_check_tp_devices")
         cudvd = source.index("export CUDA_DEVICE_ORDER")
         assert cudvd < call, name

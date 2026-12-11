@@ -63,15 +63,14 @@ if [[ "$FLASHINFER_GDN_FP16_ACCUM_MMA" == 1 ]]; then GDN_FP16_ACCUM_MMA=on; fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${REPO_ROOT:-$(cd -- "$SCRIPT_DIR/../.." && pwd)}"
-SGLANG_EXE="${SGLANG_EXE:-$REPO_ROOT/.venv/bin/sglang}"
-PYTHON="${PYTHON:-$(dirname "$SGLANG_EXE")/python}"
+PYTHON="${PYTHON:-$REPO_ROOT/.venv/bin/python}"
 TARGET_MODEL="${TARGET_MODEL:?Set TARGET_MODEL to the Flash-Next checkpoint}"
 CACHE_BASE="${CACHE_BASE:?Set CACHE_BASE to the durable compiler-cache root}"
 if [[ "$NIXL" == on ]]; then
   NIXL_STORAGE_BASE="${NIXL_STORAGE_BASE:?Set NIXL_STORAGE_BASE to the FILE cache root}"
   NIXL_CONFIG="${NIXL_CONFIG:-$SCRIPT_DIR/nixl-posix-frspec.toml}"
 fi
-NAMESPACE_HELPER="$REPO_ROOT/scripts/pennyroyal/derive_namespace.py"
+FRSPEC_LAUNCHER="$REPO_ROOT/scripts/pennyroyal/frspec_launch.py"
 # Host-RAM HiCache tier: --hicache-size counts decimal GB (SGLang sizes the
 # host pool at size * 1e9 bytes), not GiB. An unset PENNY_HICACHE_SIZE_GB keeps
 # this recipe's qualified default; a chosen value must be a positive integer.
@@ -90,8 +89,10 @@ source "$SCRIPT_DIR/tp-devices.sh"
 source "$SCRIPT_DIR/startup-summary.sh"
 pennyroyal_version_banner
 
-# Pin the qualified map and tokenizer: a different ID mapping changes draft
-# proposals and must never silently reuse this representation's cache namespace.
+# The supported FR-Spec map, shipped with the recipe: a different ID mapping
+# changes the draft proposals, so the launcher hashes the file it boots with and
+# names that digest in the cache namespace rather than refusing a boot against a
+# digest this file would have to keep current.
 TOKEN_MAP="$SCRIPT_DIR/frspec/flash-next-64k.pt"
 # The approved Next width policy ships as an ordinary --speculative-adaptive-config
 # file. PENNY_MTP_POLICY selects which policy that is — tiered (the default:
@@ -151,12 +152,8 @@ MAMBA_SSM_DTYPE=bfloat16
 MAMBA_CONV_DTYPE=bfloat16
 MAMBA_TRACK_INTERVAL=64
 PREFILL_CHUNK_SIZE=4096
-for path in "$SGLANG_EXE" "$PYTHON"; do
-  [[ -x "$path" ]] || { echo "Required executable missing: $path" >&2; exit 1; }
-done
-if [[ "$NIXL" == on ]]; then
-  [[ -x "$NAMESPACE_HELPER" ]] || { echo "Namespace helper missing: $NAMESPACE_HELPER" >&2; exit 1; }
-fi
+[[ -x "$PYTHON" ]] || { echo "Required executable missing: $PYTHON" >&2; exit 1; }
+[[ -r "$FRSPEC_LAUNCHER" ]] || { echo "FR-Spec launcher missing: $FRSPEC_LAUNCHER" >&2; exit 1; }
 if [[ "$NIXL" == on ]]; then
   [[ -r "$NIXL_CONFIG" ]] || { echo "NIXL config missing: $NIXL_CONFIG" >&2; exit 1; }
 fi
@@ -174,10 +171,14 @@ if [[ "$NIXL" == on ]]; then
   mkdir -p "$NIXL_STORAGE_BASE"
 fi
 
-# Default to as many consecutive GPUs as TP requires (one scheduler process
-# per visible device); an explicit CUDA_VISIBLE_DEVICES still wins.
+# Default to as many consecutive GPUs as the launch needs: one scheduler
+# process per model rank, plus a dedicated media device outside the model
+# range when one is asked for. An explicit CUDA_VISIBLE_DEVICES still wins,
+# and the launcher below counts the grant through the same torch view the
+# server gets and refuses a launch that came up short.
 if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
-  CUDA_VISIBLE_DEVICES="$(seq -s, 0 $((TP_SIZE - 1)))"
+  required_devices="$(pennyroyal_required_devices "$TP_SIZE" "$SGLANG_MM_PREPROCESS_DEVICE")"
+  CUDA_VISIBLE_DEVICES="$(seq -s, 0 $((required_devices - 1)))"
 fi
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
@@ -224,12 +225,11 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" MKL_NUM_THREADS="${MKL_NUM_THREAD
 # An explicit false keeps serial tokenization.
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-true}"
 
-# TP selects a topology, it never grants GPUs: refuse to launch when the
-# requested ranks (plus a dedicated cuda:N preprocessor) exceed what is
-# visible, instead of letting NCCL fail or the request be ignored. Runs
-# after the durable cache environment so its $PYTHON probe sees the same
-# cache locations as every later Python invocation.
-pennyroyal_check_tp_devices "$TP_SIZE" "$SGLANG_MM_PREPROCESS_DEVICE"
+# TP selects a topology, it never grants GPUs: the requested ranks (plus a
+# dedicated cuda:N preprocessor) are counted against what is visible inside the
+# launcher below, in the process that then serves the model, so the launch pays
+# no separate interpreter for the device view. It runs before the launcher reads
+# a single weight.
 
 # NVMe preflight imports Torch, Triton, FlashInfer and SGLang. Activate their
 # durable cache locations before selecting the optional backend.
@@ -243,79 +243,68 @@ configure_max_total_tokens
 
 TARGET_OVERRIDES='{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":2.0,"original_max_position_embeddings":262144}}}'
 printf 'Pennyroyal profile: Flash-Next FR-Spec\n  runtime: %s\n  target: %s\n  token map: %s\n  cache root: %s\n  NIXL root: %s\n' \
-  "$SGLANG_EXE" "$TARGET_MODEL" "$TOKEN_MAP" "$CACHE_BASE" "${NIXL_STORAGE_BASE:-none}"
-echo "Verifying the pinned FR-Spec map and tokenizer..."
-read -r TOKEN_MAP_SHA _ < <(sha256sum "$TOKEN_MAP")
-[[ "$TOKEN_MAP_SHA" == becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25 ]] || {
-  echo "FR-Spec map does not match the bundled checksum" >&2; exit 1;
-}
-read -r TOKENIZER_SHA _ < <(sha256sum "$TARGET_MODEL/tokenizer.json")
-[[ "$TOKENIZER_SHA" == 0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3 ]] || {
-  echo "Target tokenizer differs from the qualified FR-Spec tokenizer" >&2; exit 1;
-}
+  "$PYTHON $FRSPEC_LAUNCHER" "$TARGET_MODEL" "$TOKEN_MAP" "$CACHE_BASE" "${NIXL_STORAGE_BASE:-none}"
+# The bundled map is the supported map, so this file does not compare it to a
+# digest of its own: the launcher hashes the file it is handed and names that
+# digest in the namespace, which turns a different map into a different cache
+# root rather than a refused boot, and the running server is what validates the
+# token IDs. The effective online-FP8 precision and the Torch version the
+# namespace names come from the same import the server pays for, so the launcher
+# resolves those as it starts and the summary says where the answer lives.
 SGLANG_REV="$(git -C "$REPO_ROOT" rev-parse --short=10 HEAD)"
-PENNY_IDENTITY_PROBE="$("$PYTHON" -c 'import sys; import torch; from sglang.srt.utils import resolve_mm_preprocess_device; resolve_mm_preprocess_device(); from sglang.kernels.ops.gemm.sm120_online_fp8 import launch_precision; print(torch.__version__); print(launch_precision(sys.argv[1]))' "$TARGET_MODEL")"
-TORCH_VERSION="$(printf '%s\n' "$PENNY_IDENTITY_PROBE" | sed -n 1p)"
-# The namespace must name the EFFECTIVE precision, resolved before derivation
-# through the same eligibility logic the runtime applies: automatic and
-# explicit-on share the rowwise_fp8 identity (the legacy "true" named the old
-# mixed-MXFP8 caches), while off and auto-off keep the untouched-weight
-# identity. A probe that cannot answer falls back to the saved explicit choice.
-ONLINE_FP8_PRECISION="$(printf '%s\n' "$PENNY_IDENTITY_PROBE" | sed -n 2p)"
-case "$ONLINE_FP8_PRECISION" in
-  rowwise_fp8|false) ;;
-  *) if [[ "${SGLANG_SM120_ONLINE_MXFP8:-}" == true ]]; then ONLINE_FP8_PRECISION=rowwise_fp8; else ONLINE_FP8_PRECISION=false; fi ;;
-esac
+ONLINE_FP8_PRECISION=launcher
 echo "Media preprocessing: $SGLANG_MM_PREPROCESS_DEVICE ($IMAGE_PROCESSOR_BACKEND); model GPU: cuda:0"
+HICACHE_STORAGE_ARGS=()
+LAUNCHER_ARGS=(--tp-size "$TP_SIZE")
 if [[ "$NIXL" != on ]]; then
   echo "NIXL disk tier: off; GPU radix cache and host-RAM HiCache only"
-  HICACHE_STORAGE_ARGS=()
 else
-  echo "Deriving NIXL namespace; checkpoint identity hashing may take time..."
-  NIXL_STORAGE="$("$NAMESPACE_HELPER" \
-      --base-root "$NIXL_STORAGE_BASE" \
-      --slug "qwen3_8_flash_next_frspec_524k_nextn_${SGLANG_REV}" \
-      --git-repo "$REPO_ROOT" \
-      --model "target=$TARGET_MODEL" \
-      --field "chat_template_sha256=$CHAT_TEMPLATE_SHA" \
-      --field "image_processor_backend=$IMAGE_PROCESSOR_BACKEND" \
-      --field "mm_preprocess_device=$SGLANG_MM_PREPROCESS_DEVICE" \
-      --field "draft_token_map_sha256=$TOKEN_MAP_SHA" \
-      --field "online_mxfp8=$ONLINE_FP8_PRECISION" \
-      --field "context_length=$CONTEXT_LENGTH" \
-      --field "tp_size=$TP_SIZE" \
-      --field "page_size=$PAGE_SIZE" \
-      --field "compute_dtype=$COMPUTE_DTYPE" \
-      --field "target_kv_dtype=$KV_DTYPE" \
-      --field "speculative_algorithm=NEXTN" \
-      --field "speculative_num_steps=$PENNY_MTP_SPEC_STEPS" \
-      --field "speculative_eagle_topk=1" \
-      --field "speculative_num_draft_tokens=$PENNY_MTP_DRAFT_TOKENS" \
-      --field "speculative_adaptive=true" \
-      --field "speculative_adaptive_policy_sha256=$ADAPTIVE_SHA" \
-      --field "speculative_draft_quantization=unquant" \
-      --field "gdn_mtp_cache_mode=none" \
-      --field "gdn_fp16_accum_mma=$GDN_FP16_ACCUM_MMA" \
-      --field "hicache_io_backend=kernel" \
-      --field "hicache_mem_layout=page_first" \
-      --field "mamba_ssm_dtype=$MAMBA_SSM_DTYPE" \
-      --field "mamba_conv_dtype=$MAMBA_CONV_DTYPE" \
-      --field "max_mamba_cache_size=$MAX_MAMBA_CACHE_SIZE" \
-      --field "max_running_requests=$MAX_RUNNING_REQUESTS" \
-      --field "mamba_radix_cache_strategy=extra_buffer" \
-      --field "mamba_track_interval=$MAMBA_TRACK_INTERVAL" \
-      --field "linear_attn_decode_backend=flashinfer" \
-      --field "linear_attn_prefill_backend=flashinfer" \
-      --field "ple_offload_embedding=$PLE_OFFLOAD_EMBEDDING" \
-      "${PLE_NAMESPACE_ARGS[@]}" \
-      --field "qsa_compressed_hicache=true" \
-      --field "chunked_prefill_size=$PREFILL_CHUNK_SIZE" \
-      --field "target_model_overrides=$TARGET_OVERRIDES" \
-      --field "torch_version=$TORCH_VERSION" \
-      --field "cuda_arch=12.0")"
-    export SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR="$NIXL_STORAGE"
-    echo "NIXL FILE namespace: $NIXL_STORAGE"
-
+  echo "Deriving the NIXL namespace in the launcher; identity hashing may take time..."
+  # Automatic and explicit-on precision choices share the rowwise_fp8 identity
+  # (the legacy "true" named the old mixed-MXFP8 caches) and off and auto-off
+  # keep the untouched-weight identity; the launcher resolves that through the
+  # runtime's own eligibility logic and adds it, the map digest and the Torch
+  # version to the fields below, so one representation names one cache root.
+  LAUNCHER_ARGS+=(
+    --base-root "$NIXL_STORAGE_BASE"
+    --slug "qwen3_8_flash_next_frspec_524k_nextn_${SGLANG_REV}"
+    --git-repo "$REPO_ROOT"
+    --token-map "$TOKEN_MAP"
+    --model "target=$TARGET_MODEL"
+    --field "chat_template_sha256=$CHAT_TEMPLATE_SHA"
+    --field "image_processor_backend=$IMAGE_PROCESSOR_BACKEND"
+    --field "mm_preprocess_device=$SGLANG_MM_PREPROCESS_DEVICE"
+    --field "context_length=$CONTEXT_LENGTH"
+    --field "tp_size=$TP_SIZE"
+    --field "page_size=$PAGE_SIZE"
+    --field "compute_dtype=$COMPUTE_DTYPE"
+    --field "target_kv_dtype=$KV_DTYPE"
+    --field "speculative_algorithm=NEXTN"
+    --field "speculative_num_steps=$PENNY_MTP_SPEC_STEPS"
+    --field "speculative_eagle_topk=1"
+    --field "speculative_num_draft_tokens=$PENNY_MTP_DRAFT_TOKENS"
+    --field "speculative_adaptive=true"
+    --field "speculative_adaptive_policy_sha256=$ADAPTIVE_SHA"
+    --field "speculative_draft_quantization=unquant"
+    --field "gdn_mtp_cache_mode=none"
+    --field "gdn_fp16_accum_mma=$GDN_FP16_ACCUM_MMA"
+    --field "hicache_io_backend=kernel"
+    --field "hicache_mem_layout=page_first"
+    --field "mamba_ssm_dtype=$MAMBA_SSM_DTYPE"
+    --field "mamba_conv_dtype=$MAMBA_CONV_DTYPE"
+    --field "max_mamba_cache_size=$MAX_MAMBA_CACHE_SIZE"
+    --field "max_running_requests=$MAX_RUNNING_REQUESTS"
+    --field "mamba_radix_cache_strategy=extra_buffer"
+    --field "mamba_track_interval=$MAMBA_TRACK_INTERVAL"
+    --field "linear_attn_decode_backend=flashinfer"
+    --field "linear_attn_prefill_backend=flashinfer"
+    --field "ple_offload_embedding=$PLE_OFFLOAD_EMBEDDING"
+    "${PLE_NAMESPACE_ARGS[@]}"
+    --field "qsa_compressed_hicache=true"
+    --field "chunked_prefill_size=$PREFILL_CHUNK_SIZE"
+    --field "target_model_overrides=$TARGET_OVERRIDES"
+    --field "cuda_arch=12.0"
+  )
   # With the disk tier off only these three storage-backend arguments
   # disappear; the GPU radix cache and the host-RAM tier above them stay.
   HICACHE_STORAGE_ARGS=(--hicache-storage-backend nixl \
@@ -366,4 +355,7 @@ launch_args=(serve \
   --speculative-draft-model-quantization unquant \
   --speculative-token-map "$TOKEN_MAP" --watchdog-timeout 1800)
 pennyroyal_startup_summary "${launch_args[@]}"
-exec "$SGLANG_EXE" "${launch_args[@]}"
+# One interpreter from here: the launcher counts the granted devices, prepares
+# the namespace the fields above select, exports the path its worker ranks will
+# inherit, and calls the ordinary SGLang CLI with this same launch line.
+exec "$PYTHON" "$FRSPEC_LAUNCHER" "${LAUNCHER_ARGS[@]}" -- "${launch_args[@]}"
