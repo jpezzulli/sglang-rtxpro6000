@@ -354,18 +354,29 @@ class QSAMTPSharedSparseIndices:
     ) -> torch.Tensor:
         """Frozen selection plus the positions drafted since the capture.
 
-        The tail columns append exactly ``[captured_len, current_position]``
-        -- disjoint from the frozen set by construction, -1 (dropped
-        downstream) where the gap is shorter than the tail width.
+        The drafted positions are exactly ``[captured_len, current_position]``
+        -- disjoint from the frozen set by construction -- and follow the
+        frozen selection's valid entries; the rest of the row is -1 (dropped
+        downstream).
         """
         slot = self.layer_slots[int(layer_id)]
         rows = req_pool_indices.to(torch.long)
         out = self.indices[slot, rows]
+        frozen_width = out.shape[1] - self.tail_width
         base = self.captured_len[slot, rows].to(torch.int64)
         tail = base.unsqueeze(1) + self._tail_offsets.unsqueeze(0)
         valid = tail <= current_positions.to(torch.int64).unsqueeze(1)
-        out[:, out.shape[1] - self.tail_width :] = torch.where(valid, tail, -1).to(
-            out.dtype
+        # The packed K/V gather (qwen_sparse_kv_extraction_compact_triton) keeps
+        # only each row's first valid_count columns, so the drafted positions go
+        # right after the frozen selection's valid entries (contiguous at the
+        # front) instead of after its -1 padding, where they were dropped
+        # whenever the context was shorter than the frozen top-k.
+        frozen_count = (out[:, :frozen_width] >= 0).sum(dim=1, keepdim=True)
+        out[:, frozen_width:] = -1
+        out.scatter_(
+            1,
+            frozen_count + self._tail_offsets.unsqueeze(0),
+            torch.where(valid, tail, -1).to(out.dtype),
         )
         return out
 

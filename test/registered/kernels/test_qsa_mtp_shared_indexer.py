@@ -249,6 +249,25 @@ def test_uncaptured_rows_stay_warmup_safe():
     assert (got[:, TOPK:] == -1).all()
 
 
+def test_draft_decode_rows_keep_valid_entries_first():
+    """The packed K/V gather reads each row's valid entries as a prefix
+    (valid_count columns from the front). A frozen selection shorter than the
+    top-k is -1 padded, so the drafted positions must follow its valid
+    entries, not the padding; a full selection keeps them right after it."""
+    state = _make_state(num_requests=3)
+    selection = torch.tensor(
+        [[0, 1, 2, -1, -1, -1, -1, -1], [9, 2, 5, 7, 0, 4, 1, 3]], dtype=torch.int32
+    )
+    state.capture(selection, torch.tensor([0, 2]), torch.tensor([3, 10]), layer_id=48)
+
+    rows = state.lookup(torch.tensor([0, 2]), torch.tensor([4, 11]), layer_id=48)
+
+    assert rows.tolist() == [
+        [0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1],
+        [9, 2, 5, 7, 0, 4, 1, 3, 10, 11, -1, -1],
+    ]
+
+
 def test_reuse_and_capture_gating_by_mode_state_and_rewrite():
     """Only decode steps of a backend that carries the shared state may skip
     the indexer, and only genuine extend flavors may capture: the target
