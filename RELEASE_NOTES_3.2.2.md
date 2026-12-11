@@ -58,9 +58,15 @@ launch checks. [Native results and settings](RESULTS.md#penny-royal-322)
 
 ## Updating
 
-Use the [native upgrade instructions](BUILD.md#update-an-existing-install)
-or update the [Docker image and launch files](docker/pennyroyal/README.md)
-together, then restart Penny. [Release record](release-3.2.2.json)
+**Native 3.2.1 users** should [refresh the FlashInfer Python wheel](BUILD.md#from-321)
+even though its version stays the same. This picks up the new packed expert
+kernel selection and reuses the compiled SM120 module.
+
+For [older native versions](BUILD.md#update-an-existing-install), follow the
+upgrade for your release. For [Docker](docker/pennyroyal/README.md), update
+the image and launch files together. Restart Penny to use 3.2.2.
+
+[Release record](release-3.2.2.json)
 
 <details>
 <summary>Pull requests in Penny Royal 3.2.2</summary>

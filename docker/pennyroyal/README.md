@@ -85,7 +85,7 @@ container. For example, if `/srv/models` is mounted at `/models`, the host's
 Flash-Next DFlash2 startups also need `DRAFT_MODEL`. RAM cache size, tensor-parallel size, request capacity,
 PLE placement and image preprocessing are in this startup file.
 
-The `/cache` mount also holds the launcher's startup caches,
+On one GPU, the FR-Spec launcher keeps two startup caches under `/cache`,
 `/cache/sglang/bulk_plan` and `/cache/sglang/packed_scales`. The next FR-Spec
 boot reuses the cached scatter plan and packed expert scales. The launcher
 checks the mount and requires it to be writable by the running UID/GID. These
@@ -159,7 +159,8 @@ requested there by name instead of ignoring it.
 
 ## Start and verify
 
-From your launch folder, start the tested image with the default Flash-Next FR-Spec recipe. It needs only the target checkpoint. Start the release the launch files came from: with the 3.2.2 files above, that is the 3.2.2 image, whose release record names the verified digest.
+Start the 3.2.2 image from your launch folder. The default Flash-Next FR-Spec
+recipe needs only the target checkpoint.
 
 ```bash
 IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2'

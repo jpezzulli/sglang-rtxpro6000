@@ -109,7 +109,7 @@ no JSON to copy, no launch flag to keep in step and no wizard run needed.
 | `PENNYROYAL_PROFILE` | `next` | New setups default to the maintained native-MTP Flash-Next profile with FR-Spec (`next-plain` is the same without the map). As of 3.2 the two native-MTP Flash-Next profiles are the only maintained paths; `next-dflash2` and `27b` are **deprecated** but keep their existing recipes and stay selectable, and saved profile choices are always preserved (see [legacy profiles](#legacy-profiles)). |
 | `REPO_ROOT` / `VENV_PATH` | native: your checkout and its `.venv` | Recipes use `$REPO_ROOT/.venv/bin/sglang` and its Python. |
 | `SGLANG_EXE` / `PYTHON` | derived | Overrides for an environment outside the checkout. |
-| `CACHE_BASE` | native `~/.cache/pennyroyal`; container `/cache` mount | Compiler/JIT and runtime caches; recipes create subdirectories, including the `bulk_plan` and `packed_scales` directories of [startup caching](#startup-caching). Writable at launch, WSL2 note below. |
+| `CACHE_BASE` | native `~/.cache/pennyroyal`; container `/cache` mount | Writable root for compiler, runtime and [startup caches](#startup-caching). See the WSL2 note below. |
 | `NIXL_STORAGE_BASE` | native `~/.local/share/pennyroyal/nixl`; container `/nixl` mount | Persistent NIXL root; required only while `NIXL=on`. |
 
 <a id="capacity-and-memory"></a>
@@ -227,31 +227,27 @@ export PENNY_MM_PREPROCESS_CACHE_SIZE_MB=3072
 
 ### Startup caching
 
-The single-GPU FR-Spec launch keeps two directories for its warm start. The
-maintained native recipes and the maintained container startup files create
-them automatically under the runtime cache root the recipe already sets. A
-native launch uses `$CACHE_BASE/sglang`. The container uses `/cache/sglang`.
-There is no operator setting for them. Nothing here depends on NIXL. `NIXL=off`,
-or `--no-nixl` in `run.sh` with `NIXL=off` in the mounted startup file, changes
-nothing about them:
+On one GPU, FR-Spec automatically saves two kinds of startup data. Keep the
+same writable `$CACHE_BASE/sglang` directory across native restarts. In Docker,
+keep the same writable `/cache` mount. The files live under `/cache/sglang`.
 
-- `bulk_plan` holds the bulk expert-placement scatter plans. About 16 MiB for a
-  checkpoint on the 3.2.2 qualification. Later launches re-read the plan instead
-  of the shard headers.
-- `packed_scales` holds the validated packed expert scales. 48 entries totalling
-  3.88 GiB on that checkpoint. Only the packed runner writes here, so a launch
-  on the model's default scales creates nothing.
+| Directory | What Penny reuses | Space on the tested Flash-Next checkpoint |
+|---|---|---:|
+| `bulk_plan` | The plan for placing expert weights in GPU memory | 16 MiB |
+| `packed_scales` | Validated packed expert scales for 48 layers | 3.88 GiB |
 
-Every launch path requires a writable cache root, and `run.sh` and the container
-entrypoint check their mounts before starting. When NIXL is on, the disk tier
-keeps separate writable storage of its own. Deleting the two directories costs
-one re-pack and one re-read at the next start.
+The first start builds these files. Later starts validate them and rebuild
+missing or invalid entries. The model’s default scales skip `packed_scales`.
+
+NIXL uses separate writable storage for conversation history. Turning it off
+leaves both startup caches active. If you use `run.sh --no-nixl`, also set
+`NIXL=off` in the mounted startup file.
 
 ### Flash-Next FR-Spec settings
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNY_MOE_RUNNER_BACKEND` | `flashinfer_sm12x_nvfp4_penny` at TP1, `flashinfer_sm12x_nvfp4` at FR-Spec TP2 | The unset default packs FP8 expert scales losslessly at startup on the single-GPU FR-Spec launch, freeing GPU memory for the KV pool. Select `flashinfer_sm12x_nvfp4` at TP1 to use the model’s default FP8 scales. TP2 already uses them. Use `flashinfer_cutlass` for the TP2 control. Packed scales are created at startup. Use the default scales for live weight updates, CPU offload, or the CUDA IPC weight cache. Changing the selector requires a restart and preserves the prefix-cache format. |
+| `PENNY_MOE_RUNNER_BACKEND` | `flashinfer_sm12x_nvfp4_penny` at TP1, `flashinfer_sm12x_nvfp4` at FR-Spec TP2 | The unset default packs FP8 expert scales losslessly at startup on the single-GPU FR-Spec launch, freeing GPU memory for the KV pool. Select `flashinfer_sm12x_nvfp4` at TP1 to use the model’s default FP8 scales. TP2 already uses them. Use `flashinfer_cutlass` for the TP2 control. The first start creates packed scales. Later starts can [reuse them](#startup-caching). Use the default scales for live weight updates, CPU offload, or the CUDA IPC weight cache. Changing the selector requires a restart and preserves the prefix-cache format. |
 | `TOKENIZERS_PARALLELISM` | `true` | Enables the tokenizer's parallel path for eligible long text prompts. Set `false` to use serial tokenization, then restart. |
 
 Both settings can be exported for a native launch, saved through the container configurator, or set in the Compose `.env`.

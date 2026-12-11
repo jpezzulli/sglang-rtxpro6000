@@ -5,7 +5,7 @@
 ## Run Penny Royal 3.2
 
 - [Container](docker/pennyroyal/README.md): use the launch files that match the installed release.
-- [Native build](BUILD.md): install the tested source and dependencies, or upgrade a 3.1.7 environment.
+- [Native build](BUILD.md): install the tested source and dependencies or [upgrade from 3.2.1, 3.2.0 or 3.1.7](BUILD.md#update-an-existing-install).
 - [Native launch](RUN.md) and [guided setup](CONFIGURE.md): select the checkpoint, configure host paths and check the API.
 - [Configuration](CONFIGURATION.md): defaults, GPU visibility, width policy, cache budgets, API model identity and restart effects.
 - [3.2.1 release notes](RELEASE_NOTES_3.2.1.md) and [qualification record](release-3.2.1.json) cover the December 9 published release. [Published release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.1).
@@ -17,7 +17,7 @@ As of 3.2, 27B and all DFlash2 recipes are deprecated. Their saved IDs and earli
 
 ## 3.2.2 qualification
 
-On one RTX PRO 6000, source `0e1ce6eadcf` with packed expert scales, FR-Spec on native NEXTN, adaptive width at xhigh, six request slots, 36 Mamba slots and the 37 GB host cache held 1,335,936 GPU KV tokens. Native mean / sampled peak decode was 206.53 / 279.30 tok/s at one request and 652.89 / 759.88 across six. A cold 63,906-token prompt, kernels warm, reached first token 5.16 s after submission and answered `READY`, and a cold 489,921-token prompt reached first token in 42.94 s and returned all three needle answers; a fresh process restored 31,936 of 31,940 KV tokens with the Mamba state and again returned all three needle answers. Packed expert scales, the bulk scatter plan and the host PLE table are now reused or overlapped at startup, and the native and built-in container FR-Spec launch runs in one Python process. Focused testing: no new reasoning or throughput campaign, and the runs used source rather than a 3.2.2 image. [December 11 results](RESULTS.md#penny-royal-322) · [Release notes](RELEASE_NOTES_3.2.2.md)
+On one RTX PRO 6000, source `0e1ce6eadcf` with packed expert scales, FR-Spec on native NEXTN, adaptive width at xhigh, six request slots, 36 Mamba slots and the 37 GB host cache held 1,335,936 GPU KV tokens. Native mean / sampled peak decode was 206.53 / 279.30 tok/s at one request and 652.89 / 759.88 across six. A cold 63,906-token prompt, kernels warm, reached first token 5.16 s after submission and answered `READY`, and a cold 489,921-token prompt reached first token in 42.94 s and returned all three needle answers; a fresh process restored 31,936 of 31,940 KV tokens with the Mamba state and again returned all three needle answers. Packed expert scales, the bulk scatter plan and the host PLE table are now reused or overlapped at startup, and the native and built-in container FR-Spec launch runs in one Python process. These measurements come from focused native testing. [December 11 results](RESULTS.md#penny-royal-322) · [Release notes](RELEASE_NOTES_3.2.2.md)
 
 ## 3.2.1 qualification
 
