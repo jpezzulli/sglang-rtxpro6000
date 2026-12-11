@@ -3,7 +3,7 @@ services:
     # The published default is the release this file was qualified against, and an image
     # only carries the launch code it was built with: the expert-scale selector below is
     # read by the launch code of this source (docker build here), not by an older tag.
-    image: ${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1}
+    image: ${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2}
     # The marker is how that difference can be raised at all on this route: a bare
     # `docker compose up` runs the image's own startup code, so nothing newer is in a
     # position to object. Naming a selector asks the image to prove it reads one, an
@@ -44,12 +44,12 @@ services:
       # hatch. The 27b profile is unaffected (Triton GDN, no Next conversion).
       SGLANG_SM120_ONLINE_MXFP8: ${SGLANG_SM120_ONLINE_MXFP8:-}
       # Execution-path overrides for the two-rank FR-Spec launch, empty by default so
-      # the startup profile's own selection stands: at TP_SIZE=2 the 3.2.1 FR-Spec
-      # launch is the measured stack (the SM12x NVFP4 target runner, the four wide
-      # verify levers on, the 0.94 static fraction), wider than it the incumbent
-      # CUTLASS runner and the untouched levers, and on the plain NEXTN profile or in
-      # an image pinned before 3.2.1 the launch follows its own settings. At TP2
-      # the FR-Spec launcher accepts flashinfer_sm12x_nvfp4, the default there, and
+      # the startup profile's own selection stands: at TP_SIZE=2 the 3.2.2 FR-Spec
+      # launch is the same stack 3.2.1 shipped (the SM12x NVFP4 target runner, the
+      # four wide verify levers on, the 0.94 static fraction), wider than it the
+      # incumbent CUTLASS runner and the untouched levers, and on the plain NEXTN
+      # profile or in an image pinned before 3.2.1 the launch follows its own
+      # settings. At TP2 the FR-Spec launcher accepts flashinfer_sm12x_nvfp4, the default there, and
       # flashinfer_cutlass for the control; at TP1 an empty value selects the
       # lossless packed scales (flashinfer_sm12x_nvfp4_penny, the default there)
       # and naming flashinfer_sm12x_nvfp4 uses the model’s default scales. An

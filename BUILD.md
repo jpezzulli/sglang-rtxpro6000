@@ -2,6 +2,10 @@
 
 Build Penny Royal 3.2 for Qwen3.8 Flash-Next NVFP4 and its native NEXTN head on RTX PRO 6000 Blackwell. The December 3 qualification covered one GPU. Choose a [fresh install](#fresh-install) or [upgrade from 3.1.7](#update-an-existing-install).
 
+Penny Royal 3.2.2 is a release candidate. The `pennyroyal-v3.2.2` ref used below
+is cut at publication, so install `pennyroyal-v3.2.1` until it exists. [Draft
+notes](RELEASE_NOTES_3.2.2.md) · [Release record](release-3.2.2.json)
+
 For a prebuilt environment, use the
 [Penny Royal container guide](docker/pennyroyal/README.md). Its GitHub
 Actions-built image includes the toolchain and NIXL POSIX plugin; models and
@@ -31,7 +35,7 @@ Run this sequence in Bash. It creates a new checkout and Python environment,
 installs the build tools, then installs SGLang and its dependencies once:
 
 ```bash
-RELEASE_REF='pennyroyal-v3.2.1'
+RELEASE_REF='pennyroyal-v3.2.2'
 git clone https://github.com/jpezzulli/sglang-rtxpro6000.git pennyroyal
 cd pennyroyal
 git fetch origin tag "$RELEASE_REF"
@@ -80,7 +84,7 @@ Stop the server using this checkout and save any local edits before switching. T
 
 ```bash
 cd /path/to/pennyroyal
-RELEASE_REF='pennyroyal-v3.2.1'
+RELEASE_REF='pennyroyal-v3.2.2'
 git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
 source .venv/bin/activate
@@ -256,7 +260,7 @@ These are the versions used for the release. A fresh native install can
 resolve newer versions of unpinned packages. Use the release container for
 the packaged environment.
 
-The 3.2.1 pre-build inventory covered 232 native distributions on Python 3.12.13. Both images passed all 233 package checks, including the image-only `types-PyYAML` package. Each reported Penny Royal 3.2.1 from build revision `b98b459f0a9`. [3.2.1 release record](release-3.2.1.json)
+The 3.2.1 pre-build inventory covered 232 native distributions on Python 3.12.13. Both images passed all 233 package checks, including the image-only `types-PyYAML` package. Each reported Penny Royal 3.2.1 from build revision `b98b459f0a9`. The 3.2.2 baseline is the same 232 native distributions plus that one image-only addition, re-derived from the qualified candidate environment on December 11, 2026 with no shared runtime pin moved. [3.2.1 release record](release-3.2.1.json) · [3.2.2 record](release-3.2.2.json)
 
 <a id="operator-tuning"></a>
 

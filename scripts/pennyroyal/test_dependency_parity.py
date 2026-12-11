@@ -438,15 +438,19 @@ class DependencyParityTests(unittest.TestCase):
         # The stale editable metadata is provenance of the actual observation, not
         # a runtime source: check judges the checkout-derived version instead.
         self.assertEqual(
-            MANIFEST["packages"]["sglang"]["version"], "0.5.24.dev641+g87c35c28e"
+            MANIFEST["packages"]["sglang"]["version"], "0.5.24.dev848+g50e2de963"
         )
         self.assertEqual(
             MANIFEST["qualified"]["environment"],
-            "/opt/sglang/candidates/megamoe-3.2-20261202/venv",
+            "/opt/sglang/.worktrees/3.2.2-candidate/.venv",
+        )
+        self.assertEqual(
+            MANIFEST["qualified"]["interpreter"],
+            "/opt/sglang/.worktrees/3.2.2-candidate/.venv/bin/python",
         )
         self.assertEqual(
             MANIFEST["qualified"]["sglang_source"],
-            "8e3106c31d127c2422882853988fdfbb046cce8f",
+            "0e1ce6eadcf24143a9274debb22ed9fe0f43759d",
         )
         additions = sum(
             1
@@ -596,10 +600,14 @@ class DependencyParityTests(unittest.TestCase):
         )
         # The capture names the real qualified interpreter and imported source, not
         # the earlier editable origin's stale metadata.
-        self.assertEqual(QUALIFIED["inspected"], "2026-12-03")
+        self.assertEqual(QUALIFIED["inspected"], "2026-12-11")
+        self.assertEqual(
+            QUALIFIED["package_list_sha256"],
+            "0f570bd6dc484b08e6834c2d45aad5de1f7cc16db9f336364d0d93c14e0fe3c1",
+        )
         self.assertEqual(
             QUALIFIED["sglang_source"],
-            "8e3106c31d127c2422882853988fdfbb046cce8f",
+            "0e1ce6eadcf24143a9274debb22ed9fe0f43759d",
         )
         self.assertEqual(MODULE.ACCEPTED_HUMMING_INSTALLED, "0.1.10")
         self.assertEqual(
