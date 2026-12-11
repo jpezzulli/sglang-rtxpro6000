@@ -607,7 +607,7 @@ class DefaultModelLoader(BaseModelLoader):
     def _host_ram_weights_iterator(
         self,
         hf_weights_files: List[str],
-        source: "DefaultModelLoader.Source",
+        source: DefaultModelLoader.Source,
         **cpu_kwargs,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Host-RAM files: the CPU reader, or the experimental direct fill.
@@ -654,9 +654,7 @@ class DefaultModelLoader(BaseModelLoader):
         for path in hf_weights_files:
             if filler.classify(path):
                 if buffered_run:
-                    yield from self._cpu_weights_iterator(
-                        buffered_run, **cpu_kwargs
-                    )
+                    yield from self._cpu_weights_iterator(buffered_run, **cpu_kwargs)
                     buffered_run = []
                 entries = filler.fill(path)
                 if entries is not None:
@@ -860,8 +858,8 @@ class DefaultModelLoader(BaseModelLoader):
 
     @staticmethod
     def _attach_ple_direct_fill(
-        source: "DefaultModelLoader.Source", model: nn.Module
-    ) -> "DefaultModelLoader.Source":
+        source: DefaultModelLoader.Source, model: nn.Module
+    ) -> DefaultModelLoader.Source:
         """Bind the experimental direct filler to a startup-primary source.
 
         Attached only on the paths that own the freshly built model's first

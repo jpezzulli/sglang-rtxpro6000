@@ -554,7 +554,9 @@ class TestEarlyClaim(PleEarlyTestCase):
                     raise AssertionError("the test did not release the shard reader")
             return real(reader, path, entries)
 
-        with mock.patch.object(ple_direct_reader.EarlyPleReader, "_read_file", read_shard):
+        with mock.patch.object(
+            ple_direct_reader.EarlyPleReader, "_read_file", read_shard
+        ):
             self._start(ckpt)
             try:
                 raw, buf = self._claim(ckpt)
