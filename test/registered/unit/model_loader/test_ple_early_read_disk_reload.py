@@ -32,6 +32,16 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from test_ple_early_read import (
+    EARLY_ENV,
+    PADDING_ROWS,
+    SCALE_KEY,
+    _fp8_bytes,
+    _model_tree,
+    _raw,
+    _shard_key,
+    _write_shard,
+)
 
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
@@ -45,17 +55,6 @@ from sglang.srt.model_loader.weight_utils import safetensors_weights_iterator
 from sglang.srt.models import qwen4_exp
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-
-from test_ple_early_read import (
-    EARLY_ENV,
-    PADDING_ROWS,
-    SCALE_KEY,
-    _fp8_bytes,
-    _model_tree,
-    _raw,
-    _shard_key,
-    _write_shard,
-)
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -227,9 +226,9 @@ class PleEarlyReadDiskReloadTestCase(CustomTestCase):
         return tensors
 
     def _expected_bytes(self, tensors):
-        return b"".join(
-            _raw(tensors[i]) for i in range(_NUM_SYNC_SHARDS)
-        ) + b"\x00" * (PADDING_ROWS * self._dim)
+        return b"".join(_raw(tensors[i]) for i in range(_NUM_SYNC_SHARDS)) + b"\x00" * (
+            PADDING_ROWS * self._dim
+        )
 
     def _swap_payload(self, payload):
         """Replace the model's own shards in place: same paths, same shapes, new bytes."""
@@ -377,7 +376,6 @@ class PleEarlyReadDiskReloadTestCase(CustomTestCase):
             self.table.view(torch.uint8).numpy().tobytes(),
             self._expected_bytes(self._payloads["B"]),
         )
-
 
     def test_a_packed_layer_still_rejects_the_reload(self):
         """The real gate, not a stand-in: a layer holding the packed marker the
