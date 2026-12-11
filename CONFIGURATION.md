@@ -109,7 +109,7 @@ no JSON to copy, no launch flag to keep in step and no wizard run needed.
 | `PENNYROYAL_PROFILE` | `next` | New setups default to the maintained native-MTP Flash-Next profile with FR-Spec (`next-plain` is the same without the map). As of 3.2 the two native-MTP Flash-Next profiles are the only maintained paths; `next-dflash2` and `27b` are **deprecated** but keep their existing recipes and stay selectable, and saved profile choices are always preserved (see [legacy profiles](#legacy-profiles)). |
 | `REPO_ROOT` / `VENV_PATH` | native: your checkout and its `.venv` | Recipes use `$REPO_ROOT/.venv/bin/sglang` and its Python. |
 | `SGLANG_EXE` / `PYTHON` | derived | Overrides for an environment outside the checkout. |
-| `CACHE_BASE` | native `~/.cache/pennyroyal`; container `/cache` mount | Compiler/JIT and runtime caches; recipes create subdirectories. WSL2 note below. |
+| `CACHE_BASE` | native `~/.cache/pennyroyal`; container `/cache` mount | Compiler/JIT and runtime caches; recipes create subdirectories, including the `bulk_plan` and `packed_scales` directories of [startup caching](#startup-caching). Writable at launch, WSL2 note below. |
 | `NIXL_STORAGE_BASE` | native `~/.local/share/pennyroyal/nixl`; container `/nixl` mount | Persistent NIXL root; required only while `NIXL=on`. |
 
 <a id="capacity-and-memory"></a>
@@ -123,7 +123,7 @@ no JSON to copy, no launch flag to keep in step and no wizard run needed.
 | `MAX_RUNNING_REQUESTS` | per-profile table above | Admitted requests. Pinned to 4 on `27b`. |
 | `MAX_MAMBA_CACHE_SIZE` | per-profile table above | Recurrent-state slots; pinned to 24 on `27b`. The documented six-request Flash-Next shape is 6 / 36. |
 | `SGLANG_HICACHE_NIXL_MAX_CACHE_GB` | 0 (no cap) | Soft byte budget for the NIXL FILE cache, in GiB. This is a cleanup target (cleanup aims for 90% of the budget), not a hard quota, and it covers the active namespace only. **0 means uncapped, not disabled** — disabling is `NIXL=off`. Only meaningful while the disk tier is mounted. |
-| `NIXL` | `on` | Disk tier. `off` keeps the GPU radix cache and the RAM HiCache tier and deletes nothing; the NIXL root, config and storage arguments simply are not used. In the container, the choice must agree with `run.sh` (`--no-nixl` skips the `/nixl` mount). |
+| `NIXL` | `on` | Disk tier. `off` keeps the GPU radix cache and the RAM HiCache tier and deletes nothing; the NIXL root, config and storage arguments simply are not used. In the container, the choice must agree with `run.sh` (`--no-nixl` skips the `/nixl` mount). [Startup caching](#startup-caching) under `CACHE_BASE` is separate and stays on with `NIXL=off`. |
 | `PENNY_PLE_BACKEND` | `ram` | Flash-Next PLE table placement: RAM residency or an `nvme` snapshot streamed from SSD ([NVME-PLE.md](NVME-PLE.md)). Independent of `NIXL`; combining NVMe PLE with `NIXL=off` needs `run.sh --nvme-ple` for the io_uring permission. |
 | `PENNY_PLE_NVME_MODEL` | none | Prepared NVMe PLE snapshot directory. Meaningless for `27b`. |
 
@@ -222,6 +222,30 @@ export PENNY_MM_PREPROCESS_CACHE_SIZE_MB=3072
 | `NIXL_PREFIX` | unset | Adds `$NIXL_PREFIX/lib64` to `LD_LIBRARY_PATH` for non-system NIXL installs. |
 | `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | 4 | Host thread caps for the launched process; set larger to retain a deliberate configuration. |
 | `NUMPY_MADVISE_HUGEPAGE` | `0` | Avoids observed huge-page compaction stalls during CPU image-array allocation; `1` restores NumPy's default. Read at import, so changing it needs a restart. System huge-page policy and GPU pools are untouched. |
+
+<a id="startup-caching"></a>
+
+### Startup caching
+
+The single-GPU FR-Spec launch keeps two directories for its warm start. The
+maintained native recipes and the maintained container startup files create
+them automatically under the runtime cache root the recipe already sets. A
+native launch uses `$CACHE_BASE/sglang`. The container uses `/cache/sglang`.
+There is no operator setting for them. Nothing here depends on NIXL. `NIXL=off`,
+or `--no-nixl` in `run.sh` with `NIXL=off` in the mounted startup file, changes
+nothing about them:
+
+- `bulk_plan` holds the bulk expert-placement scatter plans. About 16 MiB for a
+  checkpoint on the 3.2.2 qualification. Later launches re-read the plan instead
+  of the shard headers.
+- `packed_scales` holds the validated packed expert scales. 48 entries totalling
+  3.88 GiB on that checkpoint. Only the packed runner writes here, so a launch
+  on the model's default scales creates nothing.
+
+Every launch path requires a writable cache root, and `run.sh` and the container
+entrypoint check their mounts before starting. When NIXL is on, the disk tier
+keeps separate writable storage of its own. Deleting the two directories costs
+one re-pack and one re-read at the next start.
 
 ### Flash-Next FR-Spec settings
 

@@ -2,9 +2,8 @@
 
 Build Penny Royal 3.2 for Qwen3.8 Flash-Next NVFP4 and its native NEXTN head on RTX PRO 6000 Blackwell. The December 3 qualification covered one GPU. Choose a [fresh install](#fresh-install) or [upgrade from 3.1.7](#update-an-existing-install).
 
-Penny Royal 3.2.2 is a release candidate. The `pennyroyal-v3.2.2` ref used below
-is cut at publication, so install `pennyroyal-v3.2.1` until it exists. [Draft
-notes](RELEASE_NOTES_3.2.2.md) · [Release record](release-3.2.2.json)
+Install Penny Royal 3.2.2 from the `pennyroyal-v3.2.2` ref used below.
+[Release notes](RELEASE_NOTES_3.2.2.md) · [Release record](release-3.2.2.json)
 
 For a prebuilt environment, use the
 [Penny Royal container guide](docker/pennyroyal/README.md). Its GitHub

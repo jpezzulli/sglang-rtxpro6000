@@ -1,6 +1,6 @@
 # Penny Royal 3.2
 
-> Penny Royal is an SGLang-derived runtime for long-context agents on NVIDIA RTX PRO 6000 Blackwell. The supported model is Qwen3.8 Flash-Next ModelOpt NVFP4 with its in-checkpoint NEXTN head and original checkpoint shard layout. User-repacked checkpoints are unsupported. The published release is 3.2.1, qualified on one 96 GB GPU. Penny Royal 3.2.2 is a release candidate: no tag, image or digest exists yet. Community TP2 GPU results cover the 3.2.0 TP2 test image, and both 3.2.1 and 3.2.2 carry CPU TP2 launch checks.
+> Penny Royal is an SGLang-derived runtime for long-context agents on NVIDIA RTX PRO 6000 Blackwell. The supported model is Qwen3.8 Flash-Next ModelOpt NVFP4 with its in-checkpoint NEXTN head and original checkpoint shard layout. User-repacked checkpoints are unsupported. Penny Royal 3.2.2 is the current release, qualified on one 96 GB GPU. Community TP2 GPU results cover the 3.2.0 TP2 test image, and both 3.2.1 and 3.2.2 carry CPU TP2 launch checks. The bulk scatter plan and the packed expert scales are kept as startup caches under the cache root, independent of NIXL. [Startup caching](CONFIGURATION.md#startup-caching)
 
 ## Run Penny Royal 3.2
 
@@ -9,15 +9,15 @@
 - [Native launch](RUN.md) and [guided setup](CONFIGURE.md): select the checkpoint, configure host paths and check the API.
 - [Configuration](CONFIGURATION.md): defaults, GPU visibility, width policy, cache budgets, API model identity and restart effects.
 - [3.2.1 release notes](RELEASE_NOTES_3.2.1.md) and [qualification record](release-3.2.1.json) cover the December 9 published release. [Published release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.1).
-- [3.2.2 draft notes](RELEASE_NOTES_3.2.2.md) and [release record](release-3.2.2.json) cover the December 11 release candidate, whose image and tag are pending.
+- [3.2.2 release notes](RELEASE_NOTES_3.2.2.md) and [release record](release-3.2.2.json) cover the current release.
 
 The default recipe is `next`, with FR-Spec on the native NEXTN head. `next-plain` uses the full proposal vocabulary. Defaults include TP1, medium reasoning, four active requests, 24 Mamba slots, a 32 GB HiCache budget and diagnostics off. The tiered policy uses width eight at C1 and four at C2+. The per-request limit is 524,288 tokens. The shared GPU KV pool is sized at startup. RAM PLE requires about 48 GiB of additional host RAM. NIXL FILE persistence is on by default.
 
 As of 3.2, 27B and all DFlash2 recipes are deprecated. Their saved IDs and earlier qualification records remain available. Legacy draft host-cache allocations are additional to the configured target budget. [Earlier profiles](CONFIGURATION.md#legacy-profiles)
 
-## 3.2.2 candidate qualification
+## 3.2.2 qualification
 
-On one RTX PRO 6000, source `0e1ce6eadcf` with packed expert scales, FR-Spec on native NEXTN, adaptive width at xhigh, six request slots, 36 Mamba slots and the 37 GB host cache held 1,335,936 GPU KV tokens. Native mean / sampled peak decode was 206.53 / 279.30 tok/s at one request and 652.89 / 759.88 across six. A cold 63,906-token prompt, kernels warm, reached first token 5.16 s after submission and answered `READY`, and a cold 489,921-token prompt reached first token in 42.94 s and returned all three needle answers; a fresh process restored 31,936 of 31,940 KV tokens with the Mamba state and again returned all three needle answers. Packed expert scales, the bulk scatter plan and the host PLE table are now reused or overlapped at startup, and the native and built-in container FR-Spec launch runs in one Python process; two warm boots were replying over the LAN in 2:47.6 and 2:13.8. Focused testing: no new reasoning or throughput campaign, and no 3.2.2 image yet. [December 11 results](RESULTS.md#penny-royal-322) · [Draft notes](RELEASE_NOTES_3.2.2.md)
+On one RTX PRO 6000, source `0e1ce6eadcf` with packed expert scales, FR-Spec on native NEXTN, adaptive width at xhigh, six request slots, 36 Mamba slots and the 37 GB host cache held 1,335,936 GPU KV tokens. Native mean / sampled peak decode was 206.53 / 279.30 tok/s at one request and 652.89 / 759.88 across six. A cold 63,906-token prompt, kernels warm, reached first token 5.16 s after submission and answered `READY`, and a cold 489,921-token prompt reached first token in 42.94 s and returned all three needle answers; a fresh process restored 31,936 of 31,940 KV tokens with the Mamba state and again returned all three needle answers. Packed expert scales, the bulk scatter plan and the host PLE table are now reused or overlapped at startup, and the native and built-in container FR-Spec launch runs in one Python process. Focused testing: no new reasoning or throughput campaign, and the runs used source rather than a 3.2.2 image. [December 11 results](RESULTS.md#penny-royal-322) · [Release notes](RELEASE_NOTES_3.2.2.md)
 
 ## 3.2.1 qualification
 

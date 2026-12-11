@@ -43,6 +43,10 @@ export NIXL_STORAGE_BASE=/path/to/persistent-nixl-root
 cd "$REPO_ROOT"
 ```
 
+The FR-Spec launcher keeps its startup caches in `bulk_plan` and
+`packed_scales` under `$CACHE_BASE/sglang`. `CACHE_BASE` must be writable, with
+or without NIXL. [Startup caching](CONFIGURATION.md#startup-caching)
+
 The scripts use `$REPO_ROOT/.venv/bin/sglang` and its Python interpreter. Set
 both overrides if the environment lives elsewhere:
 

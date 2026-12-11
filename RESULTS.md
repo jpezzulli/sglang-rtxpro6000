@@ -28,7 +28,7 @@ A fresh process restored **31,936 of 31,940 KV tokens** from NIXL FILE together 
 - **Comparison to 3.2.1.** The December 8 packed-scale run at `97cfa361d02` reported 210.05 / 381.27 at one request and 660.46 / 771.26 across six at a 32 GB host cache. The two launches differ in host cache size, source and start path, so that pairing is an observation and not a matched before-and-after.
 - **Topology.** Combined 3.2.2 testing covered TP1 on hardware and TP2 launcher configuration on CPU. The two-card GPU reports remain those of the preceding test image. [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
 
-[Release record](release-3.2.2.json) · [Draft release notes](RELEASE_NOTES_3.2.2.md)
+[Release record](release-3.2.2.json) · [Release notes](RELEASE_NOTES_3.2.2.md)
 
 ## Penny Royal 3.2.1
 

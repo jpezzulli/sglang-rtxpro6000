@@ -52,7 +52,7 @@ is copied out of the image and no image rebuild is needed.
 
 ## Get the launch files
 
-Use the launch files from the same release as the image. These commands download the Penny Royal 3.2.2 launcher and configuration templates. Penny Royal 3.2.2 is a release candidate: the `pennyroyal-v3.2.2` ref and the `v3.2.2` image tag both arrive at publication, so today's matched pair is the `pennyroyal-v3.2.1` launch files with the published 3.2.1 image. [Draft notes](../../RELEASE_NOTES_3.2.2.md) · [Release record](../../release-3.2.2.json)
+Use the launch files from the same release as the image. These commands download the Penny Royal 3.2.2 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.2.2.md) · [Release record](../../release-3.2.2.json)
 
 ```bash
 RELEASE_REF='pennyroyal-v3.2.2'
@@ -84,6 +84,13 @@ container. For example, if `/srv/models` is mounted at `/models`, the host's
 `/srv/models/MyCheckpoint` becomes `/models/MyCheckpoint`. The 27B and
 Flash-Next DFlash2 startups also need `DRAFT_MODEL`. RAM cache size, tensor-parallel size, request capacity,
 PLE placement and image preprocessing are in this startup file.
+
+The `/cache` mount also holds the launcher's startup caches,
+`/cache/sglang/bulk_plan` and `/cache/sglang/packed_scales`. The next FR-Spec
+boot reuses the cached scatter plan and packed expert scales. The launcher
+checks the mount and requires it to be writable by the running UID/GID. These
+caches do not use the NIXL disk tier.
+[Startup caching](../../CONFIGURATION.md#startup-caching)
 
 <a id="profiles-and-checks"></a>
 
@@ -152,14 +159,12 @@ requested there by name instead of ignoring it.
 
 ## Start and verify
 
-From your launch folder, start the tested image with the default Flash-Next FR-Spec recipe. It needs only the target checkpoint. Start the release the launch files came from: with the 3.2.2 files above, that is the 3.2.2 image, whose digest is recorded in the release record once the image is built and checked.
+From your launch folder, start the tested image with the default Flash-Next FR-Spec recipe. It needs only the target checkpoint. Start the release the launch files came from: with the 3.2.2 files above, that is the 3.2.2 image, whose release record names the verified digest.
 
 ```bash
 IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2'
 ./run.sh --image "$IMAGE"
 ```
-
-For the published 3.2.1 release, pair the 3.2.1 launch files with that release's verified digest instead: `IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88'`.
 
 For Compose, set `PENNYROYAL_IMAGE` to the same reference.
 

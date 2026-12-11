@@ -2,13 +2,14 @@
 
 ## 3.2.2 — faster single-GPU starts, one-process FR-Spec launch, kernel and upstream fixes
 
-*Release candidate, December 11, 2026. No `pennyroyal-v3.2.2` tag, image or digest exists yet; [3.2.1](RELEASE_NOTES_3.2.1.md) remains the published release.*
-
 Warm starts reuse the validated packed expert scales from disk, the target expert
 weights are placed in bulk with a cached scatter plan, and the host PLE table is
 read early and in parallel with the target weights, all with a stock-loader
 fallback where a topology is not covered. These are the single-GPU FR-Spec
-defaults with every override preserved; two-GPU startup is unchanged. The native
+defaults with every override preserved; two-GPU startup is unchanged. The two
+cache directories are `bulk_plan` and `packed_scales` under the launcher's
+runtime cache root, created automatically, NIXL on or off
+([startup caching](CONFIGURATION.md#startup-caching)). The native
 and built-in container FR-Spec launch now does its GPU grant guard and NIXL
 namespace derivation in the interpreter that calls the SGLang CLI. The 4,096-row
 packed prefill dispatch takes the 64-row gate/up tile, the SM120 MIX2 and FP8 GEMV
@@ -17,7 +18,7 @@ upstream corrections ride in: QSA MTP draft rows written valid-first
 (sgl-project/sglang#56455) and packed varlen PLE short-conv prefill
 (sgl-project/sglang#43032), both ported by Jim Smith. The tiered width policy and
 the diagnostics-off defaults are unchanged.
-[Draft release notes](RELEASE_NOTES_3.2.2.md) · [December 11 results](RESULTS.md#penny-royal-322) · [Release record](release-3.2.2.json)
+[Release notes](RELEASE_NOTES_3.2.2.md) · [December 11 results](RESULTS.md#penny-royal-322) · [Release record](release-3.2.2.json)
 
 ## 3.2.1 — more GPU KV capacity, parallel tokenization and TP2 FR-Spec
 
