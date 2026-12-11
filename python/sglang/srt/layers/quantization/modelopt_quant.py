@@ -2981,6 +2981,43 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             w13_weight_global_scale = scale_2.reshape(scale_2.shape[0])
 
         quant_info = getattr(layer, "_sm12x_nvfp4_quant_info", None)
+        scale_cache = None
+        if requested and not getattr(layer, "_sm12x_nvfp4_scales_packed", False):
+            # The opt-in warm start, asked here -- once, before prepare_weights reorders
+            # the scales, before the pack allocates anything and while the registered
+            # parameters still hold the checkpoint's own bytes, so the identity binds the
+            # loaded content and not this load's derived view of it. An unset cache
+            # directory answers None and the layer packs exactly as it did before; a
+            # re-packed reload is not asked at all (its parameters are placeholders and
+            # the runner keeps the container it already published).
+            from sglang.srt.layers.moe.moe_runner.sm12x_csf import ScaleGeometry
+            from sglang.srt.layers.moe.moe_runner.sm12x_csf_cache import (
+                layer_cache_request,
+            )
+            from sglang.srt.runtime_context import get_server_args
+
+            server_args = get_server_args()
+            scale_cache = layer_cache_request(
+                geometry=ScaleGeometry(
+                    experts=layer.num_local_experts,
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                ),
+                layer_id=layer.layer_id,
+                model_path=server_args.model_path,
+                quantization=self.quant_config.get_name(),
+                tp_size=server_args.tp_size,
+                rank=layer.moe_ep_rank,
+                moe_tp_rank=layer.moe_tp_rank,
+                scale_params=(
+                    layer.w13_weight_scale,
+                    layer.w2_weight_scale,
+                    layer.w13_weight_scale_2,
+                    layer.w2_weight_scale_2,
+                    layer.w13_input_scale_quant,
+                    layer.w2_input_scale_quant,
+                ),
+            )
         if quant_info is None:
             experts = Sm12xNvfp4Experts.build(
                 num_local_experts=layer.num_local_experts,
@@ -3009,6 +3046,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             intermediate_size=intermediate_size,
             runner_config=config,
             compress=requested,
+            scale_cache=scale_cache,
         )
         if quant_info.experts.scales is not None:
             self._release_sm12x_scale_parameters(layer, quant_info.experts.scales)
