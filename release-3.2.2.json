@@ -2,24 +2,18 @@
   "schema": "release-notes/3.2.2",
   "version": "3.2.2",
   "status": {
-    "is_draft": true,
-    "published": false,
-    "publication_approved": false,
-    "release_candidate": true,
-    "container": "Local and hosted builds verified. Versioned image promotion is pending release approval.",
-    "latest_published_release": {
-      "version": "3.2.1",
-      "tag": "pennyroyal-v3.2.1",
-      "release_url": "https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.1"
-    }
+    "is_draft": false,
+    "published": true,
+    "publication_approved": true,
+    "published_date": "2026-12-11",
+    "release_url": "https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.2"
   },
   "source": {
     "previous_release_tag": "pennyroyal-v3.2.1",
     "previous_release_commit": "dedee1858d1d4173cef65bfd460f9f100094dcbe",
-    "candidate_ref": "work/3.2.2-integrated",
     "native_qualified": "0e1ce6eadcf24143a9274debb22ed9fe0f43759d",
     "accepted": "2026-12-11",
-    "accepted_note": "Focused native qualification on December 11 used the launcher and runtime at native_qualified. The integrated revision includes startup defaults, bulk placement fallbacks and a v3 bulk plan.",
+    "accepted_note": "Focused native qualification used the December 11 source. The release adds automatic startup defaults, bulk placement fallbacks and a v3 bulk plan. The integrated revision passed native, local image and hosted image startup and tool checks.",
     "upstream_package_version": "0.5.24.dev864+gd8828e6a9",
     "image_build_revision": "d8828e6a9a9ad78e21589b83fc2febf32da856cd",
     "release_tag": "pennyroyal-v3.2.2",
@@ -147,75 +141,75 @@
       "number": 228,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/228",
       "change": "QSA MTP draft-decode rows valid-first (port of sgl-project/sglang#56455)",
-      "disposition": "included in integrated source, awaiting merge",
+      "disposition": "merged",
       "contributor": "Jim Smith (@jhsmith409)"
     },
     {
       "number": 229,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/229",
       "change": "Packed varlen PLE short-conv prefill (port of sgl-project/sglang#43032)",
-      "disposition": "included in integrated source, awaiting merge",
+      "disposition": "merged",
       "contributor": "Jim Smith (@jhsmith409)"
     },
     {
       "number": 231,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/231",
       "change": "Signal SM120 dependent launches at block exit",
-      "disposition": "included in integrated source, awaiting merge"
+      "disposition": "merged"
     },
     {
       "number": 232,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/232",
       "change": "Select M64 gate/up for 4,096-row packed expert prefill",
-      "disposition": "included in integrated source, awaiting merge"
+      "disposition": "merged"
     },
     {
       "number": 233,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/233",
       "change": "Support direct reads for Flash-Next host PLE shards",
-      "disposition": "included in integrated source, awaiting merge"
+      "disposition": "merged"
     },
     {
       "number": 234,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/234",
       "change": "Reuse validated packed expert scales on warm starts",
-      "disposition": "included in integrated source, awaiting merge"
+      "disposition": "merged"
     },
     {
       "number": 235,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/235",
       "change": "Overlap early RAM PLE reads with target weight loading",
-      "disposition": "included in integrated source, awaiting merge"
+      "disposition": "merged"
     },
     {
       "number": 236,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/236",
       "change": "Load TP1 Flash-Next experts in bulk",
-      "disposition": "included in integrated source, awaiting merge"
+      "disposition": "merged"
     },
     {
       "number": 237,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/237",
       "change": "Parallelize RAM PLE reads and defer host pinning",
-      "disposition": "included in integrated source, awaiting merge"
+      "disposition": "merged"
     },
     {
       "number": 238,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/238",
       "change": "Start native and built-in Docker FR-Spec in one Python process",
-      "disposition": "included in integrated source, awaiting merge"
+      "disposition": "merged"
     },
     {
       "number": 239,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/239",
       "change": "Update release references, baseline metadata and documentation",
-      "disposition": "included in integrated source, awaiting merge"
+      "disposition": "merged"
     },
     {
       "number": 240,
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/240",
       "change": "Enable automatic startup caching and parallel loading on single-GPU FR-Spec",
-      "disposition": "included in integrated source, awaiting merge"
+      "disposition": "merged"
     }
   ],
   "credits": {
@@ -315,6 +309,12 @@
             "list_orders"
           ]
         }
+      },
+      "release_tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2",
+      "promotion": {
+        "workflow": "https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48907264404",
+        "rebuilt": false,
+        "verified_index_digest": "sha256:2854461ec0bcac5d319524d5222d2b552bc9cbfab7a2cacbf767fa780312ba0e"
       }
     }
   }
