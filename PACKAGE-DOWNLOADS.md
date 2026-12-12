@@ -2,29 +2,30 @@
 
 Package: [`ghcr.io/jpezzulli/sglang-rtxpro6000`](https://github.com/users/jpezzulli/packages/container/package/sglang-rtxpro6000).
 Published: **2026-09-15**. First captured: **2026-09-16T12:21:06Z**.
-Latest capture: **2026-12-11T15:04:25Z**.
+Latest capture: **2026-12-12T14:47:17Z**.
 
 | Metric | Latest reported | Change from previous archived day |
 | --- | ---: | ---: |
-| Package total downloads | 24,846 | +231 |
-| Version `build-b976bb329cfc1376b7d4589d55871f586d460ad4`, `v2.5.0` | 1,345 | +12 |
-| Version `build-2d6689abdac6f200091e9aa1ae65e95b86d9dd82`, `v2.5.1` | 1,149 | +2 |
-| Version `build-5cd0818abf27cc524ee15b1fedb23070855d9ea6`, `v2.5.2` | 1,431 | +6 |
-| Version `build-d00d88efc8d6281b12be4f4073126aec95038c55`, `v2.5.3` | 1,897 | +7 |
-| Version `build-5d33142c1f3fd3df1548b9682f728fcdd8c7a710`, `v3.0.0` | 985 | +5 |
-| Version `build-6ade93c1a4c52b595ada318466bc41ae190b2709`, `v3.0.1` | 2,743 | +9 |
-| Version `build-6b501b800181756890561fe3107c2ed551c1d302`, `v3.0.2` | 724 | +17 |
+| Package total downloads | 25,041 | +195 |
+| Version `build-b976bb329cfc1376b7d4589d55871f586d460ad4`, `v2.5.0` | 1,345 | +0 |
+| Version `build-2d6689abdac6f200091e9aa1ae65e95b86d9dd82`, `v2.5.1` | 1,150 | +1 |
+| Version `build-5cd0818abf27cc524ee15b1fedb23070855d9ea6`, `v2.5.2` | 1,432 | +1 |
+| Version `build-d00d88efc8d6281b12be4f4073126aec95038c55`, `v2.5.3` | 1,901 | +4 |
+| Version `build-5d33142c1f3fd3df1548b9682f728fcdd8c7a710`, `v3.0.0` | 986 | +1 |
+| Version `build-6ade93c1a4c52b595ada318466bc41ae190b2709`, `v3.0.1` | 2,747 | +4 |
+| Version `build-6b501b800181756890561fe3107c2ed551c1d302`, `v3.0.2` | 736 | +12 |
 | Version `build-fe5f02ccacb50d3aea10bea2044a9816292e120f`, `v3.1.0` | 214 | +0 |
 | Version `build-94219ff8a381d54a827e0d488e6bc3233079e78d`, `v3.1.1` | 193 | +0 |
-| Version `build-fe35e1d817d1875c57d0cfa54c950427104b4d31`, `v3.1.2` | 421 | +11 |
+| Version `build-fe35e1d817d1875c57d0cfa54c950427104b4d31`, `v3.1.2` | 423 | +2 |
 | Version `build-ec1f64e850f31f33decee6d925ab2d57a52341c3`, `v3.1.3` | 724 | +0 |
-| Version `build-d777f943062c30d3a52cf247694d6276916b3d23`, `v3.1.4` | 355 | +0 |
+| Version `build-d777f943062c30d3a52cf247694d6276916b3d23`, `v3.1.4` | 357 | +2 |
 | Version `build-6825003f79580f54f433a8bdc0ca53b812f6dbee`, `v3.1.5` | 277 | +0 |
-| Version `build-470eada6c67f4096cb35b237b67e1d07f9dae1b6`, `v3.1.6` | 1,603 | +24 |
-| Version `build-c0f6a5372032031002629274efd8f3b7d452df0b`, `v3.1.7` | 458 | +1 |
-| Version `build-f51946489275906880cb8dde2ba3587073f18f24`, `v3.2.0` | 216 | +9 |
-| Version `build-b98b459f0a9ce3170a9b42714ffb8bf33e8d1673`, `build-cache`, `v3.2.1` | 78 | +17 |
-| Version `flashinfer-sm120-cache` | 0 | +0 |
+| Version `build-470eada6c67f4096cb35b237b67e1d07f9dae1b6`, `v3.1.6` | 1,617 | +14 |
+| Version `build-c0f6a5372032031002629274efd8f3b7d452df0b`, `v3.1.7` | 459 | +1 |
+| Version `build-f51946489275906880cb8dde2ba3587073f18f24`, `v3.2.0` | 221 | +5 |
+| Version `build-b98b459f0a9ce3170a9b42714ffb8bf33e8d1673`, `v3.2.1` | 92 | +14 |
+| Version `build-cache`, `build-d8828e6a9a9ad78e21589b83fc2febf32da856cd`, `v3.2.2` | 31 | — |
+| Version `flashinfer-sm120-cache` | 0 | — |
 
 These are GitHub package download counters, not unique users, successful installations, or repository clones. Container clients may fetch an index, platform manifests, and layers; builds and tests can also contribute downloads.
 
@@ -119,5 +120,6 @@ These are GitHub package download counters, not unique users, successful install
 | 2026-12-09 | 2026-12-09T11:20:10Z | 24,341 | +203 |
 | 2026-12-10 | 2026-12-10T14:27:22Z | 24,615 | +274 |
 | 2026-12-11 | 2026-12-11T15:04:25Z | 24,846 | +231 |
+| 2026-12-12 | 2026-12-12T14:47:17Z | 25,041 | +195 |
 
 GitHub exposes these counters on the public package pages. Its documented Packages REST responses provide package/version metadata but do not include download counters, so this collector validates and archives the public HTML representation. A markup change fails the package step loudly; the preceding repository-traffic step remains safely committed.
