@@ -68,11 +68,13 @@ COMPAT_ACCEPTED_SHA256 = (
 COMPAT_COMMIT = "c84ae2ff261d08bb212f5d72867185876d9d71e7"
 # The packed SM12x expert block scales (config 28 of the sm12x_csf experiment),
 # the modular-prefill producer staging that decodes the same container (message 2), and
-# the stand-in prepared-scale bindings that make the scratch startup-only (message 3).
+# the stand-in prepared-scale bindings that make the scratch startup-only (message 3),
+# and the approved 4096-row prefill tactic for the packed gate/up arm (message 4).
 CSF = "patches/sm12x-csf-source.patch"
 CSF_COMMIT = "5b43debbe2819b80851f1ba308ddb27d41e292a4"
 CSF_MODULAR_COMMIT = "506ca00550b2cc06f6ae99d5ff60efa44b6aa573"
 CSF_STAND_IN_COMMIT = "11edf86706bcffe9923abc8414993d23d5c4885a"
+CSF_M64_COMMIT = "b43f5318bf36af9c4a307d59e7129b16a488c2c5"
 CSF_REVISION = "19ec240100aba8b94c27df7e6f0604ceca740cc0"
 CSF_PATHS = (
     "flashinfer/fused_moe/cute_dsl/blackwell_sm12x/moe_nvfp4_w4a4.py",
@@ -275,7 +277,12 @@ def test_carried_mailboxes_are_the_accepted_source():
             "lineage": ["not an upstream FlashInfer change"],
         },
         CSF: {
-            "commits": [CSF_COMMIT, CSF_MODULAR_COMMIT, CSF_STAND_IN_COMMIT],
+            "commits": [
+                CSF_COMMIT,
+                CSF_MODULAR_COMMIT,
+                CSF_STAND_IN_COMMIT,
+                CSF_M64_COMMIT,
+            ],
             "paths": list(CSF_PATHS),
             "author": "Penny <Pennyroyal@agentmail.to>",
             "root": "..",
@@ -342,6 +349,16 @@ def test_carried_mailboxes_are_the_accepted_source():
     assert (
         csf_mailbox.count("+        if cutlass.const_expr(self.packed):") >= 2
     ), "both staging producers must skip their scale TMA"
+    # The fourth message's own rule: a runner-side tactic for one bucket, with the
+    # heuristic it overrides left where it stands and no new switch anywhere.
+    assert "+    def _packed_fc1_m64(" in csf_mailbox, "the tactic selector must ship"
+    assert (
+        "+PACKED_FC1_M64_SHAPE = (4096, 2560, 640, 512, 10)" in csf_mailbox
+    ), "the one measured dispatch, named"
+    assert (
+        "getenv" not in csf_mailbox[csf_mailbox.index(CSF_M64_COMMIT) :]
+    ), "the tactic arrives as the default, not as an environment switch"
+    assert "_moe_utils/heuristic" not in csf_mailbox, "the shared heuristic stays put"
     csf_files = {spec["path"]: spec for spec in csf_entry["files"]}
     assert (
         csf_files[CSF_PATHS[0]]["stock_sha256"] == CSF_STOCK_MOE_SHA
