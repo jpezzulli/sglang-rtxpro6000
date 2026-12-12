@@ -66,6 +66,14 @@ CONTROLLED = (
     # selects when nobody chooses and what a stale flag does to a launch, which is nothing.
     "PENNY_MOE_RUNNER_BACKEND",
     "SGLANG_SM12X_COMPRESSED_EXPERT_SCALES",
+    # The qualified TP1 load defaults: every check below says what the eligible
+    # launch sets them to and what every other launch leaves them, so none of
+    # them may leak in from the developer's shell.
+    "SGLANG_MOE_BULK_LOAD",
+    "SGLANG_MOE_BULK_PAGE_CACHE",
+    "SGLANG_PLE_EARLY_READ",
+    "SGLANG_PLE_DIRECT_FILL",
+    "SGLANG_SM12X_PACKED_SCALE_CACHE",
     "SERVED_MODEL_NAME",
     "QWEN_J_WIDE_FP8LIN",
     "QWEN_EP_HC_WIDE",
@@ -340,6 +348,305 @@ def test_frspec_tokenizer_parallelism_defaults_on_and_accepts_opt_out(tmp_path):
         "export TOKENIZERS_PARALLELISM=false\n"
         in (RECIPES / "serve-qwen38-27b-dflash2.sh").read_text()
     )
+
+
+def test_the_qualified_tp1_load_reaches_the_server_on_every_frspec_route(tmp_path):
+    # The single-device FR-Spec launch ships the fast front it was qualified on,
+    # on all three routes it can take: the native recipe, the image's own built-in
+    # profile, and the operator's mounted startup file. The bulk expert placement
+    # in its page-cache mode, the early host-RAM PLE read, and the packed-scale
+    # warm start under the launch's durable cache root, with the disk tier off --
+    # neither cache is a NIXL asset, and the direct fill stays nobody's default.
+    defaults = {"bulk_load": "1", "bulk_page_cache": "1", "ple_early_read": "1"}
+    # The disk tier is off on every route here; the image entry point still wants
+    # its root mounted, so the checks below say the launch wrote nothing into it.
+    unused_root = tmp_path / "nixl root off"
+    unused_root.mkdir(exist_ok=True)
+    config = prepared_config(
+        tmp_path, "start-flash-next-frspec.sh", nixl="off", with_nixl_config=False
+    )
+    routes = (
+        (
+            "native",
+            RECIPES / "serve-flash-next-frspec.sh",
+            {"through_entrypoint": False},
+        ),
+        ("mounted", config / "start-flash-next-frspec.sh", {}),
+        ("built-in", None, {"profile": "next"}),
+    )
+    for label, startup, kwargs in routes:
+        result, _, server_env, (_, cache, _) = launch(
+            tmp_path,
+            startup,
+            env=qualified_env(tmp_path, NIXL="off"),
+            nixl_root=unused_root,
+            **kwargs,
+        )
+        assert result.returncode == 0, (label, result.stderr)
+        assert {name: server_env[name] for name in defaults} == defaults, (
+            label,
+            server_env,
+        )
+        assert server_env["packed_scale_cache"] == f"{cache}/sglang/packed_scales", (
+            label,
+            server_env,
+        )
+        assert server_env["ple_direct_fill"] == "__unset__", (label, server_env)
+        # The warm start sits beside the bulk-plan directory the loader already
+        # uses, on the one durable mount the launch has, and the off disk tier
+        # stayed out of the launch: no namespace, no arguments, nothing written.
+        assert server_env["cache"] == f"{cache}/sglang", (label, server_env)
+        assert server_env["namespace"] == "unset", (label, server_env)
+        assert sorted(unused_root.iterdir()) == [], label
+
+
+def test_the_qualified_load_defaults_yield_to_the_operators_own_values(tmp_path):
+    # Every one of them is a default and not a decision. A spelled-out disable,
+    # the explicitly blank value that has always disabled each of these names,
+    # a cache directory of the operator's own, and the blank directory that is
+    # the warm start's own opt-out, all reach the server untouched on every
+    # FR-Spec route: the default replaces an unset name and nothing else.
+    config = prepared_config(tmp_path, "start-flash-next-frspec.sh")
+    routes = (
+        (
+            "native",
+            RECIPES / "serve-flash-next-frspec.sh",
+            {"through_entrypoint": False},
+        ),
+        ("mounted", config / "start-flash-next-frspec.sh", {}),
+        ("built-in", None, {"profile": "next"}),
+    )
+    for label, overrides, expected in (
+        ("disabled by name", "0", "false"),
+        # The blank form of the same decision: these three names have always
+        # read an exported empty as off, so the recipe must not paper over it.
+        ("disabled by blank", "", ""),
+    ):
+        values = {
+            "SGLANG_MOE_BULK_LOAD": overrides,
+            "SGLANG_MOE_BULK_PAGE_CACHE": expected,
+            "SGLANG_PLE_EARLY_READ": expected,
+        }
+        for startup, kwargs in (
+            (RECIPES / "serve-flash-next-frspec.sh", {"through_entrypoint": False}),
+            (config / "start-flash-next-frspec.sh", {}),
+            (None, {"profile": "next"}),
+        ):
+            result, _, server_env, _ = launch(
+                tmp_path, startup, env=qualified_env(tmp_path, **values), **kwargs
+            )
+            assert result.returncode == 0, (label, startup, result.stderr)
+            assert (server_env["bulk_load"], server_env["bulk_page_cache"]) == (
+                overrides,
+                expected,
+            ), (label, server_env)
+            assert server_env["ple_early_read"] == expected, (label, server_env)
+            # The untouched name still takes the qualified default.
+            assert server_env["packed_scale_cache"].endswith("/sglang/packed_scales"), (
+                label,
+                server_env,
+            )
+    opted_out = {
+        "SGLANG_MOE_BULK_LOAD": "0",
+        "SGLANG_SM12X_PACKED_SCALE_CACHE": "",
+    }
+    for label, startup, kwargs in routes:
+        result, _, server_env, _ = launch(
+            tmp_path, startup, env=qualified_env(tmp_path, **opted_out), **kwargs
+        )
+        assert result.returncode == 0, (label, result.stderr)
+        assert server_env["bulk_load"] == "0", (label, server_env)
+        # Empty stays empty: the directory's blank is the opt-out, not a gap
+        # the recipe default can fill.
+        assert server_env["packed_scale_cache"] == "", (label, server_env)
+    for label, startup, kwargs in routes:
+        result, _, server_env, _ = launch(
+            tmp_path,
+            startup,
+            env=qualified_env(tmp_path, SGLANG_SM12X_PACKED_SCALE_CACHE="/srv/scales"),
+            **kwargs,
+        )
+        assert result.returncode == 0, (label, result.stderr)
+        assert server_env["packed_scale_cache"] == "/srv/scales", (label, server_env)
+        assert server_env["bulk_load"] == "1", (label, server_env)
+
+
+def test_a_standalone_direct_fill_keeps_its_own_ple_read(tmp_path):
+    # The early read hands the rows to the host table before the direct filler
+    # runs, so a launch that opted into SGLANG_PLE_DIRECT_FILL on its own would
+    # silently lose the direct I/O it asked for. The recipe therefore names no
+    # early read over an enabled direct fill -- and only over an enabled one:
+    # the truthy answer is the runtime's, so 0, a blank and a non-word all keep
+    # the ordinary default, and an explicit early-read value always outranks the
+    # policy, which is how both routes are chosen together.
+    config = prepared_config(tmp_path, "start-flash-next-frspec.sh")
+    cases = (
+        ("standalone direct fill", {"SGLANG_PLE_DIRECT_FILL": "1"}, "__unset__"),
+        ("spelled with room", {"SGLANG_PLE_DIRECT_FILL": " TRUE "}, "__unset__"),
+        ("affirmative word", {"SGLANG_PLE_DIRECT_FILL": "yes"}, "__unset__"),
+        # Direct fill off in every non-truthy spelling: the early read defaults.
+        ("direct fill refused", {"SGLANG_PLE_DIRECT_FILL": "0"}, "1"),
+        ("direct fill blank", {"SGLANG_PLE_DIRECT_FILL": ""}, "1"),
+        ("direct fill not a word", {"SGLANG_PLE_DIRECT_FILL": "tr\x20ue"}, "1"),
+        # Both named: the operator's value stands, no substitution either way.
+        (
+            "both chosen",
+            {"SGLANG_PLE_DIRECT_FILL": "1", "SGLANG_PLE_EARLY_READ": "1"},
+            "1",
+        ),
+        (
+            "direct fill with the read refused",
+            {"SGLANG_PLE_DIRECT_FILL": "1", "SGLANG_PLE_EARLY_READ": "0"},
+            "0",
+        ),
+    )
+    for label, exported, early_read in cases:
+        for startup, kwargs in (
+            (RECIPES / "serve-flash-next-frspec.sh", {"through_entrypoint": False}),
+            (config / "start-flash-next-frspec.sh", {}),
+            (None, {"profile": "next"}),
+        ):
+            result, _, server_env, _ = launch(
+                tmp_path, startup, env=qualified_env(tmp_path, **exported), **kwargs
+            )
+            assert result.returncode == 0, (label, result.stderr)
+            assert server_env["ple_early_read"] == early_read, (label, server_env)
+            assert (
+                server_env["ple_direct_fill"] == exported["SGLANG_PLE_DIRECT_FILL"]
+            ), (
+                label,
+                server_env,
+            )
+            # The expert-side front does not touch PLE and still ships, packed
+            # warm start included.
+            assert server_env["bulk_load"] == "1", (label, server_env)
+            assert server_env["packed_scale_cache"].endswith("/sglang/packed_scales"), (
+                label,
+                server_env,
+            )
+
+
+def test_the_qualified_load_leaves_every_other_launch_alone(tmp_path):
+    # Isolation in both directions. The two-rank FR-Spec launch -- measured
+    # without this front -- and the plain NEXTN launch beside it gain no default,
+    # and a non-packed runner gains no warm start either. And the new startup
+    # file mounted on an image whose helper has never carried the selection
+    # boots the launch that image always gave: the guarded call skips a function
+    # it never had, and the older helper's own TP1 runner has no packed bytes to
+    # cache.
+    absent = {
+        "bulk_load": "__unset__",
+        "bulk_page_cache": "__unset__",
+        "ple_early_read": "__unset__",
+        "packed_scale_cache": "__unset__",
+    }
+    frspec_tp2 = (
+        prepared_config(tmp_path, "start-flash-next-frspec.sh", tp="2")
+        / "start-flash-next-frspec.sh"
+    )
+    for label, startup, kwargs in (
+        ("frspec tp2", frspec_tp2, {"env": qualified_env(tmp_path, TP_SIZE="2")}),
+        (
+            "plain mounted",
+            prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh",
+            {},
+        ),
+        ("plain built-in", None, {"profile": "next-plain"}),
+    ):
+        result, _, server_env, _ = launch(tmp_path, startup, **kwargs)
+        assert result.returncode == 0, (label, result.stderr)
+        assert {name: server_env[name] for name in absent} == absent, (
+            label,
+            server_env,
+        )
+        assert server_env["ple_direct_fill"] == "__unset__", (label, server_env)
+
+    # The warm start belongs to the packed runner alone: the single-device
+    # launch that names the model's default scales keeps the fast expert load
+    # and the early PLE read, and gets no cache root for bytes no reader opens.
+    result, argv, server_env, _ = launch(
+        tmp_path,
+        RECIPES / "serve-flash-next-frspec.sh",
+        through_entrypoint=False,
+        env=qualified_env(tmp_path, PENNY_MOE_RUNNER_BACKEND="flashinfer_sm12x_nvfp4"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4"], argv
+    assert server_env["bulk_load"] == "1", server_env
+    assert server_env["ple_early_read"] == "1", server_env
+    assert server_env["packed_scale_cache"] == "__unset__", server_env
+
+    root = image_root_without(tmp_path, "qfn-execution.sh")
+    (root / "configs" / "pennyroyal" / "qfn-execution.sh").write_text(
+        PUBLISHED_V320_HELPER
+    )
+    mounted = prepared_config(tmp_path, "start-flash-next-frspec.sh")
+    result, argv, server_env, _ = launch(
+        tmp_path,
+        mounted / "start-flash-next-frspec.sh",
+        env=qualified_env(tmp_path),
+    )
+    assert result.returncode == 0, result.stderr
+    # The launch that image always gave: the model's default scales, no fast front.
+    assert _runner_values(argv) == ["flashinfer_sm12x_nvfp4"], argv
+    assert {name: server_env[name] for name in absent} == absent, server_env
+
+
+def test_a_generated_frspec_launch_carries_the_qualified_load(tmp_path):
+    # The generated folder is a copy of the shipped startup file with the
+    # settings filled in, so the helper call comes along unchanged and the save
+    # needs no new setting of its own to keep the fast front.
+    sys.path.insert(0, str(REPO / "scripts" / "pennyroyal"))
+    import penny_config as pc  # noqa: E402
+
+    models, cache, nixl = host_dirs(tmp_path)
+    make_checkpoint(models / "gen-model", "generated")
+    env_file = tmp_path / "qualified-load.env"
+    env_file.write_text(
+        pc.serialize_env(
+            [
+                (
+                    "",
+                    sorted(
+                        {
+                            "HOST_MODELS_ROOT": str(models),
+                            "HOST_CACHE_BASE": str(cache),
+                            "HOST_NIXL_STORAGE_BASE": str(nixl),
+                            "LAUNCH_DIR": str(tmp_path / "generated qualified load"),
+                            "TARGET_MODEL": "/models/gen-model",
+                        }.items()
+                    ),
+                )
+            ],
+            header=(f"{pc.PROFILE_KEY}=next",),
+        )
+    )
+    plan = pc.build_plan(
+        "container",
+        pc.load_config("container", env_file, {}, REPO),
+        {},
+        repo_root=REPO,
+    )
+    assert [issue.message for issue in plan.errors] == []
+    pc.write_container_files(plan)
+    startup = plan.launch_dir / "config" / "start-flash-next-frspec.sh"
+    text = startup.read_text()
+    assert "declare -F pennyroyal_frspec_qualified_load" in text, text
+    startup.write_text(
+        text.replace(
+            "TARGET_MODEL=/models/gen-model", f'TARGET_MODEL="{models / "gen-model"}"'
+        )
+    )
+    result, _, server_env, (_, cache_root, _) = launch(
+        tmp_path, startup, env=qualified_env(tmp_path)
+    )
+    assert result.returncode == 0, result.stderr
+    assert server_env["bulk_load"] == "1", server_env
+    assert server_env["bulk_page_cache"] == "1", server_env
+    assert server_env["ple_early_read"] == "1", server_env
+    assert (
+        server_env["packed_scale_cache"] == f"{cache_root}/sglang/packed_scales"
+    ), server_env
 
 
 def test_the_host_boundary_forwards_the_tokenizer_opt_in(tmp_path):
@@ -1609,6 +1916,15 @@ exec "$REPO_ROOT/.venv/bin/sglang" "${server[@]}"
         'printf "wide_lmhead=%s\\n" "${QWEN_I_WIDE_LMHEAD:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "mqa_grp=%s\\n" "${QWEN_A_MQA_DEC_GRP:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "alloc_conf=%s\\n" "${PYTORCH_CUDA_ALLOC_CONF:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
+        # The qualified load switches as the server receives them. Every one of
+        # them tells an unset name (__unset__) apart from the explicitly empty
+        # value that has always disabled it: the default replaces the first and
+        # never the second.
+        'printf "bulk_load=%s\\n" "${SGLANG_MOE_BULK_LOAD-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "bulk_page_cache=%s\\n" "${SGLANG_MOE_BULK_PAGE_CACHE-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "ple_early_read=%s\\n" "${SGLANG_PLE_EARLY_READ-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "ple_direct_fill=%s\\n" "${SGLANG_PLE_DIRECT_FILL-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "packed_scale_cache=%s\\n" "${SGLANG_SM12X_PACKED_SCALE_CACHE-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "tokenizers_parallelism=%s\\n" "${TOKENIZERS_PARALLELISM:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "alloc_alias=%s\\n" "${PYTORCH_ALLOC_CONF:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
     )

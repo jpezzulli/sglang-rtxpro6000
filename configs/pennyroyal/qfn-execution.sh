@@ -80,6 +80,48 @@ pennyroyal_frspec_moe_runner() {
   export PENNY_MOE_RUNNER_BACKEND
 }
 
+# The qualified TP1 FR-Spec launch defaults the fast startup it was qualified
+# on; every other call is its own launch unchanged. Only TP1: TP2 and above get
+# none, and the plain NEXTN launcher never calls this. Bulk expert placement
+# ships in its page-cache mode -- the runtime's support matrix, RAM guard and
+# one-decline-line fallback stay its own -- and the early PLE read only for the
+# RAM table, because the NVMe overlay owns those bytes. The early read covers
+# the rows a direct fill writes, so a launch that enabled
+# SGLANG_PLE_DIRECT_FILL on its own keeps that route: no early read is named
+# over it (the truthy set is the runtime's), and an explicit early-read value is
+# still the operator's, which is how both are chosen together. The packed-scale
+# warm start belongs to the packed runner alone and lands beside the bulk-plan
+# directory the loader already uses, both under CACHE_BASE and so independent of
+# the NIXL disk tier. Every name is a default and never a decision: each
+# expansion is unset-only, because a blank bulk, page-cache or early-read value
+# has always disabled that path and a blank cache directory is the warm start's
+# own opt-out, so any exported value, in any spelling, reaches the server
+# untouched.
+pennyroyal_frspec_qualified_load() {
+  local tp_size="${1:-1}"
+  local ple_backend="${2:-ram}"
+  case "$tp_size" in
+    1) ;;
+    *) return 0 ;;
+  esac
+  export SGLANG_MOE_BULK_LOAD="${SGLANG_MOE_BULK_LOAD-1}"
+  export SGLANG_MOE_BULK_PAGE_CACHE="${SGLANG_MOE_BULK_PAGE_CACHE-1}"
+  if [[ "$ple_backend" == ram ]]; then
+    # The same truthy set, and the same strip, as the direct reader's _enabled:
+    # the answer must not depend on which side of the import asks.
+    local direct_fill="${SGLANG_PLE_DIRECT_FILL-}"
+    direct_fill="${direct_fill#"${direct_fill%%[![:space:]]*}"}"
+    direct_fill="${direct_fill%"${direct_fill##*[![:space:]]}"}"
+    case "${direct_fill,,}" in
+      1 | true | on | yes) ;;
+      *) export SGLANG_PLE_EARLY_READ="${SGLANG_PLE_EARLY_READ-1}" ;;
+    esac
+  fi
+  if [[ "${PENNY_MOE_RUNNER_BACKEND:-}" == flashinfer_sm12x_nvfp4_penny ]]; then
+    export SGLANG_SM12X_PACKED_SCALE_CACHE="${SGLANG_SM12X_PACKED_SCALE_CACHE-${CACHE_BASE:?Set CACHE_BASE to the durable compiler-cache root}/sglang/packed_scales}"
+  fi
+}
+
 # The static memory fraction of the FR-Spec launch line, which only that recipe
 # selects: 0.97 is the value it has carried since the retained-MTP configuration
 # update and stays the answer on the single qualified device and everywhere wider.
