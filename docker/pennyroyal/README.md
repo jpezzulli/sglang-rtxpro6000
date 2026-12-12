@@ -41,6 +41,12 @@ is copied out of the image and no image rebuild is needed.
   (`incoai/Qwen3.8-Flash-Next-DFlash2`); the 27B profile needs the 27B DFlash2
   draft.
 - Writable cache directories owned by the UID/GID you will run as.
+- <a id="selinux-hosts"></a>**SELinux hosts.** On a host whose container engine
+  enables SELinux confinement, UID/GID ownership alone may not be enough for the
+  container to reach its bind mounts. The engine must be permitted to read the
+  model and startup mounts and to write the cache mount and the NIXL mount while
+  the disk tier is on. Ask the host administrator to check the existing labels
+  and ownership of those directories before the first launch.
 - Enough host RAM: Flash-Next defaults to 32 GB HiCache plus about 48 GiB RAM
   PLE; 27B defaults to 96 GB HiCache. On either DFlash2 profile the draft keeps
   its own host cache on top of that figure - the recorded 27B launch spent about
@@ -248,5 +254,4 @@ New installations can use the `run.sh` and host startup files above.
 <a id="pennyroyal-container"></a>
 <a id="prerequisites"></a>
 <a id="release-builds"></a>
-<a id="selinux-hosts"></a>
 <a id="wsl2"></a>

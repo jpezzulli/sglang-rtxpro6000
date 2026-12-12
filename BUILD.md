@@ -28,7 +28,9 @@ not the driver or operating-system toolchain. The
 
 The launch recipes require substantial host RAM and disk space; see
 [host memory and first start](RUN.md#host-memory-and-first-start).
-HiCache/NIXL also requires the separate [NIXL POSIX installation](#nixl-posix).
+The [NIXL POSIX installation](#nixl-posix) below is optional. It serves the disk
+tier, which is on by default. With `NIXL=off` the GPU radix cache and the
+host-RAM HiCache tier need no NIXL packages.
 
 ## Fresh install
 
@@ -71,11 +73,12 @@ It compiles once per environment, needs the CUDA 13.3 compiler and Ninja, and
 uses the shared job budget below. Users of the prebuilt image run nothing: the
 image contains the module its own build compiled from these sources.
 
-Next, complete [NIXL POSIX](#nixl-posix) if it is not already installed,
-[download your checkpoints](#reference-and-measured-checkpoints), then follow
-[RUN.md](RUN.md#configure-and-run) to save your settings and start the server.
-The build helper uses four parallel jobs by default. Set `PENNY_BUILD_JOBS`
-before sourcing it to change that; compiler paths can also be overridden.
+Next, complete [NIXL POSIX](#nixl-posix) if you use the disk tier and it is not
+already installed, [download your checkpoints](#reference-and-measured-checkpoints),
+then follow [RUN.md](RUN.md#configure-and-run) to save your settings and start the
+server. Skip NIXL when you launch with `NIXL=off`. The build helper uses four
+parallel jobs by default. Set `PENNY_BUILD_JOBS` before sourcing it to change
+that; compiler paths can also be overridden.
 
 ## Update an existing install
 
@@ -148,6 +151,11 @@ The namespace helper chooses a fresh NIXL cache identity for changed source;
 do not manually point it at an older namespace.
 
 ## NIXL POSIX
+
+This install is optional. It provides the disk tier of the conversation cache
+(`NIXL=on`, the default). With `NIXL=off` the GPU radix cache and the host-RAM
+HiCache tier run without it, and you can skip this section and its package check
+below. RUN.md covers the switch on every launch route.
 
 The native NIXL build used upstream commit
 `aecbc3846d92c34c7507a58d776e1fda50ff4fba`, release mode, the supported RTX
@@ -238,7 +246,7 @@ Check the installed package identities from the activated environment:
 ```bash
 python - <<'PY'
 import importlib.metadata as m
-for name in ("sglang", "torch", "flashinfer-python", "nixl-cu13"):
+for name in ("sglang", "torch", "flashinfer-python"):
     print(name, m.version(name))
 PY
 nvcc --version
@@ -246,13 +254,27 @@ gcc-15 --version
 .venv/bin/python scripts/pennyroyal/flashinfer/install.py --check
 ```
 
-The last command prints the accepted source commits, the installed SM120
+The FlashInfer `install.py --check` command above prints the accepted source commits, the installed SM120
 module path, size and SHA-256, and the state of the optional flashinfer-cubin
 payload (pruned, or absent when the wheel is not installed). It fails on a
 stock FlashInfer source tree, on an unexpected FlashInfer version, on an
 environment where the module was never built, and on a cubin wheel that still
 carries the unsupported trtllm-gen payload the packaging step prunes; rerun
 the step itself to prune it.
+
+On an installation that uses the disk tier, check the NIXL packages the same way:
+
+```bash
+python - <<'PY'
+import importlib.metadata as m
+for name in ("nixl", "nixl-cu13"):
+    print(name, m.version(name))
+PY
+```
+
+A native install launched with `NIXL=off` can omit that second check, whether or
+not the packages are installed. The container keeps its strict parity gate
+with both entries pinned.
 
 Then start a real profile with [RUN.md](RUN.md). Confirm the resolved backends,
 KV dtypes, state pools, and CUDA graphs before measuring. `/health` verifies the

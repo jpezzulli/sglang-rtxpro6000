@@ -8,7 +8,8 @@ if you try it.
 
 The assistant asks about your model, GPU, paths and cache settings, shows your
 choices, then saves files and prints what to run. It does not download models,
-install packages or start a server.
+install packages or start a server. Generated files work best with the matching
+runtime or image.
 
 ## Before you start
 
@@ -48,7 +49,7 @@ saved configuration with `./run-penny --config /path/to/file.env --show-config`.
 ./configure-penny --container
 ```
 
-The default container image is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2`. To select the exact build, paste the full image reference from the container guide into **Expert: which container image to start** (`PENNYROYAL_IMAGE`) before saving. [Container guide](docker/pennyroyal/README.md#start-and-verify)
+The default container image is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2`. The image question sits in the advanced section as **which container image to start** (`PENNYROYAL_IMAGE`). Paste the full image reference from the container guide there to select the exact build before saving. [Container guide](docker/pennyroyal/README.md#start-and-verify)
 
 Saving creates a **new timestamped folder** containing the host `run.sh`,
 startup/configuration files, and the saved settings. Use the printed command
@@ -77,8 +78,8 @@ and manage the files yourself. Restart the server to apply changed settings.
   setups also accept a list of distinct GPU UUIDs. An image-processing sidecar
   needs its own entry if it runs outside the model ranks. For example, reserve
   `0,1,2` for two model ranks and a sidecar on `cuda:2`.
-- **Expert scales.** One-GPU FR-Spec uses packed scales by default. Two-GPU
-  FR-Spec uses the model’s default scales. If a saved or exported
+- **Expert scales.** One-GPU FR-Spec packs expert scales by default. Two-GPU
+  FR-Spec uses the model’s default FP8 expert scales. If a saved or exported
   `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny` prevents a two-GPU
   launch, clear it and regenerate the folder. The plain NEXTN recipe uses CUTLASS.
 - **Checking a container setup.** `--check` reads the device selection, rank
@@ -141,10 +142,15 @@ checkout, and use its printed command when you are ready to switch.
 
 A saved container setting that names an image explicitly (`PENNYROYAL_IMAGE=`)
 survives every later save: setup keeps your choice rather than moving you to a
-new release. Before regenerating with a new checkout, update that line to the new
-image or delete it to take the new default, because generated startup files
-belong to the image they were generated with and the new ones will not run on an
-older image. Staying on an older image is fine: keep using that release's setup
+new release. Verify the pin against the container guide for your release before
+saving. A launch works best with the startup files and image from the same
+release. The mounted FR-Spec startup script skips the optional startup helper an
+older image does not carry, so an untouched launch keeps working there, and a
+feature you request explicitly, such as the shared image preprocessing cache, can
+fail on an image that predates it. Before regenerating with a new checkout, point
+the pin at the image you will run: generated startup files belong to the release
+they were generated with and are untested against other images. Staying on an
+older image is fine: keep using that release's setup
 files for it. Either way a save writes a fresh folder, and the files you already
 have stay as they were.
 

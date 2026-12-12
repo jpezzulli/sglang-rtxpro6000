@@ -1,6 +1,6 @@
 # Run Penny Royal on RTX PRO 6000 Blackwell
 
-Penny Royal 3.2 supports Qwen3.8 Flash-Next NVFP4 with its native NEXTN prediction head on RTX PRO 6000 Blackwell. Use `next` for the default FR-Spec recipe or `next-plain` for the same head with its full vocabulary. The December 3 qualification covered one inference GPU. Two-GPU serving awaits field confirmation.
+Penny Royal 3.2 supports Qwen3.8 Flash-Next NVFP4 with its native NEXTN prediction head on RTX PRO 6000 Blackwell. Use `next` for the default FR-Spec recipe or `next-plain` for the same head with its full vocabulary. The December 11 3.2.2 qualification covered one inference GPU, with CPU-only TP2 launch checks. TP2 launch defaults come from community field reports on the `3.2.0-tp2-test` image and the 3.2.1 release ([discussion #215](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)).
 
 The OpenAI-compatible model name is `pennyroyal`. Set `SERVED_MODEL_NAME` to use your own alias. The configurator preserves saved legacy profile IDs. [Model settings](CONFIGURATION.md#models-paths-and-identity)
 
@@ -47,6 +47,10 @@ On one GPU, the FR-Spec launcher keeps its startup caches in `bulk_plan` and
 `packed_scales` under `$CACHE_BASE/sglang`. `CACHE_BASE` must be writable, with
 or without NIXL. [Startup caching](CONFIGURATION.md#startup-caching)
 
+For native use without disk-backed conversation caching, export `NIXL=off` and
+omit `NIXL_STORAGE_BASE`. Keep `CACHE_BASE` writable.
+[Docker uses two settings](docker/pennyroyal/README.md#optional-disk-caching).
+
 The scripts use `$REPO_ROOT/.venv/bin/sglang` and its Python interpreter. Set
 both overrides if the environment lives elsewhere:
 
@@ -63,7 +67,8 @@ export NIXL_PREFIX=/path/to/nixl-prefix
 export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
-Review the sample NIXL watermarks before first use. The storage directory must
+If NIXL is enabled, review the sample NIXL watermarks before first use. The
+storage directory must
 be writable, and its filesystem must support the configured O_DIRECT/io_uring
 path.
 
@@ -95,6 +100,17 @@ cd "$REPO_ROOT"
 export TARGET_MODEL=/path/to/RadixArk-Qwen3.8-Flash-Next-NVFP4
 "$REPO_ROOT/configs/pennyroyal/serve-flash-next-frspec.sh"
 ```
+
+On TP2 the same recipe keeps the SM12x runner, selects the model's default FP8
+expert scales, and launches at a 0.94 static memory fraction. Reports on the
+`3.2.0-tp2-test` image hit an out-of-memory failure on the second cold prefill at
+the 0.97 used at TP1, and later 3.2.1 release reports completed at 0.94.
+CUTLASS stays selectable as the TP2 control. Serving evidence for two GPUs is
+still the field reports
+([community results](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) ·
+[discussion #215](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)).
+3.2.2 covers TP2 through CPU launch checks, and single-GPU serving evidence for
+3.2.2 is the December 11 run ([RESULTS.md](RESULTS.md#penny-royal-322)).
 
 The launcher verifies the bundled 65,536-ID FR-Spec map and reference tokenizer,
 then includes the map hash in the NIXL namespace. The reduced draft vocabulary
@@ -133,23 +149,26 @@ at the next start. See
 [CONFIGURATION.md](CONFIGURATION.md#speculation-width-policy) for what each
 choice runs and launches.
 
-FR-Spec selects 65,536 target-head rows and their scales when online FP8 is active. The shared KV pool is sized at startup.
-SGLang profiles the free GPU memory and fits the pool inside the static memory
-fraction the launch sets, before the graphs are captured. The older qualified
+FR-Spec selects 65,536 target-head rows and their scales when online FP8 is active. The shared KV pool is sized at
+startup. SGLang profiles the free GPU memory and fits the pool inside the static
+memory fraction the launch sets, before the graphs are captured. The pool is
+shared, so six 524,288-token requests need not fit together. The older qualified
 single-GPU boot reported 824,384 KV tokens, and that launch had asked for
-exactly that cap. Left unset, the December 3 TP1 qualification resolved an
-automatically sized pool of **1,134,720 tokens** on the six-request shape
-(see [RESULTS.md](RESULTS.md#penny-royal-32-december-3-2026)); the four-request
-default resolves to whatever the machine fits. Context is 524,288 tokens with
-four concurrent requests and 24 Mamba slots. During startup, confirm the token
-map, reduced draft head, graphs, and state pools in the resolved server output.
+exactly that cap. The December 11 3.2.2 single-GPU run resolved **1,335,936
+tokens** with packed scales on a six-request shape under the `adaptive` policy
+([RESULTS.md](RESULTS.md#penny-royal-322)). The four-request default resolves to
+whatever the machine fits. Capacity guidance lives in
+[MEMORY-AND-PERSISTENCE.md](MEMORY-AND-PERSISTENCE.md#what-fit-in-322). Context
+is 524,288 tokens with four concurrent requests and 24 Mamba slots. During
+startup, confirm the token map, reduced draft head, graphs, and state pools in
+the resolved server output.
 
 ## Launch 27B with DFlash2
 
 > **Deprecated in 3.2.** The recipe and saved profile ID remain available. The last qualification covered the October 27 candidate. Allow space for the draft host cache beyond the 96 GB target/Mamba budget. The measured extra allocation was 24.83 GB. [Historical qualification](RELEASE_NOTES_3.1.3.md)
 
 Use the official Qwen reference target, or the measured public alternative in
-[BUILD.md](BUILD.md#reference-and-measured-checkpoints), with the separate
+[the 3.1.7 build guide](https://github.com/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-v3.1.7/BUILD.md#reference-and-measured-checkpoints), with the separate
 DFlash2 draft:
 
 ```bash
@@ -273,7 +292,7 @@ For Flash-Next, confirm:
   slots for the optional C6 profile, with zero intermediate speculative SSM;
 - FlashInfer GDN decode/prefill, WY output-only verification, and a separate accepted-state recovery replay;
 - QSA sparse decode through FlashInfer XQA, JIT top-k on the reference geometry, and native-MTP index sharing;
-- FlashInfer SM12x NVFP4 target MoE by default on FR-Spec TP1 and TP2. Plain NEXTN uses CUTLASS, which is also available as a TP2 override. The native NEXTN head uses BF16 CUTLASS experts;
+- FlashInfer SM12x NVFP4 target MoE by default on FR-Spec TP1 and TP2. Plain NEXTN uses CUTLASS, which is also selectable as the FR-Spec TP2 control. The native NEXTN head uses BF16 CUTLASS experts;
 - recovery graphs for batch sizes 1-4 by default, or 1-6 with C6; and
 - attached KV, Mamba/PLE, and QSA HiCache pools.
 
@@ -391,7 +410,7 @@ details.
 export MAX_TOTAL_TOKENS=1000000
 ```
 
-This v2.5.0 setting was tested with online FP8, RAM PLE, CPU media
+This v2.5.0 setting was measured with online FP8, RAM PLE, CPU media
 preprocessing, and only the RTX PRO 6000 visible. The runtime allocated
 1,000,000 KV tokens, retained 524,288-token context, captured the normal
 graphs, and passed warmup/schema/tools, 64K/490K retrieval, fixed-output C1/C4,
@@ -404,9 +423,10 @@ preprocessing with this pool to leave more GPU memory for requests.
 Leave `MAX_TOTAL_TOKENS` unset or blank and both Flash-Next recipes take the
 pool size SGLang profiles from the free memory, within the static memory
 fraction the recipe sets. The 824,384-token figure in the records below is the
-older FR-Spec boot that asked for exactly that cap; left unset, the December 3
-TP1 qualification resolved a 1,134,720-token automatic pool on the six-request
-shape (see [RESULTS.md](RESULTS.md#penny-royal-32-december-3-2026)). See
+older FR-Spec boot that asked for exactly that cap; left unset, both recipes
+size the pool from the memory they profile. See
+[MEMORY-AND-PERSISTENCE.md](MEMORY-AND-PERSISTENCE.md#what-fit-in-322) for the
+resolved pools and
 [RESULTS.md](RESULTS.md#explicit-1000000-token-capacity-option) for the explicit
 cap timings.
 
@@ -424,7 +444,11 @@ export MAX_RUNNING_REQUESTS=6
 export MAX_MAMBA_CACHE_SIZE=36
 ```
 
-Leave `MAX_TOTAL_TOKENS` unset for automatic sizing. The December 3 launch resolved 1,134,720 shared KV tokens at C6. An earlier A4000 preprocessing setup resolved 1,034,176 with an explicit 1,048,576-token cap. [Measured configurations](RESULTS.md)
+Leave `MAX_TOTAL_TOKENS` unset for automatic sizing. The pool is shared across
+the six requests. An earlier dated run with an A4000 preprocessing card resolved
+1,034,176 tokens under an explicit 1,048,576-token cap.
+[Capacity guidance](MEMORY-AND-PERSISTENCE.md#what-fit-in-322) ·
+[Measured configurations](RESULTS.md)
 
 CPU preprocessing is the single-GPU default. A secondary GPU is another way
 to keep media preprocessing off the model GPU; see
@@ -436,7 +460,7 @@ graphs in the startup output.
 
 ## Launch Flash-Next without FR-Spec (alternative)
 
-Choose `next-plain` to run native NEXTN with the full proposal vocabulary. This recipe uses the same target and context length. Its target experts use CUTLASS and its static memory fraction is 0.981, compared with 0.97 for FR-Spec.
+Choose `next-plain` to run native NEXTN with the full proposal vocabulary. This recipe uses the same target and context length. Its target experts use CUTLASS and its static memory fraction is 0.981 at every topology. FR-Spec compares at 0.97 on one GPU and 0.94 on two.
 
 ```bash
 cd "$REPO_ROOT"
@@ -493,16 +517,9 @@ export DRAFT_MODEL=/path/to/incoai-Qwen3.8-Flash-Next-DFlash2
 | Target verification | FlashInfer linear-attention verify (`--linear-attn-verify-backend flashinfer`, fixed in the recipe; no operator toggle) |
 | State and host cache | 36 Mamba slots for 6 requests; RecoverSSM `none`; 32 GB HiCache; NIXL POSIX |
 
-This is the qualified Flash-Next path on RTX PRO 6000 at TP1: resident rowwise
-FP8, the FR-Spec map, FlashInfer verification of accepted draft tokens, and the
-fixed 6-at-C1 / 4-at-C2-and-above routing described above. DFlash2 offers more
-token-pool capacity; we are still evaluating performance across concurrency
-levels. The model card's own numbers were taken against the official FP8 target
-on one GB300 at block 4, so they still say nothing about this NVFP4, SM120,
-six-request stack — read your resolved token pool and request admission in the
-startup output on your first boot. TP1 is the qualified default. The TP2 defaults
-come from community runs of `v3.2.0-tp2-test`. Two-GPU qualification of 3.2.2
-remains open.
+Flash-Next with DFlash2 was experimental in 3.1 and deprecated in 3.2. Its
+separate draft cache adds to the target's host memory budget.
+[Legacy settings](CONFIGURATION.md#legacy-profiles)
 
 ## CPU, model-GPU, or secondary-GPU media preprocessing
 
