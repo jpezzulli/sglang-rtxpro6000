@@ -316,7 +316,7 @@ See the [3.0 release notes](RELEASE_NOTES_3.0.md) for technical details, direct
 contributor acknowledgements and results, or the [machine-readable record](release-3.0.json).
 
 The entries below are retained history. They keep their original labels and
-source references; use the 3.0 notes for the current release's change list.
+source references. See the [latest release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest) for current changes.
 
 
 The exact v2.5.3 executable source is recorded in [PROVENANCE.md](PROVENANCE.md).

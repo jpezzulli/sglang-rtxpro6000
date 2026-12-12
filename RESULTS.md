@@ -16,18 +16,25 @@ The December 11 native qualification used source `0e1ce6eadcf`, one RTX PRO 6000
 | 1 | 206.53 | 279.30 | 157 eligible |
 | 6, full-batch aggregate | 652.89 | 759.88 | 146 with all six generating |
 
+Both rows use the elapsed-weighted mean and the highest eligible sample as the
+peak, over complete native intervals at the requested concurrency throughout,
+the six-request row excluding batch fill and drain, as defined in
+[How we measure current Penny performance](#how-we-measure-current-penny-performance).
+The run recorded 157 and 146 eligible intervals. This was a focused decode
+check, not a re-run of the throughput campaign.
+
 | Cold prompt | Scheduler prefill tok/s | Client time to first token | Result |
 |---|---:|---:|---|
 | 63,906 tokens, after kernel warmup | 14.35K | 5.16 s | `READY` |
 | 489,921 tokens | 12.84K | 42.94 s | 3/3 needle answers |
 
-A fresh process restored **31,936 of 31,940 KV tokens** from NIXL FILE together with the Mamba state, and all three needle answers in the prompt came back. The dependent tool-call and vision checks passed.
+The cold 489,921-token prompt returned all three keys. In a separate restart check, a fresh process restored **31,936 of 31,940 KV tokens** and Mamba state from NIXL FILE and returned all three keys. The dependent tool-call and vision checks passed.
 
 - **Start-up.** Two warm boots of the accepted source were answering the LAN readiness check in **2:47.6** and **2:13.8**, with the packed-scale and bulk-plan caches populated on the qualification host: 48 packed expert-scale entries occupying **3.88 GiB** and one **16 MiB** scatter plan. No cold boot of the accepted source was timed, and the **4:43.7** cold figure belongs to the predecessor revision `aeeaae6c1ad`, so this release publishes no cold-start number.
 - **Packed gate/up tile at 4,096 rows.** The paired warm-kernel, cold-prefix runs recorded with the accepted kernel source on December 10 are listed as the 32-row baseline and then the 64-row selection: **4.686 s → 4.888 s** over a 63,906-token scheduler prefill and **44.462 s → 40.261 s** over a 489,921-token one. The long prefill gains **4.2 s** and the short one gives up **0.2 s**, so the tile is scoped to that dispatch rather than made a general policy. The 64-row output matched the qualified 32-row bytes bit for bit on balanced and skewed frozen routing with actual scales.
 - **Comparison to 3.2.1.** The December 8 packed-scale run at `97cfa361d02` reported 210.05 / 381.27 at one request and 660.46 / 771.26 across six at a 32 GB host cache. The two launches differ in host cache size, source and start path, so that pairing is an observation and not a matched before-and-after.
 - **Container startup.** The local and GitHub Actions images built from `d8828e6a9a9` both generated `READY` on cold and warm starts. With NIXL off and the same writable `/cache` across each pair of starts, each image reused its bulk plan and all 48 packed-scale files. Both passed the two-step tool check. [Image details](release-3.2.2.json)
-- **Topology.** Combined 3.2.2 testing covered TP1 on hardware and TP2 launcher configuration on CPU. The two-card GPU reports remain those of the preceding test image. [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+- **Topology.** 3.2.2 hardware testing covered TP1, and TP2 coverage was launcher configuration checks on CPU. The dated two-card reports are community field tests of the `3.2.0-tp2-test` image and the 3.2.1 release image. [Community field reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) · [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
 
 [Release record](release-3.2.2.json) · [Release notes](RELEASE_NOTES_3.2.2.md)
 
@@ -53,7 +60,7 @@ Long-context retrieval recovered all needles. HiCache reused **63,872 host token
 - **Reasoning.** Sequential scored **96.31/100**. Three-user reasoning scored **95.90/100** before the fatal-error cap and **35/100** officially. In case C5 the model proposed an SQL update without restricting which rows it would modify.
 - **Tools.** All 30 calls parsed. In the full run, 29/30 matched tool selection and arguments, and 28/30 passed the automatic scorer. One correct invalid-date answer used different wording. The schedule case misclassified an exclusion clause and passed on rerun.
 - **Decode control and CPU coverage.** The control completed its 3,072-token window. Its direct streamed token IDs were missing, so the token-ID check failed. The final focused CPU run passed 226 tests and skipped three Compose CLI checks.
-- **Topology.** Combined 3.2.1 testing covered TP1 on hardware and TP2 launcher configuration on CPU. The two-card GPU reports are for the preceding test image. [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+- **Topology.** 3.2.1 hardware testing covered TP1, and TP2 coverage was launcher configuration checks on CPU. Community field tests later covered the release image on two cards, following the reports for the `3.2.0-tp2-test` image. [Community field reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) · [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
 
 ### Packed expert scales
 
@@ -670,10 +677,16 @@ questions and are labelled separately.
 ### Concurrency, sampling and agentic work
 
 **C1** means one generating request. **C4/C6 aggregate** means native throughput
-across the running batch, not that rate for every user. Record configured and
-observed concurrency. A finite batch naturally fills and drains; keep those
-active intervals in its mean. A separate sustained-full-batch measurement must
-be named as such and use the same method on both builds.
+across the running batch, not that rate for every user. A headline C4/C6 figure
+is computed only over complete native intervals at the requested concurrency
+throughout. Batch fill and drain are excluded, as are incomplete intervals and
+intervals crossing a boundary. The elapsed-weighted mean and the sampled peak
+use the same eligible intervals, and the number of eligible intervals is
+reported. Never divide an aggregate by the configured concurrency. If no
+eligible full-batch interval exists, the rate is unavailable. Record configured
+and observed concurrency. A finite batch fills and drains, so a per-user rate
+is a separate measurement. Name it as such and use the same method on both
+builds. Earlier dated tables that included fill and drain say so in their rows.
 
 Use the workload's normal **non-greedy sampling**, with matching temperature,
 top-p/top-k/min-p and reasoning settings. Our current reasoning screens use
