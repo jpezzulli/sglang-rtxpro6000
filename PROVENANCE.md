@@ -319,9 +319,12 @@ Corpus coverage measures token coverage of the source corpus, not held-out
 model accuracy. The map changes only draft proposals; target vocabulary and
 acceptance policy are unchanged.
 
-The launcher checks map and tokenizer hashes and incorporates the map hash
-into the NIXL namespace. Use the generated namespace instead of assigning an
-existing cache directory manually. Model weights are not included.
+The v2.3 launcher checked the map and tokenizer hashes. In 3.2.2 the
+[FR-Spec launcher](scripts/pennyroyal/frspec_launch.py) hashes the bundled
+map for the NIXL namespace when disk caching is enabled. SGLang validates
+the token IDs. The [mounted Docker script](docker/pennyroyal/launch/config/start-flash-next-frspec.sh)
+still checks both pinned hashes. Use the generated namespace for that
+configuration.
 
 ## Checkpoints
 

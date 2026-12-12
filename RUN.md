@@ -1,6 +1,10 @@
 # Run Penny Royal on RTX PRO 6000 Blackwell
 
-Penny Royal 3.2 supports Qwen3.8 Flash-Next NVFP4 with its native NEXTN prediction head on RTX PRO 6000 Blackwell. Use `next` for the default FR-Spec recipe or `next-plain` for the same head with its full vocabulary. The December 11 3.2.2 qualification covered one inference GPU, with CPU-only TP2 launch checks. TP2 launch defaults come from community field reports on the `3.2.0-tp2-test` image and the 3.2.1 release ([discussion #215](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)).
+Penny Royal 3.2 supports Qwen3.8 Flash-Next ModelOpt NVFP4 with its native
+NEXTN prediction head on RTX PRO 6000 Blackwell. Choose `next` for FR-Spec
+(the default) or `next-plain` for the full proposal vocabulary. On December 11
+we [tested 3.2.2](RESULTS.md#penny-royal-322) on one GPU and checked the
+two-GPU launch settings on CPU.
 
 The OpenAI-compatible model name is `pennyroyal`. Set `SERVED_MODEL_NAME` to use your own alias. The configurator preserves saved legacy profile IDs. [Model settings](CONFIGURATION.md#models-paths-and-identity)
 
@@ -68,11 +72,10 @@ export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
 If NIXL is enabled, review the sample NIXL watermarks before first use. The
-storage directory must
-be writable, and its filesystem must support the configured O_DIRECT/io_uring
-path.
+storage directory must be writable and its filesystem must support the
+configured O_DIRECT/io_uring path.
 
-Both profiles use the bundled
+The launchers use the bundled
 [Froggeric v22.5 template](configs/pennyroyal/templates/README.md) and default
 to CPU image preprocessing. The template hash, preprocessing device, and
 backend are part of the NIXL namespace. Representation changes select a new
@@ -101,34 +104,25 @@ export TARGET_MODEL=/path/to/RadixArk-Qwen3.8-Flash-Next-NVFP4
 "$REPO_ROOT/configs/pennyroyal/serve-flash-next-frspec.sh"
 ```
 
-On TP2 the same recipe keeps the SM12x runner, selects the model's default FP8
-expert scales, and launches at a 0.94 static memory fraction. Reports on the
-`3.2.0-tp2-test` image hit an out-of-memory failure on the second cold prefill at
-the 0.97 used at TP1, and later 3.2.1 release reports completed at 0.94.
-CUTLASS stays selectable as the TP2 control. Serving evidence for two GPUs is
-still the field reports
-([community results](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) ·
-[discussion #215](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)).
-3.2.2 covers TP2 through CPU launch checks, and single-GPU serving evidence for
-3.2.2 is the December 11 run ([RESULTS.md](RESULTS.md#penny-royal-322)).
+For two GPUs, set `TP_SIZE=2` and make both cards visible. FR-Spec keeps
+the FlashInfer SM12x backend, uses the model’s default FP8 expert scales
+and lowers the static memory fraction from 0.97 to 0.94. CUTLASS remains
+selectable. On the `3.2.0-tp2-test` image, one tester ran out of memory
+during a cold prefill at 0.97. Both [3.2.1 community deployments](COMMUNITY-RESULTS.md#flash-next-on-two-gpus)
+ran at 0.94. [Discussion #215](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
 
-The launcher verifies the bundled 65,536-ID FR-Spec map and reference tokenizer,
-then includes the map hash in the NIXL namespace. The reduced draft vocabulary
+The native launcher checks that the tokenizer and bundled 65,536-ID FR-Spec map
+are present. With NIXL enabled, it includes the map hash in the cache
+namespace. SGLang validates the token IDs. The reduced draft vocabulary
 leaves the target vocabulary and acceptance policy unchanged. Gabriel's
 [`gabrielolympie/sglang-flashnext-sm120`](https://github.com/gabrielolympie/sglang-flashnext-sm120)
 is the source of the reduced-vocabulary work.
 
-The verify width is fixed by active concurrency through the bundled policy
-`configs/pennyroyal/adaptive-next.json`: block 8 for a single running request,
-block 4 for every batch of two or more, one candidate per tier, so the width
-is identical between boots and the acceptance EMA cannot move it. The recipes
-read the file through the shared width selector
-`configs/pennyroyal/mtp-policy.sh`, hash what it selects into the NIXL namespace,
-and launch at the widest routed block
-(`--speculative-num-steps 7 --speculative-num-draft-tokens 8`).
-
-That policy is a choice, and choosing it is one setting:
-`PENNY_MTP_POLICY`.
+The default `tiered` policy uses a block of eight tokens with one request
+generating and four with two or more. [The width selector](configs/pennyroyal/mtp-policy.sh)
+reads [the bundled policy](configs/pennyroyal/adaptive-next.json) and sets
+the launch maximum to match (`--speculative-num-steps 7 --speculative-num-draft-tokens 8`
+for `tiered`). Choose a policy with `PENNY_MTP_POLICY`.
 
 ```bash
 PENNY_MTP_POLICY=fixed-w4 ./run-penny     # block 4 at every concurrency
@@ -136,32 +130,21 @@ PENNY_MTP_POLICY=adaptive ./run-penny     # the v3.0.2 policy at one request
 PENNY_MTP_POLICY=tiered   ./run-penny     # the qualified default, as above
 ```
 
-The same variable works on the recipe directly
-(`PENNY_MTP_POLICY=fixed-w4 "$REPO_ROOT/configs/pennyroyal/serve-flash-next.sh"`)
-and on Compose (`compose.yaml` forwards it), and `./configure-penny` can save the
-choice instead — a container save writes it into the generated startup script's
-own `PENNY_MTP_POLICY=` settings line, which is what `./run.sh` then launches.
-One value names the policy file and the launch width that can carry it, so there
-is no JSON to copy and no flag pair to keep in step; the precedence is the one
-that has always applied here, a saved value beating the environment, the
-selected policy's hash is part of the NIXL namespace, and a change takes effect
-at the next start. See
-[CONFIGURATION.md](CONFIGURATION.md#speculation-width-policy) for what each
-choice runs and launches.
+You can also set this variable in the native recipe environment, in Compose
+or through `./configure-penny`. The configurator writes a saved container
+choice into the mounted startup script. A saved choice takes precedence over
+an environment value. Restart after changing it. Each policy selects a
+different NIXL namespace. [Policy details](CONFIGURATION.md#speculation-width-policy)
 
-FR-Spec selects 65,536 target-head rows and their scales when online FP8 is active. The shared KV pool is sized at
-startup. SGLang profiles the free GPU memory and fits the pool inside the static
-memory fraction the launch sets, before the graphs are captured. The pool is
-shared, so six 524,288-token requests need not fit together. The older qualified
-single-GPU boot reported 824,384 KV tokens, and that launch had asked for
-exactly that cap. The December 11 3.2.2 single-GPU run resolved **1,335,936
-tokens** with packed scales on a six-request shape under the `adaptive` policy
-([RESULTS.md](RESULTS.md#penny-royal-322)). The four-request default resolves to
-whatever the machine fits. Capacity guidance lives in
-[MEMORY-AND-PERSISTENCE.md](MEMORY-AND-PERSISTENCE.md#what-fit-in-322). Context
-is 524,288 tokens with four concurrent requests and 24 Mamba slots. During
-startup, confirm the token map, reduced draft head, graphs, and state pools in
-the resolved server output.
+FR-Spec selects 65,536 rows of the target output head and their scales when
+online FP8 is active. SGLang sizes the shared GPU KV pool before graph
+capture. The default is four requests and 24 Mamba slots. The 524,288-token
+limit applies to each request. All active requests must fit in the same pool.
+
+The [December 11 six-request run](RESULTS.md#penny-royal-322) held
+**1,335,936 tokens** with packed scales and `adaptive`. Check your own
+startup output for the resolved pool sizes, token map, reduced draft head
+and captured graphs. [Measured capacities](MEMORY-AND-PERSISTENCE.md#what-fit-in-322)
 
 ## Launch 27B with DFlash2
 
@@ -298,9 +281,9 @@ For Flash-Next, confirm:
 
 With online FP8 active, also confirm the row-wise FP8 projection signatures
 and the row-wise HC mix and output-head weights. With NVMe PLE, confirm the
-prepared-table checksum, plugin registration, SSD reader, and separate NIXL
-namespace. An explicit
-`MAX_TOTAL_TOKENS` value is a request; the resolved KV capacity is the result.
+prepared-table checksum, plugin registration and SSD reader. If NIXL is
+enabled, also check the new namespace. The pool can be smaller than your
+`MAX_TOTAL_TOKENS` cap.
 
 For 27B, confirm:
 
@@ -366,23 +349,19 @@ one of the NIXL namespace fields, so the two modes use separate persistent roots
 nothing is deleted, and the root you leave behind stays as ordinary user-owned
 cache.
 
-Online FP8 is the automatic default of the Flash-Next recipes on exact SM120:
-a fresh or default launch needs no kernel switch. The saved private override
-`SGLANG_SM120_ONLINE_MXFP8=false` pins the original checkpoint path (and
-`=true` forces the conversion where eligibility would stay off); read
-[FP8.md](FP8.md) before using either. PLE placement stays a separate, explicit
-choice; the default recipe uses RAM-backed PLE:
+On eligible SM120 systems, [online FP8](FP8.md) automatically converts
+otherwise-BF16 transformer projections, HyperConnection mix weights and the
+output head during loading. NVFP4 experts, routers and PLE keep their
+checkpoint formats. GDN state remains BF16 and KV remains FP8. See the
+FP8 guide before using the private `SGLANG_SM120_ONLINE_MXFP8` override.
+
+PLE placement is independent. Keep the default RAM placement with
 
 ```bash
 export PENNY_PLE_BACKEND=ram
 ```
 
-This converts eligible otherwise-BF16 transformer projections, HC mix weights,
-and the output head during loading. NVFP4 experts, routers, and PLE remain in
-their checkpoint formats; GDN state remains BF16, KV remains FP8, and FR-Spec
-alignment is unchanged.
-
-To stream the PLE table from a prepared local SSD overlay:
+To stream from a prepared local SSD overlay, use
 
 ```bash
 export PENNY_PLE_BACKEND=nvme
@@ -397,8 +376,8 @@ placement can be combined with online FP8.
 filesystem. Review them for your storage.
 
 The [map builder](scripts/pennyroyal/frspec/build_token_map.py) supports a
-different tokenizer or corpus. The bundled map defines the default FR-Spec
-profile; a new map gets its own validation and cache namespace. See
+different tokenizer or corpus. The bundled map defines the supported FR-Spec
+profile. A custom map needs separate validation and changes the NIXL namespace. See
 [PROVENANCE.md](PROVENANCE.md#v23-fr-spec-provenance) for hashes and source
 details.
 
@@ -432,11 +411,9 @@ cap timings.
 
 ## Optional six-request Flash-Next profile
 
-For longer concurrent conversations, Flash-Next can use six running requests
-while keeping 524,288 tokens per request. The
-FR-Spec defaults remain four requests and 24 Mamba slots with the KV pool
-sized automatically. Set the C6 values before launching either Flash-Next
-recipe:
+To allow up to six active requests, set these values before launching either
+Flash-Next recipe. The per-request limit stays at 524,288 tokens. Six full
+contexts exceed the shared GPU pool measured on one card.
 
 ```bash
 export SGLANG_MM_PREPROCESS_DEVICE=cpu

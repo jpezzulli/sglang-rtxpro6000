@@ -140,19 +140,15 @@ The [standalone 3.2.1 configurator update](https://github.com/jpezzulli/sglang-r
 Keep the configuration you currently use, generate a new one with the new
 checkout, and use its printed command when you are ready to switch.
 
-A saved container setting that names an image explicitly (`PENNYROYAL_IMAGE=`)
-survives every later save: setup keeps your choice rather than moving you to a
-new release. Verify the pin against the container guide for your release before
-saving. A launch works best with the startup files and image from the same
-release. The mounted FR-Spec startup script skips the optional startup helper an
-older image does not carry, so an untouched launch keeps working there, and a
-feature you request explicitly, such as the shared image preprocessing cache, can
-fail on an image that predates it. Before regenerating with a new checkout, point
-the pin at the image you will run: generated startup files belong to the release
-they were generated with and are untested against other images. Staying on an
-older image is fine: keep using that release's setup
-files for it. Either way a save writes a fresh folder, and the files you already
-have stay as they were.
+An explicit `PENNYROYAL_IMAGE` pin survives each save. Update it before you
+regenerate the folder, or remove the pin to follow the new default. Keep the
+setup files and image on the same release. Each save writes a new folder
+and leaves your existing files in place.
+
+The mounted FR-Spec startup script skips the optional loading helper if an
+older image lacks it. A feature you explicitly enable can still fail on an
+older image. For example, the shared image preprocessing cache requires
+3.1.6 or newer.
 
 <!-- Compatibility anchors for earlier versions of this guide. -->
 <a id="configure-pennyroyal-with-configure-penny"></a>
