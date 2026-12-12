@@ -8,18 +8,21 @@ the engine's memory-based sizing; either accepts a positive, page-64-aligned
 remain the source of truth for actual capacity; the launcher does not silently
 shrink a requested cap.
 
-The FP8 PLE table occupies approximately47.68GiB when pinned in RAM. Streaming
-uses two16MiB row buffers, row-ID staging and a32MiB reader pool instead.
+The FP8 PLE table occupies approximately 47.68 GiB when pinned in RAM. Streaming
+uses two 16 MiB row buffers, row-ID staging and a 32 MiB reader pool instead.
 Filesystem page cache may still occupy RAM, but can be reclaimed. This is not
-a promise of47GiB more `free` RAM or any decode-speed improvement.
+a promise of 47 GiB more `free` RAM or any decode-speed improvement.
 
 ## Prepare once
 
 Use an existing complete local Flash-Next checkpoint. The preparation helper
 copies only PLE table bytes into a new directory and links ordinary assets to
-the original snapshot. Keep that original snapshot in place. Allow roughly48GiB
+the original snapshot. Keep that original snapshot in place. Allow roughly 48 GiB
 of SSD space plus any mixed-shard retained tensors; no download or quantization
-is performed. The output directory must not already exist.
+is performed. The output directory must not already exist. Ordinary checkpoint
+files are bound as symlinks to absolute resolved source paths, so the source
+checkpoint must stay reachable at those paths for every process that reads the
+overlay.
 
 ```bash
 PYTHON="$PWD/.venv/bin/python" bash tools/ple_nvme/install.sh
@@ -50,8 +53,9 @@ the original checkpoint path and pinned-table arguments. No automatic fallback
 occurs when NVMe is explicitly selected. No NUMA or kernel policy is changed.
 Media preprocessing defaults to CPU; `SGLANG_MM_PREPROCESS_DEVICE=cuda:0` and
 `cuda:1` remain available when the chosen device is visible to the process.
-Online SM120 MXFP8 is independently opt-in with the literal setting
-`SGLANG_SM120_ONLINE_MXFP8=true`; its default is `false`.
+Online row-wise FP8 is automatic on an eligible SM120 Flash-Next launch and
+needs no setting here; `SGLANG_SM120_ONLINE_MXFP8=false` is the private opt-out
+and `=true` the private force. [Online FP8](../../FP8.md)
 The optional reader is imported only in NVMe mode; its registration also requires
 the explicit mode, protecting RAM/27B startup from plugin auto-discovery.
 The launcher requires Pennyroyal adapter build `0.2.0+pennyroyal2`; older local
@@ -74,12 +78,13 @@ Apache-2.0, retaining its license. AntigravityAI's
 established prior integration against Penny v2.3.0. Its later NVFP4-pinned PLE
 branch is not this FP8 streaming path.
 
-The reader, gather implementation and graph adapter are unchanged from that
-release. Local changes are opt-in/fail-loud registration, payload checksum
+The reader and graph adapter are unchanged from that release. Local changes are
+opt-in/fail-loud registration with hook-application guards, payload checksum
 validation and launcher/artifact preparation. The upstream CLI runtime installer
 is not exposed by this package; no replacement
-QSA/MTP runtime payload is included. The adapter retains Penny's table payload
-hashing but replaces the pinned-table gather with SSD row staging.
+QSA/MTP runtime payload is included. The adapter keeps Penny's table payload
+hashing and replaces the pinned-table gather's backing store with SSD row
+staging at the same prefetch boundary.
 
 This integration is limited to the qualified TP1 Flash-Next configuration on
 Linux x86_64 with Python3.12. It does not claim support for TP2, CPU expert

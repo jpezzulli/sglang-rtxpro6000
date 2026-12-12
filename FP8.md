@@ -12,7 +12,10 @@ single-request post-first-token throughput by **15.8–28.3%** across short,
 128K and 490K contexts. It also left **7.52 GiB available after CUDA-graph
 capture**, compared with 3.66 GiB in the earlier matching BF16-projection boot.
 The observed difference was about 3.86 GiB; 7.52 GiB is the total available
-after graphs. See [RESULTS.md](RESULTS.md#pennyroyal-v250--optional-online-fp8)
+after graphs. Those September 2026 numbers were taken with the then-default
+824,384-token KV pool and are not extrapolated to other pool sizes or later
+releases.
+See [RESULTS.md](RESULTS.md#pennyroyal-v250--optional-online-fp8)
 for measurements and timing definitions.
 
 ## Launching it
@@ -33,9 +36,19 @@ Boolean), so precision changes select a separate cache namespace without
 deleting the old one; the older `online_mxfp8=true` namespaces named the
 mixed-MXFP8 build and cannot claim rowwise-FP8 caches.
 
-The conversion supports recognized Flash-Next modules on exact SM120. Other
-hardware and module shapes keep the original path automatically; explicit
-requests for them fail loudly. The deprecated separate-draft recipes retain their recorded settings. [Legacy profiles](CONFIGURATION.md#legacy-profiles)
+Opting out of the conversion is one decision. The low-row head GEMV and the
+other companion kernels follow the resolved selection by default, and
+`SGLANG_FP8_W8A16_GEMV=false` turns that one path off without turning the
+conversion off. The wide verification kernels keep their own switches. The
+NVFP4 expert scales are a separate choice as well; see
+[the backend guide](BACKENDS.md#precision-and-weight-loading).
+
+The conversion needs a recognized Flash-Next checkpoint on an exact SM120 CUDA
+device, BF16 compute dtype and untied input and output embeddings. Other
+hardware, other module shapes and an unmet condition keep the original path
+automatically; explicit requests for them fail loudly. The deprecated
+separate-draft recipes retain their recorded settings.
+[Legacy profiles](CONFIGURATION.md#legacy-profiles)
 
 ### Donor W8A16 GEMV for the output heads
 
@@ -44,7 +57,7 @@ and FR-Spec draft heads route through the donor's low-row (1–16 tokens) Triton
 W8A16 GEMV (`python/sglang/srt/layers/quantization/w8a16_gemv.py`, direct port
 of aiueo52/sglang-rtxpro6000@5105985116eb00dea8e6138aabeb5363387cb9de). Weights,
 row scales and the FR-Spec token map are used as they are; nothing is
-re-quantized. The original low-row kernel covers up to 16 rows. In 3.2, eligible 17–64-row projection and head calls can use the wide TP1 kernels. Other shapes use their standard dispatch. [Backend selection](BACKENDS.md#precision-and-weight-loading)
+re-quantized. The original low-row kernel covers up to 16 rows. In 3.2, eligible 17–64-row projection and head calls can use the wide kernels where the conversion is engaged and the weight and shape qualify. Other calls use their standard dispatch. [Backend selection](BACKENDS.md#precision-and-weight-loading)
 The low-row path reserves about 16 MiB of split-K scratch per device when enabled, allocated
 before CUDA-graph capture. `SGLANG_FP8_W8A16_GEMV_MAX_M` (default 16) can only
 narrow the row budget. `SGLANG_FP8_W8A16_GEMV=false` is the private opt-out

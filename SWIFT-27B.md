@@ -1,5 +1,9 @@
 # Swift Qwen3.8-27B FP8 — preliminary validation
 
+A September 2026 model validation for the 27B/DFlash2 profile, which 3.2
+deprecated. It keeps the original results, script and provenance. It is not
+part of the maintained Flash-Next documentation.
+
 Swift 27B FP8 passed our reasoning validation and is a credible alternative
 checkpoint for the Pennyroyal 27B/DFlash2 profile. In this run it generally
 finished reasoning tasks with fewer tokens, although not every task was faster.

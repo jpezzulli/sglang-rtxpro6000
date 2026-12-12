@@ -11,7 +11,7 @@ Penny Royal 3.2 serves Qwen3.8 Flash-Next NVFP4 with its native NEXTN prediction
 | `next`, two GPUs | FlashInfer SM12x NVFP4 with the model’s default scales and four wider verification paths | FlashInfer CUTLASS | 65,536 FR-Spec IDs |
 | `next-plain`, two GPUs | FlashInfer CUTLASS | FlashInfer CUTLASS | Full vocabulary |
 
-On TP1 FR-Spec, the default `flashinfer_sm12x_nvfp4_penny` uses lossless packed expert scales, and validated scales are reused across boots from the `packed_scales` directory under the runtime cache root ([startup caching](CONFIGURATION.md#startup-caching)). Set `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4` to select the model’s default FP8 scales. The target reconstructs the original FP8 scale bytes, and the startup scratch is freed before the GPU KV pool is sized. On TP2, FR-Spec uses those default scales with a 0.94 static GPU memory fraction and accepts an explicit CUTLASS override. The TP2 GPU reports use the 3.2.0 test image. 3.2.2 carries TP2 CPU launch checks and TP1 serving evidence. [Launch selection](configs/pennyroyal/qfn-execution.sh) · [Results](RESULTS.md#penny-royal-322) · [Community reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+On TP1 FR-Spec, the default `flashinfer_sm12x_nvfp4_penny` uses lossless packed expert scales, and validated scales are reused across boots from the `packed_scales` directory under the runtime cache root ([startup caching](CONFIGURATION.md#startup-caching)). Set `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4` to select the model’s default FP8 scales. The target reconstructs the original FP8 scale bytes, and the startup scratch is freed before the GPU KV pool is sized. On TP2, FR-Spec uses those default scales with a 0.94 static GPU memory fraction and accepts an explicit CUTLASS override. The TP2 GPU reports are community runs of the separate `3.2.0-tp2-test` image and the 3.2.1 release image. 3.2.2 carries TP2 CPU launch checks and TP1 serving evidence. [Launch selection](configs/pennyroyal/qfn-execution.sh) · [Results](RESULTS.md#penny-royal-322) · [TP2 evidence scope](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) · [Community reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
 
 ## Attention and speculative verification
 
@@ -29,9 +29,23 @@ On TP1 FR-Spec, the default `flashinfer_sm12x_nvfp4_penny` uses lossless packed 
 
 ## Precision and weight loading
 
-The target uses FastSafetensors 0.5.0 for faster weight loading. Shards containing RAM-backed PLE n-gram rows use the buffered CPU reader. The remaining shards use FastSafetensors with host staging on the qualified system. The native NEXTN head shares this checkpoint. Its loader examines the safetensors headers for MTP weight names before reading any weight payloads. On the measured RAM-backed checkpoint, only 3 of 206 shards contained weights the head needed. The build pairs FlashInfer 0.7.5.post1 with CuTe DSL 4.8.0. [Build guide](BUILD.md) · [Weight loader](python/sglang/srt/model_loader/loader.py)
+The single-GPU FR-Spec launch loads the target with expert bulk placement on by default. The routed-expert payload is planned once as contiguous spans and moved to the GPU one batch per span. Keys the plan leaves are read selectively, by name, with a buffered CPU reader. Shards the plan owns entirely are not opened again.
 
-Eligible dense projections, HyperConnection mix weights and the output head use row-wise weight-only FP8 on SM120. For eligible verification batches with 17–64 rows, the single-GPU and two-GPU FR-Spec launches enable wide W8A16 projection and output-head kernels and Triton HC MIX2. Smaller batches retain the low-row paths. The qualified run also enabled PDL and adaptive target autotuning. Both switches default off. [Online FP8](FP8.md) · [Launch controls](BUILD.md#operator-tuning)
+The extents are read through the filesystem page cache when the host RAM guard
+permits it, and by aligned direct reads otherwise. A plan the loader declines
+before placement logs one reason line and loads through the ordinary path. A
+read that fails after placement has begun stops the boot, because the
+destinations are already partly written.
+
+The same launch starts a parallel read of the RAM PLE table into an exact-size anonymous mapping and defers the page-lock registration until the rows are in place, so the read overlaps the rest of the load and bytes are not pinned on their way in. A shard that read does not cover falls back to the residual CPU read. The table is read again on every boot. Two items persist across boots under the runtime cache root, the bulk plan and the packed expert scales. [Startup caching](CONFIGURATION.md#startup-caching) · [Weight loader](python/sglang/srt/model_loader/loader.py)
+
+On a launch that does not select the plan, the whole checkpoint goes through FastSafetensors 0.5.0 with host staging, and shards holding RAM-backed PLE n-gram rows still use the buffered CPU reader.
+
+The native NEXTN head keeps FastSafetensors as its source. It shares the checkpoint, and its loader examines the safetensors headers for MTP weight names before reading any weight payload. On the measured RAM-backed checkpoint, only 3 of 206 shards contained weights the head needed. The build pairs FlashInfer 0.7.5.post1 with CuTe DSL 4.8.0. [Build guide](BUILD.md)
+
+Expert scales are a separate choice from the weight conversion below. The packed name covers one GPU only, so every other Flash-Next launch uses the model's original FP8 expert scales, the model's default scales. [Launch selection](configs/pennyroyal/qfn-execution.sh)
+
+Eligible dense projections, HyperConnection mix weights and the output head use row-wise weight-only FP8 on SM120. Selection is automatic and takes no launch flag. The wide verification kernels are a separate choice. Both single-GPU launchers turn them on, so eligible verification batches of 17 to 64 rows can reach the wider projection and output-head kernels and the wider Triton HC MIX2. Only the FR-Spec launch turns them on at two GPUs, and there the MIX2 wider window is limited to the full two-rank shape in a non-deterministic run. Smaller batches keep the low-row paths. The December 3 qualification run also turned on programmatic dependent launch (`SGLANG_TRITON_PDL=1`) and adaptive target autotuning (`SGLANG_ADAPTIVE_TARGET_AUTOTUNE=1`). Both default off. [Online FP8](FP8.md) · [Launch controls](BUILD.md#operator-tuning)
 
 ## Qualified configuration matrix
 

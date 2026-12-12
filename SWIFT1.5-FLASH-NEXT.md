@@ -1,16 +1,23 @@
 # Swift-1.5 Qwen3.8-Flash-Next NVFP4 with FP8 PLE: validation
 
 Swift-1.5-Qwen3.8-Flash-Next-NVFP4 served with FP8 E4M3 PLE tables on the
-FP8-resident PLE path, instead of the BF16 staging path described in
-`tools/ple_nvme/BF16-STAGING-HOTFIX.md` (folded into 2.5.3+). The NVFP4 PLE
-path rejects this checkpoint because its 137 ngram PLE tensors ship as BF16
+FP8-resident PLE path. A historical community-derived checkpoint, outside the
+currently supported configurations. The NVFP4 PLE
+path rejects it because its 137 ngram PLE tensors ship as BF16
 (`text_config.ple_embedding_dtype = "bfloat16"`), which puts ~95.4 GiB of
 host RAM into the tables. The FP8 path halves that to ~47.68 GiB, the sizing
 the FP8-resident PLE path is built for.
 
-This is a recipe for a derived checkpoint, validated by the community operator
-who runs it as a daily driver. It is not a runtime change: the serving engine
+This recipe assembles a derived checkpoint and keeps the table in host RAM. The
+unrelated v2.5.2 hotfix in `tools/ple_nvme/BF16-STAGING-HOTFIX.md` is the older
+NVMe story, a patch to the streaming reader's staging space for a BF16 table on
+SSD. It changed no checkpoint bytes and it is folded into 2.5.3 and later.
+
+The change below is not a runtime change: the serving engine
 is the stock published image, unmodified.
+
+This recipe was validated by the community operator who runs it as a daily
+driver.
 
 ## The recipe
 
@@ -66,11 +73,15 @@ PLE lineage, checked with `scripts/pennyroyal/verify_ple_identity.py`:
   Quantizing Swift's own tables would produce the tables we transplant.
 
 ```sh
+BASE_REVISION=0000000000000000000000000000000000000000
+PLE_REVISION=0000000000000000000000000000000000000000
 python3 scripts/pennyroyal/verify_ple_identity.py \
-    --repo-a Qwen/Qwen3.8-Flash-Next       --rev-a <40-char-sha> \
-    --repo-b ukisai/Swift1.5-Qwen3.8-Flash-Next --rev-b <40-char-sha>
+    --repo-a Qwen/Qwen3.8-Flash-Next          --rev-a "$BASE_REVISION" \
+    --repo-b ukisai/Swift1.5-Qwen3.8-Flash-Next --rev-b "$PLE_REVISION"
 # VERDICT: VERIFIED
 ```
+
+Both 40-character revisions are the ones you pinned for your own download.
 
 Shards whose full-file SHA256 (the LFS `oid`) matches are proven with zero
 downloads; any shard whose file hash differs is compared per tensor by HTTP
