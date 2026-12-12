@@ -103,6 +103,7 @@ DEFAULT_GPU_MEMORY_FRACTION_FOR_CALIBRATION = (
     0.8  # Reserve 20% GPU memory headroom for ModelOpt calibration
 )
 from sglang.srt.environ import envs
+from sglang.srt.model_loader import ple_direct_reader
 from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
     _prefetch_all_checkpoints,
@@ -373,6 +374,18 @@ class DefaultModelLoader(BaseModelLoader):
         those tensors in pinned host RAM and would copy them straight back off
         the GPU (see ``partition_safetensors_files_by_key_hints``)."""
 
+        ple_direct_fill: Optional[object] = None
+        """Startup-attached direct-fill filler (see
+        ``_attach_ple_direct_fill``), not captured by ``init_new``: online
+        weight updates reuse this same factory and apply their
+        ``weight_name_filter`` after iterator production, where an eager
+        direct read could overwrite a PLE parameter the filter excluded.
+        Generic ``Source`` construction keeps the pure CPU/FastSafetensors
+        reader contract. The filler offers a non-mutating ``classify(path)``
+        and a mutating ``fill(path)`` returning (key, view) pairs, or None
+        when the file needs the CPU reader (experimental, see
+        ``ple_direct_reader`` and ``SGLANG_PLE_DIRECT_FILL``)."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             hints = getattr(model, "load_key_hints", None)
@@ -591,6 +604,61 @@ class DefaultModelLoader(BaseModelLoader):
             drop_cache_after_load=drop_cache_after_load,
         )
 
+    def _host_ram_weights_iterator(
+        self,
+        hf_weights_files: List[str],
+        source: DefaultModelLoader.Source,
+        **cpu_kwargs,
+    ) -> Generator[Tuple[str, torch.Tensor], None, None]:
+        """Host-RAM files: the CPU reader, or the experimental direct fill.
+
+        With ``SGLANG_PLE_DIRECT_FILL=1`` and a model that can read a shard
+        into the pinned table it already owns, that file's rows are filled
+        here and its (key, table view) pairs are yielded instead of a freshly
+        materialized tensor; the model's own placement then self-copies and
+        accounts the key exactly as it does for a reader tensor. Classification
+        is non-mutating and a direct fill is only attempted after every
+        already-pending file has been yielded through the CPU reader (the
+        consumer applies an item before pulling the next, so the run is fully
+        applied when the sub-iterator is exhausted). Files that are not pure
+        FP8 PLE rows (Orca's mixed 00009 shard included) go over whole to the
+        CPU reader in the incoming order; once a pure file is selected, a
+        direct-read failure propagates as an error rather than re-reading
+        buffered behind the operator's back. The FastSafetensors run order and
+        the loaded-key accounting are unchanged either way.
+        """
+        filler = (
+            source.ple_direct_fill if ple_direct_reader.direct_fill_enabled() else None
+        )
+        if filler is None:
+            yield from self._cpu_weights_iterator(hf_weights_files, **cpu_kwargs)
+            return
+        direct_files = 0
+        direct_keys = 0
+        buffered_run: List[str] = []
+        for path in hf_weights_files:
+            if filler.classify(path):
+                if buffered_run:
+                    yield from self._cpu_weights_iterator(buffered_run, **cpu_kwargs)
+                    buffered_run = []
+                entries = filler.fill(path)
+                if entries is not None:
+                    direct_files += 1
+                    direct_keys += len(entries)
+                    yield from entries
+                    continue
+            buffered_run.append(path)
+        if buffered_run:
+            yield from self._cpu_weights_iterator(buffered_run, **cpu_kwargs)
+        if direct_files:
+            logger.info(
+                "PLE direct fill read %d shard(s) / %d key(s) into the pinned "
+                "host table; %d shard(s) went to the CPU reader",
+                direct_files,
+                direct_keys,
+                len(hf_weights_files) - direct_files,
+            )
+
     def _get_weights_iterator(
         self,
         source: Source,
@@ -698,15 +766,16 @@ class DefaultModelLoader(BaseModelLoader):
                 ]
                 if host_ram_files:
                     logger.info(
-                        "Loading %d host-RAM weight file(s) (%.2f GiB) with the CPU "
-                        "safetensors reader instead of FastSafetensors",
+                        "Loading %d host-RAM weight file(s) (%.2f GiB) on the host "
+                        "instead of FastSafetensors",
                         len(host_ram_files),
                         sum(os.path.getsize(p) for p in host_ram_files) / GIB_BYTES,
                     )
                 weights_iterator = chain.from_iterable(
                     (
-                        self._cpu_weights_iterator(
+                        self._host_ram_weights_iterator(
                             paths,
+                            source,
                             use_multithread=use_multithread,
                             disable_mmap=weight_loader_disable_mmap,
                             prefetch_num_threads=prefetch_num_threads,
@@ -772,13 +841,32 @@ class DefaultModelLoader(BaseModelLoader):
                 new_name = name
             yield (prefix + new_name, tensor)
 
+    @staticmethod
+    def _attach_ple_direct_fill(
+        source: DefaultModelLoader.Source, model: nn.Module
+    ) -> DefaultModelLoader.Source:
+        """Bind the experimental direct filler to a startup-primary source.
+
+        Attached only on the paths that own the freshly built model's first
+        weight load (``_get_all_weights`` and ``resolve_model_weights``, the
+        latter feeding ``commit_model_weights``). Online reloads construct
+        their own ``Source.init_new`` and filter names after iterator
+        production, so they keep the pure reader contract with no caller
+        changes; secondary weight sources were built by the model and are
+        left as they are.
+        """
+        source.ple_direct_fill = getattr(model, "ple_direct_fill", None)
+        return source
+
     def _get_all_weights(
         self,
         model_config: ModelConfig,
         model: nn.Module,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
-        primary_weights = DefaultModelLoader.Source.init_new(model_config, model)
+        primary_weights = self._attach_ple_direct_fill(
+            DefaultModelLoader.Source.init_new(model_config, model), model
+        )
         yield from self._get_weights_iterator(primary_weights)
 
         secondary_weights = cast(
@@ -794,6 +882,9 @@ class DefaultModelLoader(BaseModelLoader):
     ) -> Tuple[ResolvedSource, ...]:
         """Resolve all checkpoint files before background startup prefetching."""
         sources = [DefaultModelLoader.Source.init_new(model_config, model)]
+        # The startup commit path may load these resolved sources into this
+        # freshly built model, so it owns the direct filler attachment too.
+        self._attach_ple_direct_fill(sources[0], model)
         sources.extend(
             cast(
                 Iterable[DefaultModelLoader.Source],
