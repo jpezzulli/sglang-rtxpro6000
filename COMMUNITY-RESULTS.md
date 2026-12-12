@@ -1,13 +1,12 @@
 # Community results for Qwen3.8 on RTX PRO 6000
 
-These reports cover public Pennyroyal deployments of Qwen3.8-27B/DFlash2 and
-Qwen3.8 Flash-Next. They include NVIDIA RTX PRO 6000 Blackwell results,
-sustained agent work, different GPU variants, both model profiles, and
-multi-GPU deployments. Thank you to everyone who shared their configurations,
-measurements, and problems.
+These are results from people running Penny Royal on their own hardware.
+Each report identifies the release, checkpoint and workload. For the
+single-GPU 3.2.2 qualification and its measurement method, see
+[our native results](RESULTS.md#penny-royal-322). Older reports include
+27B and DFlash2, [deprecated in 3.2](CONFIGURATION.md#legacy-profiles).
 
-Each report names the contributor, hardware, runtime and workload. The older reports cover the profiles available when each contributor ran Penny. The [3.2 native qualification](RESULTS.md#penny-royal-32-december-3-2026) covers Flash-Next with its native NEXTN head on one GPU.
-
+- [thatcori and paulorsjr on two RTX PRO 6000s with Flash-Next](#flash-next-on-two-gpus)
 - [kazimirek: more than a week of agentic work on a 300 W Max-Q](#kazimirek--a-week-of-agentic-work-on-max-q)
 - [WonderRico: both profiles on GSM8K and Automation Bench](#wonderrico--both-profiles-on-gsm8k-and-automation-bench)
 - [StockSpecialist1707: a larger single-GPU pool and online FP8](#stockspecialist1707--single-gpu-capacity-and-online-fp8)
@@ -15,6 +14,49 @@ Each report names the contributor, hardware, runtime and workload. The older rep
 - [H3PO: two-GPU Flash-Next FP8 and NVFP4](#h3po--two-gpu-flash-next)
 - [AntigravityAI: Flash-Next with 62 GB host RAM](#antigravityai--flash-next-with-62-gb-host-ram)
 - [untcoder2: TP2 with GPU-resident PLE](#untcoder2--tp2-with-gpu-resident-ple)
+
+## Flash-Next on two GPUs
+
+In [discussion #215](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215),
+**thatcori** and **paulorsjr** tested an early two-GPU image and then the
+**3.2.1 release image** on December 9, 2026. Both release setups used FR-Spec,
+RAM-backed PLE, eight request slots and 48 Mamba slots. Setting `TP_SIZE=2`
+selected FlashInfer SM12x with the model’s default FP8 scales, wider
+verification and a 0.94 static memory fraction. Both reported all four wide
+paths active on both GPUs.
+
+| 3.2.1 release image | [thatcori’s Max-Q report](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215#discussioncomment-20269500) | [paulorsjr’s Workstation report](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215#discussioncomment-20264505) |
+|---|---|---|
+| Hardware and model | 2 × 96 GB Max-Q, OrcaRouter | 2 × Workstation at 300 W, RadixArk |
+| HiCache and NIXL | 8 GB, disk off | 16 GB, disk on |
+| GPU KV capacity per rank | 6,641,664 tokens | 6,989,248 tokens |
+| Six requests, client aggregate | 704.6 and 1,012.8 tok/s | 1,019–1,064 tok/s |
+| Other checks | Streaming and a structured tool call passed | Restored 24,064 tokens from disk after restart |
+
+The rates are **client measurements**. The Max-Q runs generated 512 tokens
+per request with thinking off and temperature zero. The Workstation runs
+generated 600 tokens per request. The hardware, models and settings differed.
+Both GPUs hold parts of the same tokens. Use the per-rank capacity once
+when estimating how much conversation history fits.
+
+- **Max-Q.** The release run used a 262,144-token context limit. TileLang
+  emitted two data-race warnings during first-run compilation. Compilation
+  and all measured requests completed.
+- **Workstation.** With seven requests decoding, a new cold 24K prompt
+  completed prefill in 2.13–2.15 s. In a [December 10 follow-up](https://github.com/jpezzulli/sglang-rtxpro6000/issues/217#issuecomment-7590338593)
+  with the host Mamba pool full, paulorsjr again restored 24,064 tokens.
+  [Issue #217](https://github.com/jpezzulli/sglang-rtxpro6000/issues/217)
+  tracks earlier incomplete writes.
+
+### Why the two-GPU recipe uses 0.94
+
+On the earlier `v3.2.0-tp2-test` image, [paulorsjr](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215#discussioncomment-20219799)
+reported an out-of-memory error on the second GPU during a cold 24K prefill
+at 0.97. Both benchmark runs completed at 0.94. [thatcori’s earlier tests](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215#discussioncomment-20215866)
+used plain NEXTN at 0.88 with explicit backend overrides.
+[3.2.1 adopted the new FR-Spec defaults](RELEASE_NOTES_3.2.1.md).
+The [3.2.2 checks](RESULTS.md#penny-royal-322) covered two-GPU launch
+configuration on CPU and serving on one GPU.
 
 ## kazimirek — a week of agentic work on Max-Q
 

@@ -39,12 +39,12 @@ server.
 | Target | Flash-Next NVFP4 | Flash-Next NVFP4 | RadixArk Flash-Next NVFP4 | Qwen3.8-27B FP8 |
 | Draft | none (in-checkpoint NEXTN head) | none | `incoai/Qwen3.8-Flash-Next-DFlash2`, BF16 unquantized | `incoai/Qwen3.8-27B-DFlash2` |
 | Speculation | NEXTN MTP + FR-Spec; width fixed by concurrency: block **8** at one running request, **4** at two or more | NEXTN MTP only | DFLASH; FR-Spec 65,536-ID map; width routed: block **6** at one running request, **4** at two or more; accepted draft tokens verified by FlashInfer's SM120 kernel | DFLASH, fixed block 8 |
-| `--mem-fraction-static` | 0.97 | 0.981 | 0.95 | 0.92 (pinned) |
+| `--mem-fraction-static` | 0.97 at TP1, 0.94 at TP2 | 0.981 | 0.95 | 0.92 (pinned) |
 | Requests / Mamba slots | 4 / 24 | 4 / 24 | 6 / 36 | 4 / 24 (pinned) |
 | Context | 524,288 (pinned) | 524,288 (pinned) | 524,288 (pinned) | 524,288 (pinned) |
 | Draft window | — | — | 2,048 (pinned) | 2,048 (pinned) |
 | KV pool | automatic | automatic | sized automatically; `MAX_TOTAL_TOKENS` optional | automatic |
-| HiCache default | 32 | 32 | 32 decimal GB | 96 decimal GB |
+| HiCache default | 32 decimal GB | 32 decimal GB | 32 decimal GB | 96 decimal GB |
 | NIXL config | `nixl-posix-frspec.toml` | `nixl-posix.toml` | `nixl-posix.toml` | `nixl-posix.toml` |
 | TP | 1 default; 2 accepted | 1 default; 2 accepted | 1 default; 2 accepted | 1 (pinned) |
 | PLE placement | `ram` or `nvme` | `ram` or `nvme` | `ram` or `nvme` | `ram` only |
@@ -59,10 +59,8 @@ The supported Flash-Next recipes use the native NEXTN head. `next` restricts pro
 
 ## Speculation width policy
 
-On the two native-MTP profiles (`next` and `next-plain`) the width policy above
-is a choice, and choosing it is one setting: `PENNY_MTP_POLICY`. A value names
-both the bundled policy file and the launch width that can carry it, so there is
-no JSON to copy, no launch flag to keep in step and no wizard run needed.
+Use `PENNY_MTP_POLICY` on `next` and `next-plain`. The launcher selects
+the bundled policy file and sets the matching maximum width.
 
 | `PENNY_MTP_POLICY` | What it does |
 |---|---|
@@ -145,11 +143,47 @@ rather than from the HiCache setting alone. These are measurements from the earl
 | Setting | Default | Notes |
 |---|---|---|
 | `GPU` (native saved settings) / `NVIDIA_GPU` (Compose `.env`) / `--gpu` in `run.sh` | `0` | The inference GPU (index or UUID). Exported as `CUDA_VISIBLE_DEVICES` natively; Compose reserves exactly that device. |
-| `TP_SIZE` | 1 | Tensor-parallel ranks, positive integer. TP1 is the qualified 3.2 topology for Flash-Next native NEXTN. The legacy `27b` recipe pins 1. The launcher refuses a TP size the visible GPUs cannot serve; expose both cards (`run.sh --gpu 0,1`, or edit the Compose device reservation) and keep a sidecar out of the TP pair. On the maintained Flash-Next NEXTN profiles (`next`, `next-plain`) the launchers default `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` at TP1 and `expandable_segments:False` above it: the community TP2 report attributes its CUDA-graph capture failure to the legacy IPC registration path, which cannot export expandable-segments memory, and maintainer TP2 qualification is still pending. A nonempty `PYTORCH_CUDA_ALLOC_CONF` now wins at any TP (compound values pass verbatim); leaving it unset or empty (when no other override is supplied) selects that per-topology default. Force `expandable_segments:False` at TP1 as the workaround reported in issue #177 (@lordfist) — the qualification here is that the launcher propagates the value into the startup process, not WSL2 hardware behaviour. It is PyTorch's CUDA caching allocator, distinct from the pinned HiCache host pool that `SGLANG_HICACHE_TORCH_PINNED_ALLOC` selects. Native: `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False ./run-penny` (inherits the launch environment). `run.sh`: export the same variable before `./run.sh` — it forwards it under a private handoff name so it cannot leak to other profiles — but this needs the downloaded `run.sh` AND the selected mounted startup file both refreshed to the fixed versions (a direct `docker run -e PYTORCH_CUDA_ALLOC_CONF=...` still works). Compose: add `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` to `.env`, needing the updated image/recipe AND this Compose file. |
+| `TP_SIZE` | 1 | Number of inference GPUs. For two, set `TP_SIZE=2` and expose both cards. The legacy `27b` profile requires one. [Two-GPU setup](#two-gpu-setup) |
+| `PYTORCH_CUDA_ALLOC_CONF` | `expandable_segments:True` at TP1, `expandable_segments:False` above TP1 | On `next` and `next-plain`, an explicit nonempty value overrides the topology default. [Allocator settings](#cuda-memory-allocation) |
 | `SGLANG_MM_PREPROCESS_DEVICE` | `cpu` | Media preprocessing: `cpu` (PIL, keeps JPEG work off the model GPU), or `cuda:N` for the model GPU (`N=0`) or a second GPU (`N≥1`, Torchvision backend). CUDA choices spend serving headroom; image dimensions and concurrency set the requirement. Backend pixel differences select a new persistence identity; older cache directories remain. |
 | `PENNY_MM_PREPROCESS_CACHE_DIR` | unset — off | Private directory the tokenizer workers share for image preprocessing artifacts. Unset or blank is no shared cache and nothing is created; inside a container the path is the container's own (`/cache/<name>` or `/dev/shm/<name>`). Requires a positive `PENNY_MM_PREPROCESS_CACHE_SIZE_MB`. See [Shared image preprocessing cache](#shared-image-preprocessing-cache). |
 | `PENNY_MM_PREPROCESS_CACHE_SIZE_MB` | unset — the runtime's own default | Budget for that cache in **MiB** (`1 MiB = 1024×1024` bytes) — not the decimal GB of the RAM tier or the GiB of the NIXL disk budget. On its own it sizes the existing per-worker cache, and `0` there turns that cache off. A directory needs a positive value. |
 | `NCCL_P2P_DISABLE` | unset | Container/Compose escape hatch for P2P/ACS isolation on some two-card hosts; empty leaves NCCL defaults untouched. |
+
+### Two-GPU setup
+
+For two-way tensor parallelism (TP2), set `TP_SIZE=2` and expose both GPUs.
+Use `./run.sh --gpu 0,1` or set the Compose reservation to
+`device_ids: ["0", "1"]`. The launcher checks that enough GPUs are visible.
+A dedicated image preprocessing GPU must be outside that pair.
+
+On TP2, FR-Spec uses the model’s default scales and a 0.94 static memory
+fraction. Plain NEXTN uses CUTLASS and 0.981. See the
+[profile defaults](#profile-defaults) and [community reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus).
+The 3.2.2 checks covered TP2 setup on CPU and serving on one GPU.
+
+### CUDA memory allocation
+
+The [two-GPU startup report](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
+traced a CUDA graph capture failure to a memory-sharing path that could
+not export expandable segments. Penny disables them by default above TP1.
+An unset or empty override keeps the topology default. An explicit value,
+including a compound setting, passes through unchanged.
+
+On one GPU, @lordfist reported a WSL2 workaround in
+[issue #177](https://github.com/jpezzulli/sglang-rtxpro6000/issues/177).
+We checked that the setting reaches the process. The WSL2 result comes
+from the reporter. Choose the route you use.
+
+- Native launches accept `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False ./run-penny`.
+- For `./run.sh`, export `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`
+  first. Update both `run.sh` and the mounted startup file. A direct
+  `docker run` can pass the variable with `-e`.
+- For Compose, set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` in
+  `.env` and pair the updated Compose file with its matching image.
+
+This controls PyTorch’s GPU allocator. `SGLANG_HICACHE_TORCH_PINNED_ALLOC`
+controls the pinned HiCache pool in host RAM.
 
 <a id="shared-image-preprocessing-cache"></a>
 
@@ -237,9 +271,19 @@ keep the same writable `/cache` mount. The files live under `/cache/sglang`.
 | `packed_scales` | Validated packed expert scales for 48 layers | 3.88 GiB |
 
 The first start builds these files. Later starts validate them and rebuild
-missing or invalid entries. The model’s default scales skip `packed_scales`.
+missing or invalid entries. The model’s default FP8 expert scales skip
+`packed_scales`.
 
-NIXL uses separate writable storage for conversation history. Turning it off
+The same one-GPU FR-Spec launch also loads the expert weights in bulk, and it
+starts reading the RAM PLE table while the target weights load. Bulk placement
+reads checkpoint bytes through the system page cache when the host's free-RAM
+guard reports room, and with direct I/O on a host that cannot afford the pages.
+If a filesystem rejects direct I/O at open, the loader logs the switch once and
+continues bulk placement with aligned buffered reads. A plan declined before
+placement leaves the launch on the ordinary loader path. These loader defaults
+have no public settings.
+
+NIXL uses separate writable storage for reusable prefix state. Turning it off
 leaves both startup caches active. If you use `run.sh --no-nixl`, also set
 `NIXL=off` in the mounted startup file.
 
@@ -247,7 +291,7 @@ leaves both startup caches active. If you use `run.sh --no-nixl`, also set
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNY_MOE_RUNNER_BACKEND` | `flashinfer_sm12x_nvfp4_penny` at TP1, `flashinfer_sm12x_nvfp4` at FR-Spec TP2 | The unset default packs FP8 expert scales losslessly at startup on the single-GPU FR-Spec launch, freeing GPU memory for the KV pool. Select `flashinfer_sm12x_nvfp4` at TP1 to use the model’s default FP8 scales. TP2 already uses them. Use `flashinfer_cutlass` for the TP2 control. The first start creates packed scales. Later starts can [reuse them](#startup-caching). Use the default scales for live weight updates, CPU offload, or the CUDA IPC weight cache. Changing the selector requires a restart and preserves the prefix-cache format. |
+| `PENNY_MOE_RUNNER_BACKEND` | `flashinfer_sm12x_nvfp4_penny` at TP1, `flashinfer_sm12x_nvfp4` at FR-Spec TP2 | The unset default packs FP8 expert scales losslessly at startup on the single-GPU FR-Spec launch, freeing GPU memory for the KV pool. Select `flashinfer_sm12x_nvfp4` at TP1 to use the model’s default FP8 expert scales. TP2 already uses them. Use `flashinfer_cutlass` for the TP2 control. The first start creates packed scales. Later starts can [reuse them](#startup-caching). Packed scales refuse CPU offload, the CUDA IPC weight cache, and weight updates on the running server. TP2 refuses the packed selector. Changing the selector requires a restart and preserves the prefix-cache format. |
 | `TOKENIZERS_PARALLELISM` | `true` | Enables the tokenizer's parallel path for eligible long text prompts. Set `false` to use serial tokenization, then restart. |
 
 Both settings can be exported for a native launch, saved through the container configurator, or set in the Compose `.env`.
@@ -282,9 +326,9 @@ instead of a startup script.
 
 - **Automatic KV pool sizing and the memory fraction.** The pool fits inside
   the recipe's `--mem-fraction-static`; the Flash-Next DFlash2 profile holds
-  `.95` deliberately for image-workload headroom, and the retained native-MTP
-  FR-Spec recipe holds its separately measured `.97`. Do not raise one to pay
-  for the other.
+  `.95` deliberately for image-workload headroom, the FR-Spec recipe holds its
+  separately measured `.97` at TP1 and the field-reported `.94` at TP2, and
+  `next-plain` holds its own `.981`. Do not raise one to pay for the other.
 - **NIXL off, two places.** `NIXL=off` in the startup file and `--no-nixl` in
   `run.sh` are separate choices that must agree, or the container mounts a
   root nothing uses (or the startup script wants a mount that isn't there).

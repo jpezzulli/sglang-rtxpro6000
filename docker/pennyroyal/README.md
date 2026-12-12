@@ -41,6 +41,9 @@ is copied out of the image and no image rebuild is needed.
   (`incoai/Qwen3.8-Flash-Next-DFlash2`); the 27B profile needs the 27B DFlash2
   draft.
 - Writable cache directories owned by the UID/GID you will run as.
+- <a id="selinux-hosts"></a>**SELinux hosts.** Check that directory labels and ownership
+  let the container read the model and startup mounts, write to `/cache`,
+  and write to `/nixl` when the disk tier is enabled.
 - Enough host RAM: Flash-Next defaults to 32 GB HiCache plus about 48 GiB RAM
   PLE; 27B defaults to 96 GB HiCache. On either DFlash2 profile the draft keeps
   its own host cache on top of that figure - the recorded 27B launch spent about
@@ -77,13 +80,20 @@ The source files are also available here: [run.sh](launch/run.sh),
 
 In `run.sh`, set the image tag, host model/cache folders, GPU selection, API
 port and numeric UID/GID. Set `STARTUP` to the file for your chosen model.
-Create the host directories and make them writable by that identity.
+Give that identity read access to the model and startup files and write
+access to the cache directories you use.
 
 In the selected startup file, set `TARGET_MODEL` to its path **inside** the
 container. For example, if `/srv/models` is mounted at `/models`, the host's
 `/srv/models/MyCheckpoint` becomes `/models/MyCheckpoint`. The 27B and
 Flash-Next DFlash2 startups also need `DRAFT_MODEL`. RAM cache size, tensor-parallel size, request capacity,
 PLE placement and image preprocessing are in this startup file.
+
+The [mounted FR-Spec script](launch/config/start-flash-next-frspec.sh)
+checks the bundled map and `tokenizer.json` against pinned checksums.
+The image’s built-in `next` command follows the [native launcher](../../RUN.md#launch-flash-next-with-fr-spec)
+instead. It uses SGLang’s token-ID validation and hashes the map for NIXL
+when disk caching is enabled.
 
 On one GPU, the FR-Spec launcher keeps two startup caches under `/cache`,
 `/cache/sglang/bulk_plan` and `/cache/sglang/packed_scales`. The next FR-Spec
@@ -248,5 +258,4 @@ New installations can use the `run.sh` and host startup files above.
 <a id="pennyroyal-container"></a>
 <a id="prerequisites"></a>
 <a id="release-builds"></a>
-<a id="selinux-hosts"></a>
 <a id="wsl2"></a>

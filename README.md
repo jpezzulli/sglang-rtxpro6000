@@ -30,7 +30,7 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 
 - **A Blackwell MoE backend for Flash-Next.** On the default single-GPU recipe, FlashInfer’s SM12x kernel runs the target model’s NVFP4 experts. In our warm 128K test, the new backend configuration added **60,800 tokens of GPU KV capacity** and raised mean throughput across six requests by **6.0%**. The native NEXTN head uses CUTLASS for its BF16 experts. [Backend measurements](RESULTS.md#flashinfer-sm12x-on-one-rtx-pro-6000)
 - **37.2% higher decode throughput with six active requests** in our warm 128K comparison on one RTX PRO 6000. The earlier 3.2 build averaged **526 tok/s** across the six requests. The build with wider verification kernels averaged **722 tok/s**. Jim Smith pointed us to Lesilva’s repository, which supplied the wide-verify kernels. [Measurements](RESULTS.md#warm-128k-decode-with-six-requests) · [Lesilva’s repository](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv)
-- **Faster weight loading for the model and its prediction head.** Penny uses FastSafetensors to load the target weights. For the native NEXTN head, it reads checkpoint headers and loads only the shards containing draft weights. On our Flash-Next checkpoint that second pass needed **3 of 206 shards**.
+- **Faster weight loading for the model and its prediction head.** The 3.2.0 loader used FastSafetensors for the target. For the native NEXTN head, it read checkpoint headers and loaded only the shards containing draft weights. On our Flash-Next checkpoint that second pass needed **3 of 206 shards**.
 - **Native NEXTN supports `min_p` sampling.** FR-Spec narrows the vocabulary the head searches to 65,536 tokens. The target still verifies proposals against its full vocabulary.
 - **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
 
@@ -50,7 +50,7 @@ On December 11, we tested 3.2.2 on one 96 GB RTX PRO 6000 with packed scales, ad
 
 [3.2.2 settings and interval counts](RESULTS.md#penny-royal-322)
 
-In the published 3.2.1 single-GPU qualification with the model’s default FP8 expert scales, native mean / sampled peak decode was **225.67 / 398.24 tok/s** at one request, **555.17 / 728.77** across four, and **665.52 / 1,114.15** across six. [3.2.1 settings and interval counts](RESULTS.md#penny-royal-321)
+The 3.2.1 qualification used the model’s default FP8 expert scales. Its native mean / sampled peak decode was **225.67 / 398.24 tok/s** at one request, **555.17 / 728.77** across four, and **665.52 / 1,114.15** across six. For a direct comparison of the two scale formats, see the [packed-scale measurements](RESULTS.md#packed-expert-scales). [3.2.1 settings and interval counts](RESULTS.md#penny-royal-321)
 
 ### 3.2.0 measurements
 
@@ -72,7 +72,9 @@ The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six reque
 
 ## Qualification
 
-[3.2.2 qualification](RESULTS.md#penny-royal-322) covered cold prefill and retrieval, NIXL restore, dependent tool calls and vision on one GPU. We checked the two-GPU launch configuration on CPU. [3.2.1 qualification](RESULTS.md#penny-royal-321) covers the December 8 native run, cache recovery, and GPU checks on both the local and hosted images. The table below records the December 3 qualification of 3.2.0.
+The [December 11 checks for 3.2.2](RESULTS.md#penny-royal-322) covered cold retrieval at 490K, a separate 32K restart restore, dependent tool calls and vision on one GPU. The [local and hosted 3.2.2 images](release-3.2.2.json) reused the startup caches with NIXL off. We checked the two-GPU launch configuration on CPU.
+
+The [December 8 suite for 3.2.1](RESULTS.md#penny-royal-321) includes reasoning, agent workflows and cache recovery. The table below records the December 3 qualification of 3.2.0.
 
 | December 3 check | Result on one RTX PRO 6000 |
 |---|---|
@@ -84,7 +86,7 @@ The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six reque
 | Agent workflows | Pi built a log-triage CLI that passed **11 tests and three independent checks**. Open WebUI produced a reviewed ten-slide deck with speaker notes for every slide. A six-turn simulated workflow passed all five tool calls and revised its artifact after inspection. |
 | Container | Both the local and hosted images streamed a reply and returned both parallel tool calls with correct arguments and distinct IDs. |
 
-The native qualification used a single inference GPU. The subsequent two-GPU test image received [community field reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215). [Detailed results](RESULTS.md#penny-royal-32-december-3-2026) · [Image verification](release-3.2.json) · [TP2 field reports](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
+The [December 3 results](RESULTS.md#penny-royal-32-december-3-2026) and [image checks](release-3.2.json) used one inference GPU. Community testers later ran the [two-GPU test image and the 3.2.1 release](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) on pairs of RTX PRO 6000 cards. [Earlier TP2 reports](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
 
 <a id="models-and-launch-recipes"></a>
 <a id="qualified-model-profiles-and-launch-recipes"></a>
@@ -105,7 +107,7 @@ Penny Royal 3.2 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt
 
 Image preprocessing can use the CPU or a separate Ampere or Ada GPU. [Media setup](RUN.md#cpu-model-gpu-or-secondary-gpu-media-preprocessing)
 
-The public setup starts at medium reasoning, four active requests and `PENNY_MTP_POLICY=tiered`. The model drafts eight tokens with one request generating and four when two or more are generating. You can select `adaptive` or `fixed-w4`. Penny sizes the shared GPU KV pool from available memory at startup. It held **1,134,720 tokens** in the six-request qualification. [Configuration reference](CONFIGURATION.md#speculation-width-policy) · [Six-request setup](RUN.md#optional-six-request-flash-next-profile)
+The public setup uses medium reasoning, four active requests and `PENNY_MTP_POLICY=tiered`. The model drafts eight tokens with one request generating and four with two or more. You can also select `adaptive` or `fixed-w4`. Penny sizes the shared GPU KV pool at startup. [Configuration reference](CONFIGURATION.md#speculation-width-policy) · [Six-request setup](RUN.md#optional-six-request-flash-next-profile) · [Measured GPU capacity](MEMORY-AND-PERSISTENCE.md#what-fit-in-322)
 
 <a id="hicache-and-nixl"></a>
 
@@ -122,7 +124,7 @@ Every tool call adds another turn. When a client sends the next turn, Penny can 
 | System RAM (HiCache) | Holds reusable state after it leaves GPU memory. The default budget is 32 GB. |
 | NVMe (NIXL FILE) | Persists reusable state across restarts with matching cache settings. Disk caching is on by default. |
 
-By default, the PLE embedding table uses about **48 GiB** of system RAM. Leave room for model loading and the operating system. If you prefer to keep PLE on NVMe, you can do that independently of your conversation cache settings. [Memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) · [NVMe PLE setup](NVME-PLE.md)
+By default, the PLE embedding table uses about **48 GiB** of system RAM. Leave room for model loading and the operating system. If you prefer to keep PLE on NVMe, you can do that independently of your conversation cache settings. The [startup caches](CONFIGURATION.md#startup-caching) work with either choice. [Memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) · [NVMe PLE setup](NVME-PLE.md)
 
 Running Penny on your hardware? Your context length, concurrency, and biggest bottleneck help guide the next optimization. [Share your workload](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/154) · [Community results](COMMUNITY-RESULTS.md)
 
@@ -174,8 +176,8 @@ over what was actually worth keeping.
 | Understand the FP8 and SSD options | [Online FP8](FP8.md) · [NVMe PLE](NVME-PLE.md) |
 | See measurements | [Results and history](RESULTS.md) · [Community reports](COMMUNITY-RESULTS.md) |
 | Read the implementation details | [Backends](BACKENDS.md) · [Memory and persistence](MEMORY-AND-PERSISTENCE.md) |
-| Check changes and source lineage | [3.2 notes](RELEASE_NOTES_3.2.md) · [Machine-readable notes](release-3.2.json) · [History](CHANGES.md) · [Provenance](PROVENANCE.md) |
-| Check known issues | [Limitations](LIMITATIONS.md) |
+| Check changes and source lineage | [3.2.2 notes](RELEASE_NOTES_3.2.2.md) · [Machine-readable notes](release-3.2.2.json) · [History](CHANGES.md) · [Provenance](PROVENANCE.md) |
+| Check known issues | [Limitations](LIMITATIONS.md) · [Open issues](https://github.com/jpezzulli/sglang-rtxpro6000/issues) |
 | Use an AI assistant for setup | [llms.txt](llms.txt) |
 
 Our [validation suite](https://github.com/jpezzulli/pennyroyal-validation)

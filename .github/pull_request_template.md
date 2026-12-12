@@ -8,7 +8,7 @@
 
 ## Scope
 
-- Affected profile(s): <!-- Flash-Next NVFP4, 27B FP8/DFlash2, both, or neither -->
+- Affected profile(s): <!-- next (default), next-plain, deprecated 27B or Flash-Next DFlash2, or none -->
 - Source/base: <!-- Pennyroyal branch/release/commit and any upstream issue or PR -->
 
 ## Validation
@@ -26,7 +26,7 @@
 ## Checklist
 
 - [ ] I submitted one functional item per pull request, with its related tests and documentation; a different item goes in a separate pull request.
-- [ ] I described the impact on both supported profiles, including why one is unaffected when applicable.
+- [ ] I described which launch profiles are affected, including any changes to deprecated profiles.
 - [ ] I included focused correctness evidence appropriate to the change.
 - [ ] I documented user-visible behavior, configuration, or provenance changes.
 - [ ] I kept unrelated changes out of this pull request.

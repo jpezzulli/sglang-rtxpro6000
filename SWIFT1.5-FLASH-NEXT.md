@@ -1,16 +1,18 @@
 # Swift-1.5 Qwen3.8-Flash-Next NVFP4 with FP8 PLE: validation
 
-Swift-1.5-Qwen3.8-Flash-Next-NVFP4 served with FP8 E4M3 PLE tables on the
-FP8-resident PLE path, instead of the BF16 staging path described in
-`tools/ple_nvme/BF16-STAGING-HOTFIX.md` (folded into 2.5.3+). The NVFP4 PLE
-path rejects this checkpoint because its 137 ngram PLE tensors ship as BF16
-(`text_config.ple_embedding_dtype = "bfloat16"`), which puts ~95.4 GiB of
-host RAM into the tables. The FP8 path halves that to ~47.68 GiB, the sizing
-the FP8-resident PLE path is built for.
+This historical community recipe describes a derived checkpoint outside the
+current [supported configuration](LIMITATIONS.md#evidence-scope). The operator
+ran it daily with an unmodified Penny Royal image.
 
-This is a recipe for a derived checkpoint, validated by the community operator
-who runs it as a daily driver. It is not a runtime change: the serving engine
-is the stock published image, unmodified.
+Swift-1.5 shipped 137 n-gram PLE tensors in BF16
+(`text_config.ple_embedding_dtype = "bfloat16"`). The FP8-resident path
+requires FP8 tables. The operator used RadixArk’s FP8 E4M3 tables in the
+derived checkpoint, reducing table memory from about 95.4 to 47.68 GiB of
+host RAM.
+
+The separate [v2.5.2 NVMe fix](tools/ple_nvme/BF16-STAGING-HOTFIX.md)
+increased the reader’s staging space for BF16 tables on SSD. Penny Royal
+has included that fix since v2.5.3.
 
 ## The recipe
 
@@ -65,17 +67,21 @@ PLE lineage, checked with `scripts/pennyroyal/verify_ple_identity.py`:
 - RadixArk's FP8 tables are quantized from that same base BF16 PLE.
   Quantizing Swift's own tables would produce the tables we transplant.
 
+For this lineage check, set `QWEN_REVISION` and `SWIFT_REVISION` to the
+full 40-character commits of the two source repositories below. These are
+the original BF16 models. The NVFP4 repositories in the assembly table
+have different revisions.
+
 ```sh
 python3 scripts/pennyroyal/verify_ple_identity.py \
-    --repo-a Qwen/Qwen3.8-Flash-Next       --rev-a <40-char-sha> \
-    --repo-b ukisai/Swift1.5-Qwen3.8-Flash-Next --rev-b <40-char-sha>
-# VERDICT: VERIFIED
+    --repo-a Qwen/Qwen3.8-Flash-Next --rev-a "${QWEN_REVISION:?Set QWEN_REVISION}" \
+    --repo-b ukisai/Swift1.5-Qwen3.8-Flash-Next --rev-b "${SWIFT_REVISION:?Set SWIFT_REVISION}"
 ```
 
-Shards whose full-file SHA256 (the LFS `oid`) matches are proven with zero
-downloads; any shard whose file hash differs is compared per tensor by HTTP
-range requests over exactly the PLE byte ranges. Pinned revisions are checked
-against the Hub HEAD; drift aborts.
+The original comparison returned `VERDICT: VERIFIED`. The script checks
+both pinned revisions against the Hub and stops if either has changed.
+Matching shard hashes avoid a payload download. For differing shards the
+script retrieves the PLE byte ranges and compares hashes per tensor.
 
 ## Serving validation
 
