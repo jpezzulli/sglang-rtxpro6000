@@ -53,7 +53,9 @@ fix and packed PLE prefill to Penny Royal from upstream SGLang
 On December 11, Flash-Next on one RTX PRO 6000 recovered all three keys from
 a 489,921-token prompt. After a restart, NIXL restored 31,936 of 31,940 prompt
 tokens with the Mamba state and the model returned all three keys again.
-Dependent tool calls and vision passed. Two-GPU coverage was limited to CPU
+Dependent tool calls and vision passed. The local and GitHub Actions images both
+reused all 48 packed-scale files and the bulk loading plan after a restart
+with NIXL off. Two-GPU coverage was limited to CPU
 launch checks. [Native results and settings](RESULTS.md#penny-royal-322)
 
 ## Updating

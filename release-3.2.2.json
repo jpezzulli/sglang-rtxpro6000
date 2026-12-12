@@ -6,7 +6,7 @@
     "published": false,
     "publication_approved": false,
     "release_candidate": true,
-    "container": "Candidate build in progress. The versioned image and release tag are pending.",
+    "container": "Local and hosted builds verified. Versioned image promotion is pending release approval.",
     "latest_published_release": {
       "version": "3.2.1",
       "tag": "pennyroyal-v3.2.1",
@@ -220,5 +220,102 @@
   ],
   "credits": {
     "bulk_loader_and_parallel_ple_reader": "Adapted from aiueo52’s Hyperburst work. See PROVENANCE.md for source revisions."
+  },
+  "container": {
+    "local": {
+      "source": "d8828e6a9a9ad78e21589b83fc2febf32da856cd",
+      "image": "localhost/pennyroyal:3.2.2-rc-d8828e6a9a9",
+      "manifest_digest": "sha256:c00622642848ba39829bb8ba41c5c3160a5b85ce996679c25eb6e7d40198e158",
+      "image_bytes": 16500871215,
+      "flashinfer_sm120_module_sha256": "851a66ab97bf6db4a9f194661fff21ce93749f15d699c7df39a281ccfa2c7e01",
+      "python": "3.12.13",
+      "upstream_sglang": "0.5.19+gd8828e6a9a9a",
+      "image_parity_entries": 233,
+      "installed_distributions": 219,
+      "unexplained_package_differences": 0,
+      "flashinfer_sm120_aot": "0.7.5.post1",
+      "nixl_posix": "available",
+      "tp1_default_smoke": {
+        "date": "2026-12-11",
+        "hardware": "RTX PRO 6000 Blackwell 96 GB",
+        "model": "OrcaRouter Flash-Next ModelOpt NVFP4",
+        "profile": "next",
+        "scale_mode": "packed",
+        "selector": "unset",
+        "mtp_policy": "tiered",
+        "max_requests": 4,
+        "mamba_slots": 24,
+        "nixl": "off",
+        "bulk_plan_version": 3,
+        "expert_tensors": 270336,
+        "ram_guard_allowed_page_cache": true,
+        "cold": {
+          "lan_reply": "READY",
+          "gpu_kv_tokens": 1386880,
+          "packed_entries_written": 48
+        },
+        "warm": {
+          "lan_reply": "READY",
+          "gpu_kv_tokens": 1386752,
+          "bulk_plan_hit": true,
+          "packed_entries_restored": 48,
+          "packed_entries_rewritten": 0,
+          "dependent_tool_calls": [
+            "lookup_customer",
+            "list_orders"
+          ]
+        }
+      }
+    },
+    "hosted": {
+      "source": "d8828e6a9a9ad78e21589b83fc2febf32da856cd",
+      "workflow": "https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48886212958",
+      "build_tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:build-d8828e6a9a9ad78e21589b83fc2febf32da856cd",
+      "image": "ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:2854461ec0bcac5d319524d5222d2b552bc9cbfab7a2cacbf767fa780312ba0e",
+      "index_digest": "sha256:2854461ec0bcac5d319524d5222d2b552bc9cbfab7a2cacbf767fa780312ba0e",
+      "linux_amd64_manifest": "sha256:6dad2021b3bd2ed787afa39c8baeafb89719df8dcb76932b85e6ad1141bb06c1",
+      "config_digest": "sha256:2b104334a9a81bb3834e5ce89c47e639fbd35557c6590f556ac2c1ab3a46b0b2",
+      "compressed_layer_bytes": 7785480756,
+      "image_bytes": 16500809677,
+      "flashinfer_sm120_module_sha256": "2875355f9b9e76bf35582dcea56c4cca25771d7966e62f7443ac467e586e2d3f",
+      "python": "3.12.13",
+      "upstream_sglang": "0.5.19+gd8828e6a9a9a",
+      "image_parity_entries": 233,
+      "installed_distributions": 219,
+      "unexplained_package_differences": 0,
+      "flashinfer_sm120_aot": "0.7.5.post1",
+      "nixl_posix": "available",
+      "tp1_default_smoke": {
+        "date": "2026-12-11",
+        "hardware": "RTX PRO 6000 Blackwell 96 GB",
+        "model": "OrcaRouter Flash-Next ModelOpt NVFP4",
+        "profile": "next",
+        "scale_mode": "packed",
+        "selector": "unset",
+        "mtp_policy": "tiered",
+        "max_requests": 4,
+        "mamba_slots": 24,
+        "nixl": "off",
+        "bulk_plan_version": 3,
+        "expert_tensors": 270336,
+        "ram_guard_allowed_page_cache": true,
+        "cold": {
+          "lan_reply": "READY",
+          "gpu_kv_tokens": 1386880,
+          "packed_entries_written": 48
+        },
+        "warm": {
+          "lan_reply": "READY",
+          "gpu_kv_tokens": 1386752,
+          "bulk_plan_hit": true,
+          "packed_entries_restored": 48,
+          "packed_entries_rewritten": 0,
+          "dependent_tool_calls": [
+            "lookup_customer",
+            "list_orders"
+          ]
+        }
+      }
+    }
   }
 }
