@@ -33,6 +33,13 @@
 #     round a mixed row differently: TP2 is admitted only for the separately
 #     swept wide launcher, by its own flag, and TP > 2 keeps the existing path
 #     outright).
+#   * on exact SM120 the three kernels end on CUDA's implicit dependent-launch
+#     trigger at thread-block exit rather than the donor's terminal
+#     `griddepcontrol.launch_dependents` (`pdl_at_exit(hyper_input.device)`; the
+#     gate's shape is the donor's own, aiueo52/sglang-rtxpro6000@31d982ca5e,
+#     `python/sglang/kernels/triton_pdl.py:78`, which drops it for every caller).
+#     Other architectures and other `pdl_trigger` callers keep the instruction,
+#     and so do the waits, the atomics and the counter reset.
 """Non-persistent HC per-branch norm + low-rank mix for decode-size batches.
 
 The persistent variant in ``hc_mix_triton`` serializes the down projection, a
@@ -71,7 +78,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
+from sglang.kernels.triton_pdl import PDL, pdl_at_exit, pdl_trigger, pdl_wait
 
 _HC_MIX2_MAX_ROWS = 16
 # The wide launcher's own ceiling (hillclimb_hc_wide.MAX_ROWS, repeated rather
@@ -187,6 +194,7 @@ def _hc_branch_stats_kernel(
     BLOCK_S: tl.constexpr,
     ZERO_BLOCK: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    PDL_AT_EXIT: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     m = pid // HC
@@ -212,8 +220,9 @@ def _hc_branch_stats_kernel(
         idx = z0 + offs_z
         tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
     # K1 atomically accumulates into t_raw; its own gdc_wait keeps its stores
-    # behind this clear, so triggering here only lets it start scheduling.
-    pdl_trigger(USE_PDL)
+    # behind this clear, so the end-of-body trigger (explicit, or CUDA's
+    # implicit one at block exit) only ever lets K1 start scheduling.
+    pdl_trigger(USE_PDL, PDL_AT_EXIT)
 
 
 @triton.jit
@@ -231,6 +240,7 @@ def _hc_down_kernel(
     BLOCK_G: tl.constexpr,
     NUM_STAGES: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    PDL_AT_EXIT: tl.constexpr = False,
 ):
     kg = tl.program_id(0)
     nb = tl.program_id(1)
@@ -264,7 +274,7 @@ def _hc_down_kernel(
         sem="relaxed",
         scope="gpu",
     )
-    pdl_trigger(USE_PDL)
+    pdl_trigger(USE_PDL, PDL_AT_EXIT)
 
 
 @triton.jit
@@ -285,6 +295,7 @@ def _hc_up_kernel(
     BLOCK_R: tl.constexpr,
     NUM_STAGES: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    PDL_AT_EXIT: tl.constexpr = False,
 ):
     jb = tl.program_id(0)
     pdl_wait(USE_PDL)
@@ -337,7 +348,7 @@ def _hc_up_kernel(
         out.to(out_ptr.dtype.element_ty),
         mask=mask_m[:, None] & mask_j[None, :],
     )
-    pdl_trigger(USE_PDL)
+    pdl_trigger(USE_PDL, PDL_AT_EXIT)
 
 
 @functools.lru_cache(maxsize=None)
@@ -558,6 +569,7 @@ def hc_norm_mix2(
         BLOCK_S=_STATS_BLOCK,
         ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
         USE_PDL=PDL,
+        PDL_AT_EXIT=pdl_at_exit(device),
         launch_pdl=PDL,
         num_warps=_STATS_WARPS,
     )
@@ -577,6 +589,7 @@ def hc_norm_mix2(
         BLOCK_G=_FP8_BLOCK_G,
         NUM_STAGES=_FP8_DOWN_STAGES,
         USE_PDL=PDL,
+        PDL_AT_EXIT=pdl_at_exit(device),
         launch_pdl=PDL,
         num_warps=_FP8_DOWN_WARPS,
     )
@@ -597,6 +610,7 @@ def hc_norm_mix2(
         BLOCK_R=_FP8_BLOCK_R,
         NUM_STAGES=_FP8_UP_STAGES,
         USE_PDL=PDL,
+        PDL_AT_EXIT=pdl_at_exit(device),
         launch_pdl=PDL,
         num_warps=_FP8_UP_WARPS,
     )

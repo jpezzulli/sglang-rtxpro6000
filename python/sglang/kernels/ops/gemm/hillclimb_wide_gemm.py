@@ -160,7 +160,7 @@ def _splitk_fits(N, cfg):
 
 
 def _launch_splitk(x, w, s, y, cfg):
-    from sglang.kernels.triton_pdl import PDL
+    from sglang.kernels.triton_pdl import PDL, pdl_at_exit
     from sglang.srt.layers.quantization import w8a16_gemv as g
 
     _, bn, bk, splits, warps, stages, m_pad = cfg
@@ -200,6 +200,7 @@ def _launch_splitk(x, w, s, y, cfg):
         W_KN=False,
         USE_DOT=True,
         USE_PDL=PDL,
+        PDL_AT_EXIT=pdl_at_exit(x.device),
         SEG_NB0=0,
         NORM_G=0,
         NORM_SIGMOID=False,

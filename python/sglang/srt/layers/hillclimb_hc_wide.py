@@ -12,6 +12,7 @@ from __future__ import annotations
 import torch
 import triton
 
+from sglang.kernels.triton_pdl import pdl_at_exit
 from sglang.srt.layers.hc_mix2_triton import (
     _STATS_BLOCK,
     _STATS_WARPS,
@@ -66,6 +67,10 @@ def hc_norm_mix2_wide(
     normed = torch.empty_like(x)
     t_raw = torch.empty((rp, lowrank), dtype=torch.float32, device=x.device)
     num_tasks, zero_span = rows * hc, rows * lowrank
+    # The at-exit form of the terminal trigger is asked of the device this call
+    # runs on, exactly as the resident launcher does, and stays off when the
+    # caller did not ask for PDL at all.
+    at_exit = use_pdl and pdl_at_exit(x.device)
     _hc_branch_stats_kernel[(num_tasks,)](
         x,
         norm_w,
@@ -80,6 +85,7 @@ def hc_norm_mix2_wide(
         BLOCK_S=_STATS_BLOCK,
         ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
         USE_PDL=use_pdl,
+        PDL_AT_EXIT=at_exit,
         launch_pdl=use_pdl,
         num_warps=_STATS_WARPS,
     )
@@ -97,6 +103,7 @@ def hc_norm_mix2_wide(
         BLOCK_G=bg,
         NUM_STAGES=ds,
         USE_PDL=use_pdl,
+        PDL_AT_EXIT=at_exit,
         launch_pdl=use_pdl,
         num_warps=dw,
     )
@@ -117,6 +124,7 @@ def hc_norm_mix2_wide(
         BLOCK_R=br,
         NUM_STAGES=us,
         USE_PDL=use_pdl,
+        PDL_AT_EXIT=at_exit,
         launch_pdl=use_pdl,
         num_warps=uw,
     )
