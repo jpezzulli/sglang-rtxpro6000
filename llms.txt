@@ -1,23 +1,27 @@
 # Penny Royal 3.2
 
-> Penny Royal is an SGLang-derived runtime for long-context agents on NVIDIA RTX PRO 6000 Blackwell. The supported model is Qwen3.8 Flash-Next ModelOpt NVFP4 with its in-checkpoint NEXTN head and original checkpoint shard layout. User-repacked checkpoints are unsupported. Penny Royal 3.2.2 is the current release, qualified on one 96 GB GPU. Community TP2 GPU results cover the 3.2.0 TP2 test image, and both 3.2.1 and 3.2.2 carry CPU TP2 launch checks. The bulk scatter plan and the packed expert scales are kept as startup caches under the cache root, independent of NIXL. [Startup caching](CONFIGURATION.md#startup-caching)
+> Penny Royal 3.2.2 serves Qwen3.8 Flash-Next ModelOpt NVFP4 on NVIDIA RTX PRO 6000 Blackwell using SGLang and the model’s native NEXTN head. Use the original checkpoint shard layout. User-repacked checkpoints are unsupported.
 
 ## Run Penny Royal 3.2
 
-- [Container](docker/pennyroyal/README.md): use the launch files that match the installed release.
-- [Native build](BUILD.md): install the tested source and dependencies or [upgrade from 3.2.1, 3.2.0 or 3.1.7](BUILD.md#update-an-existing-install).
-- [Native launch](RUN.md) and [guided setup](CONFIGURE.md): select the checkpoint, configure host paths and check the API.
-- [Configuration](CONFIGURATION.md): defaults, GPU visibility, width policy, cache budgets, API model identity and restart effects.
-- [3.2.1 release notes](RELEASE_NOTES_3.2.1.md) and [qualification record](release-3.2.1.json) cover the December 9 published release. [Published release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.1).
-- [3.2.2 release notes](RELEASE_NOTES_3.2.2.md) and [release record](release-3.2.2.json) cover the current release.
+- [Current release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.2) · [3.2.2 notes](RELEASE_NOTES_3.2.2.md) · [Build, image digest and tests](release-3.2.2.json)
+- [Container guide](docker/pennyroyal/README.md) covers `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2`, matching startup files and persistent mounts.
+- [Native build](BUILD.md) and [upgrade](BUILD.md#update-an-existing-install) cover the pinned stack. When upgrading from 3.2.1, refresh the FlashInfer Python wheel even though its version is unchanged.
+- [Native launch](RUN.md), [guided setup](CONFIGURE.md) and [configuration reference](CONFIGURATION.md) cover model paths, GPUs, settings, and API checks.
 
-The default recipe is `next`, with FR-Spec on the native NEXTN head. `next-plain` uses the full proposal vocabulary. Defaults include TP1, medium reasoning, four active requests, 24 Mamba slots, a 32 GB HiCache budget and diagnostics off. The tiered policy uses width eight at C1 and four at C2+. The per-request limit is 524,288 tokens. The shared GPU KV pool is sized at startup. RAM PLE requires about 48 GiB of additional host RAM. NIXL FILE persistence is on by default.
+The default `next` recipe uses FR-Spec with the native NEXTN head. `next-plain` uses its full proposal vocabulary. Both use medium reasoning by default. The `tiered` policy drafts eight tokens with one request generating and four with two or more. The default setup uses one GPU, four request slots, 24 Mamba slots and diagnostics off. Each request has a 524,288-token limit. Penny sizes the shared GPU KV pool at startup.
 
-As of 3.2, 27B and all DFlash2 recipes are deprecated. Their saved IDs and earlier qualification records remain available. Legacy draft host-cache allocations are additional to the configured target budget. [Earlier profiles](CONFIGURATION.md#legacy-profiles)
+Single-GPU FR-Spec uses packed expert scales and a 0.97 static memory fraction. Two-GPU FR-Spec uses the model’s default scales and 0.94. [Community TP2 reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) cover the 3.2.0 test image and the 3.2.1 release. The 3.2.2 qualification covered serving on one GPU and two-GPU launch checks on CPU.
+
+[Memory and persistence](MEMORY-AND-PERSISTENCE.md) separates the default 32 GB HiCache host budget from the FP8 embedding table (47.68 GiB of RAM on the tested checkpoint). The table can move to [NVMe](NVME-PLE.md) independently of NIXL FILE conversation storage. NIXL defaults on. With NIXL off, the [single-GPU startup caches](CONFIGURATION.md#startup-caching) still use the writable cache root for the expert placement plan and packed scales.
+
+Penny Royal deprecated 27B and both DFlash2 recipes in 3.2. [Legacy profiles](CONFIGURATION.md#legacy-profiles) retain their saved IDs and historical results. DFlash2 draft caches use additional host memory.
 
 ## 3.2.2 qualification
 
-On one RTX PRO 6000, source `0e1ce6eadcf` with packed expert scales, FR-Spec on native NEXTN, adaptive width at xhigh, six request slots, 36 Mamba slots and the 37 GB host cache held 1,335,936 GPU KV tokens. Native mean / sampled peak decode was 206.53 / 279.30 tok/s at one request and 652.89 / 759.88 across six. A cold 63,906-token prompt, kernels warm, reached first token 5.16 s after submission and answered `READY`, and a cold 489,921-token prompt reached first token in 42.94 s and returned all three needle answers; a fresh process restored 31,936 of 31,940 KV tokens with the Mamba state and again returned all three needle answers. Packed expert scales, the bulk scatter plan and the host PLE table are now reused or overlapped at startup, and the native and built-in container FR-Spec launch runs in one Python process. These measurements come from focused native testing. [December 11 results](RESULTS.md#penny-royal-322) · [Release notes](RELEASE_NOTES_3.2.2.md)
+The [December 11 native run](RESULTS.md#penny-royal-322) used source `0e1ce6eadcf` on one 96 GB RTX PRO 6000 with packed scales, adaptive width, xhigh reasoning, six request slots, 36 Mamba slots and 37 GB HiCache. GPU KV capacity was 1,335,936 tokens. Native mean / sampled peak generation was 206.53 / 279.30 tok/s with one request and 652.89 / 759.88 tok/s aggregate across six.
+
+Cold retrieval with warm kernels returned `READY` on 63,906 tokens (5.16 s to first token) and all three keys on 489,921 tokens (42.94 s). A separate process restart restored 31,936 of 31,940 prompt tokens and Mamba state from NIXL. The local and hosted images from `d8828e6a9a9` passed generation and dependent tool calls, reusing the loading plan and 48 packed-scale files on a warm start with NIXL off. [Limitations and open reports](LIMITATIONS.md)
 
 ## 3.2.1 qualification
 
@@ -27,10 +31,10 @@ On one RTX PRO 6000, matched launches with the model’s default scales and with
 
 One RTX PRO 6000, native NEXTN with FR-Spec, adaptive width, xhigh, C6/36 and 32 GB HiCache. Native mean / sampled peak in tokens per second: C1 217.58 / 356.23, full C4 aggregate 561.76 / 721.03, full C6 aggregate 676.31 / 824.89. A 25-turn Pi coding session measured 264.99 / 566.02. The GPU KV pool held 1,134,720 tokens.
 
-The sequential reasoning score was 98.10/100 and the official three-user score was 35/100. All 30 tool selections and arguments matched, and 26/30 full replies passed the literal scorer. Cold 489,921-token retrieval found all three needles. A separate fresh-process FILE restart restored 31,936 KV tokens and two Mamba states. [Results and method](RESULTS.md#penny-royal-32-december-3-2026) · [Known limitations](LIMITATIONS.md)
+On December 3 the sequential reasoning score was 98.10/100 and the official three-user score was 35/100. All 30 tool selections and arguments matched, and 26/30 full replies passed the literal scorer. Cold 489,921-token retrieval found all three needles. A separate fresh-process FILE restart restored 31,936 KV tokens and two Mamba states. [Results and method](RESULTS.md#penny-royal-32-december-3-2026) · [Known limitations](LIMITATIONS.md)
 
 ## Implementation and history
 
-- [Backends](BACKENDS.md): SM12x NVFP4 target MoE for TP1 FR-Spec, CUTLASS target on plain NEXTN and the TP2 fallback, BF16 CUTLASS NEXTN experts, QSA, GDN, and wide verify.
+- [Backends](BACKENDS.md): FlashInfer SM12x for FR-Spec, CUTLASS for plain NEXTN and the native draft head, QSA, GDN and wide verification.
 - [Memory and persistence](MEMORY-AND-PERSISTENCE.md), [online FP8](FP8.md), [optional NVMe PLE](NVME-PLE.md).
 - [Release history](CHANGES.md), [source attribution](PROVENANCE.md), [independent field reports](COMMUNITY-RESULTS.md), and [validation suite](https://github.com/jpezzulli/pennyroyal-validation).
