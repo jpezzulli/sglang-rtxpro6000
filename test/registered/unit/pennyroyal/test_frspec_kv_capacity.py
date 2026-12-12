@@ -76,9 +76,9 @@ CONTROLLED = (
 def launch_argv(launcher: Path, **env_updates: str) -> subprocess.CompletedProcess[str]:
     """Build one launcher's real launch argv against a recording server.
 
-    The preamble ahead of the launch block needs a real checkpoint, the pinned
-    FR-Spec tokenizer and working import probes, none of which exist on a CPU
-    runner, so the block is executed on its own: the shared capacity, reasoning
+    The preamble ahead of the launch block needs a real checkpoint and a working
+    import of the runtime, none of which exist on a CPU runner, so the block is
+    executed on its own: the shared capacity, reasoning
     and PLE helpers are sourced for real, the launcher's own
     configure_max_total_tokens call runs verbatim, and the exec records argv
     instead of booting a server.
@@ -86,16 +86,24 @@ def launch_argv(launcher: Path, **env_updates: str) -> subprocess.CompletedProce
     source = launcher.read_text().splitlines()
     cap_call = next(s for s in source if s.startswith("configure_max_total_tokens"))
     start = next(i for i, s in enumerate(source) if s.startswith("launch_args=(serve"))
-    block = "\n".join(source[start:]).replace(
+    source_block = "\n".join(source[start:])
+    block = source_block.replace(
         'exec "$SGLANG_EXE" "${launch_args[@]}"',
         """printf '%s\\0' "${launch_args[@]}\"""",
+    ).replace(
+        # The FR-Spec recipe execs its launcher, whose own flags (pinned in
+        # scripts/pennyroyal/test_frspec_launch.py) precede this same array.
+        'exec "$PYTHON" "$FRSPEC_LAUNCHER" "${LAUNCHER_ARGS[@]}" '
+        '-- "${launch_args[@]}"',
+        """printf '%s\\0' "${launch_args[@]}\"""",
     )
-    assert block != "\n".join(source[start:]), launcher
+    assert block != source_block, launcher
     lines = [
         "set -euo pipefail",
         # The summary reads argv; the argv itself is the subject here.
         "pennyroyal_startup_summary() { :; }",
         "HICACHE_STORAGE_ARGS=()",
+        "LAUNCHER_ARGS=()",
         *[f"{name}={shlex.quote(value)}" for name, value in BLOCK_SCALARS.items()],
         'SCRIPT_DIR="$REPO_ROOT/configs/pennyroyal"',
         # The width policy is sourced for real, so the extracted block carries the

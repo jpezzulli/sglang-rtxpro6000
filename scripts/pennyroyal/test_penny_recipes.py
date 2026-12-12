@@ -210,8 +210,10 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
                 # The hash is namespace identity and nothing else: no launcher and
                 # not the shared selector carries a POLICY checksum to refuse a
                 # boot with (3.1.1 compared one hard-coded hash, which could not
-                # survive a second supported policy). The FR-Spec map and
-                # tokenizer guards are a different matter and stay.
+                # survive a second supported policy). The FR-Spec map is hashed the
+                # same way now: the native recipe names the digest it reads rather
+                # than a literal one, and only the published mounted copy still
+                # compares that literal.
                 text_of = {
                     "launcher": text,
                     "selector": self.text(CONFIGS / "mtp-policy.sh"),
@@ -275,13 +277,26 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("MTP width policy is missing or unreadable", refused.stderr)
 
-    def test_frspec_keeps_the_map_and_tokenizer_checks(self):
+    def test_frspec_keeps_the_map_and_its_pinned_copy_of_the_digest(self):
+        # The mounted release copy keeps the digest comparison the published
+        # workflow booted with. The native recipe hands the map to its launcher
+        # instead: the bundled file is the supported map, so its digest goes
+        # into the cache namespace as it stands (a different map is a different
+        # cache root, not a refused boot) and the running server is what
+        # validates the token IDs. Both paths still say plainly when the map or
+        # the checkpoint tokenizer is not there to launch with.
         for launcher in FRSPEC_LAUNCHERS:
             text = self.text(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertIn("--speculative-token-map", text)
-                self.assertIn(TOKEN_MAP_SHA256, text)
+                self.assertIn('[[ -f "$TOKEN_MAP" ]]', text)
                 self.assertIn("tokenizer.json", text)
+        pinned = self.text(LAUNCH / "config" / "start-flash-next-frspec.sh")
+        self.assertIn(TOKEN_MAP_SHA256, pinned)
+        recipe = self.text(CONFIGS / "serve-flash-next-frspec.sh")
+        self.assertNotIn(TOKEN_MAP_SHA256, recipe)
+        self.assertIn('--token-map "$TOKEN_MAP"', recipe)
+        self.assertNotIn("tokenizer differs", recipe)
 
     def test_every_frspec_launcher_selects_the_target_runner_by_topology(self):
         # The accepted 3.2.1 server reports moe_runner_backend=flashinfer_sm12x_nvfp4_penny

@@ -1292,18 +1292,22 @@ def test_the_baked_image_command_starts_the_native_mtp_recipe(tmp_path):
     assert "--cuda-graph-bs-decode" not in argv
 
     result, argv = dispatch("next")
-    # The FR-Spec recipe pins the qualified target tokenizer, so the stand-in
-    # checkpoint stops it inside that recipe — which is the dispatch proof, and
-    # the server line is never reached.
-    assert result.returncode != 0
-    assert "qualified FR-Spec tokenizer" in result.stderr, result.stderr
-    assert argv == []
+    # The built-in FR-Spec profile reaches its launcher, and the launcher is the
+    # one interpreter the launch starts: the device count, the namespace and the
+    # server argv all come out of that single call.
+    assert result.returncode == 0, result.stderr
+    assert argv_after(argv, "--speculative-algorithm") == "NEXTN"
+    assert argv_after(argv, "--speculative-token-map").endswith(
+        "frspec/flash-next-64k.pt"
+    )
+    assert "--hicache-storage-backend" in argv
 
-    # A missing argument selects the same maintained native-MTP default.
+    # A missing argument selects the same maintained native-MTP default, and so
+    # the same one-interpreter launch.
     result, argv = dispatch(None)
-    assert result.returncode != 0
-    assert "qualified FR-Spec tokenizer" in result.stderr, result.stderr
-    assert argv == []
+    assert result.returncode == 0, result.stderr
+    assert argv_after(argv, "--speculative-algorithm") == "NEXTN"
+    assert "--hicache-storage-backend" in argv
 
     result, argv = dispatch("next-plain")
     assert result.returncode == 0, result.stderr
@@ -1469,6 +1473,11 @@ def image_root(tmp_path: Path) -> tuple[Path, Path, Path]:
     fake_python.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
+        # The FR-Spec launch is one interpreter, so the recipe execs this
+        # stand-in on the launcher itself and the stand-in plays that part.
+        'if [[ "${1:-}" == *frspec_launch.py ]]; then\n'
+        '  exec bash "$REPO_ROOT/.venv/bin/frspec-launch-stand-in" "$@"\n'
+        "fi\n"
         'code="${*}"\n'
         'if [[ "$code" != *device_count* ]]; then\n'
         "  printf 2.9.0\n"
@@ -1480,6 +1489,10 @@ def image_root(tmp_path: Path) -> tuple[Path, Path, Path]:
         "else\n"
         '  count="${FAKE_CUDA_DEVICES:-1}"\n'
         "fi\n"
+        # Like torch, only the intersection is countable: a list may name a
+        # device Docker never granted.
+        'granted="${FAKE_CUDA_DEVICES:-1}"\n'
+        '(( count > granted )) && count="$granted"\n'
         'if [[ "$code" == *range* ]]; then\n'
         '  printf "%s" "$(seq -s, 0 $((count - 1)))"\n'
         "else\n"
@@ -1487,6 +1500,86 @@ def image_root(tmp_path: Path) -> tuple[Path, Path, Path]:
         "fi\n"
     )
     fake_python.chmod(0o755)
+    # The launcher part, in the same image root: the recipe hands this stand-in
+    # the flags it builds, so the count check, the namespace derivation and the
+    # exec all happen where the real launcher does them, in the one interpreter
+    # the recipe starts. The device answer follows the same
+    # CUDA_VISIBLE_DEVICES/FAKE_CUDA_DEVICES rule as the -c probe above, and the
+    # namespace comes from the real helper, so a root is only shared or split for
+    # the reasons the real launch shares or splits one.
+    (root / ".venv" / "bin" / "frspec-launch-stand-in").write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+shift  # the launcher script the recipe named, which this stand-in answers for
+tp=1; base=; slug=; repo=; map=; target=; count=0
+fields=(); server=()
+expect=
+while [[ $# -gt 0 ]]; do
+  argument="$1"; shift
+  if [[ -n "$expect" ]]; then
+    case "$expect" in
+      tp) tp="$argument" ;;
+      base) base="$argument" ;;
+      slug) slug="$argument" ;;
+      repo) repo="$argument" ;;
+      map) map="$argument" ;;
+      field) fields+=(--field "$argument") ;;
+      model) target="${argument#target=}" ;;
+    esac
+    expect=
+    continue
+  fi
+  case "$argument" in
+    --) server=("$@"); break ;;
+    --tp-size) expect=tp ;;
+    --base-root) expect=base ;;
+    --slug) expect=slug ;;
+    --git-repo) expect=repo ;;
+    --token-map) expect=map ;;
+    --field) expect=field ;;
+    --model) expect=model ;;
+    *) echo "stand-in launcher: unexpected argument $argument" >&2; exit 7 ;;
+  esac
+done
+required="$tp"
+case "${SGLANG_MM_PREPROCESS_DEVICE:-cpu}" in
+  cuda:*)
+    index="${SGLANG_MM_PREPROCESS_DEVICE#cuda:}"
+    if [[ "$index" =~ ^[0-9]+$ ]] && (( index >= tp )); then required=$(( index + 1 )); fi
+    ;;
+esac
+if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+  IFS=, read -r -a visible <<< "$CUDA_VISIBLE_DEVICES"
+  count="${#visible[@]}"
+else
+  count="${FAKE_CUDA_DEVICES:-1}"
+fi
+# Like torch, only the intersection is countable.
+granted="${FAKE_CUDA_DEVICES:-1}"
+(( count > granted )) && count="$granted"
+if (( count < required )); then
+  echo "TP_SIZE=$tp needs at least $required visible CUDA device(s), but only $count is visible (CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES:-}', SGLANG_MM_PREPROCESS_DEVICE=${SGLANG_MM_PREPROCESS_DEVICE:-cpu})." >&2
+  echo "TP_SIZE does not grant GPU access." >&2
+  exit 1
+fi
+if [[ -n "$base" ]]; then
+  # The three fields the launcher adds beside the recipe's: the map as it ships,
+  # the precision this install resolves, and the version it reports.
+  map_sha="$(sha256sum "$map" | cut -d' ' -f1)"
+  namespace="$(python3 "$REPO_ROOT/scripts/pennyroyal/derive_namespace.py" \
+    --base-root "$base" --slug "$slug" --git-repo "$repo" \
+    --model "target=$target" \
+    ${fields[@]+"${fields[@]}"} \
+    --field "draft_token_map_sha256=$map_sha" \
+    --field "online_mxfp8=false" \
+    --field "torch_version=2.9.0")"
+  export SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR="$namespace"
+  echo "NIXL FILE namespace: $namespace"
+fi
+exec "$REPO_ROOT/.venv/bin/sglang" "${server[@]}"
+"""
+    )
+    (root / ".venv" / "bin" / "frspec-launch-stand-in").chmod(0o755)
     sglang = root / ".venv" / "bin" / "sglang"
     sglang.write_text(
         "#!/usr/bin/env bash\n"
@@ -1933,6 +2026,17 @@ def test_container_startup_keeps_every_granted_gpu_visible(tmp_path):
     # The TP guard still refuses a device Docker never granted.
     result, argv, _, _ = launch(tmp_path, startup, env={"FAKE_CUDA_DEVICES": "1"})
     assert result.returncode != 0 and argv is None
+    assert "needs at least 2 visible CUDA device(s)" in result.stderr
+
+    # And so does the built-in FR-Spec profile, whose launcher reads the grant
+    # for itself: no separate device discovery in front of it changed that.
+    result, _, _, _ = launch(
+        tmp_path,
+        None,
+        profile="next",
+        env={"FAKE_CUDA_DEVICES": "1", "SGLANG_MM_PREPROCESS_DEVICE": "cuda:1"},
+    )
+    assert result.returncode != 0
     assert "needs at least 2 visible CUDA device(s)" in result.stderr
 
 
@@ -3035,20 +3139,24 @@ def test_the_pinned_27b_export_never_follows_the_switch(tmp_path):
 
 
 def test_native_frspec_disk_tier_off_needs_no_nixl_root(tmp_path):
-    # The FR-Spec recipe reaches its pinned-tokenizer check instead of failing
-    # on a NIXL root, config or namespace helper it no longer needs -- and the
-    # root it does not need does not even have to exist.
-    result, argv, _, _ = launch(
+    # The FR-Spec recipe reaches its launcher instead of failing on a NIXL root,
+    # config or namespace helper it no longer needs -- and with the disk tier off
+    # that launcher hashes and derives nothing, so the root it does not need does
+    # not even have to exist.
+    result, argv, server_env, _ = launch(
         tmp_path,
         RECIPES / "serve-flash-next-frspec.sh",
         through_entrypoint=False,
         env={"NIXL": "off"},
         nixl_root=tmp_path / "no nixl root here",
     )
-    assert result.returncode != 0 and argv is None
+    assert result.returncode == 0, result.stderr
+    assert argv_after(argv, "--speculative-algorithm") == "NEXTN"
+    assert "--hicache-storage-backend" not in argv
+    assert server_env["namespace"] == "unset"
     assert "NIXL config missing" not in result.stderr
     assert "Required executable missing" not in result.stderr
-    assert "tokenizer differs from the qualified FR-Spec tokenizer" in (result.stderr)
+    assert not (tmp_path / "no nixl root here").exists()
 
 
 if __name__ == "__main__":  # pytest is the real driver; this is a smoke check
