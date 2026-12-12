@@ -43,6 +43,10 @@ export NIXL_STORAGE_BASE=/path/to/persistent-nixl-root
 cd "$REPO_ROOT"
 ```
 
+On one GPU, the FR-Spec launcher keeps its startup caches in `bulk_plan` and
+`packed_scales` under `$CACHE_BASE/sglang`. `CACHE_BASE` must be writable, with
+or without NIXL. [Startup caching](CONFIGURATION.md#startup-caching)
+
 The scripts use `$REPO_ROOT/.venv/bin/sglang` and its Python interpreter. Set
 both overrides if the environment lives elsewhere:
 
@@ -497,7 +501,7 @@ levels. The model card's own numbers were taken against the official FP8 target
 on one GB300 at block 4, so they still say nothing about this NVFP4, SM120,
 six-request stack — read your resolved token pool and request admission in the
 startup output on your first boot. TP1 is the qualified default. The TP2 defaults
-come from community runs of `v3.2.0-tp2-test`. Two-GPU qualification of 3.2.1
+come from community runs of `v3.2.0-tp2-test`. Two-GPU qualification of 3.2.2
 remains open.
 
 ## CPU, model-GPU, or secondary-GPU media preprocessing

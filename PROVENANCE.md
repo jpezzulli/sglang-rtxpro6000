@@ -6,7 +6,9 @@
 |---|---|
 | Upstream | `https://github.com/sgl-project/sglang.git` |
 | Public documentation and distribution branch | `pennyroyal-main-sm120-final`; continues above the runtime release tag |
-| Current release | [Penny Royal 3.2.1](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.1), December 9, 2026. [Release notes](RELEASE_NOTES_3.2.1.md) |
+| Current release | [Penny Royal 3.2.2](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.2) · [Release notes](RELEASE_NOTES_3.2.2.md) · [Integrated native and image build source](https://github.com/jpezzulli/sglang-rtxpro6000/commit/d8828e6a9a9ad78e21589b83fc2febf32da856cd) · [Release record](release-3.2.2.json) |
+| 3.2.2 qualification | On December 11 we tested startup, cold prefill and retrieval, NIXL restore, dependent tools and vision at `0e1ce6eadcf24143a9274debb22ed9fe0f43759d` on one RTX PRO 6000. Two-GPU checks covered launcher configuration on CPU. [Native results](RESULTS.md#penny-royal-322) |
+| 3.2.2 hosted image | [GitHub Actions build 48886212958](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48886212958) from `d8828e6a9a9`. The one-GPU smoke test used OCI index `sha256:2854461ec0bcac5d319524d5222d2b552bc9cbfab7a2cacbf767fa780312ba0e`. [Verified digest promotion](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48907264404) · [Package checks and image identity](release-3.2.2.json) |
 | 3.2.1 qualification | Native suite at `5a1ce0d3004` with the model’s default FP8 scales. Matched packed-capacity switchback at `e62c1305904`. The TP1 packed-default build source is `b98b459f0a9ce3170a9b42714ffb8bf33e8d1673`. [Release record](release-3.2.1.json) · [Results](RESULTS.md#penny-royal-321) |
 | 3.2.1 hosted image | [Build 48244830401](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48244830401) from `b98b459f0a9`. The one-GPU serving check used OCI index `sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88`. [`v3.2.1` digest promotion](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48312983236) · [Package and GPU checks](release-3.2.1.json) |
 | 3.2 qualification and published image | Native tests used `8e3106c31d127c2422882853988fdfbb046cce8f`. The verified image came from `f51946489275906880cb8dde2ba3587073f18f24` and is published as `v3.2.0` at index digest `sha256:ed9014de1bed79554b58a1309557b68343340f0079a5f61354b31e7962457281`. [Results](RESULTS.md#penny-royal-32-december-3-2026) · [Package checks and image promotion](release-3.2.json) |
@@ -26,7 +28,7 @@
 | Core runtime source | `69583da7c71b87ac36371333a19f2749bab72773` |
 | Integration base | `e7e78940168f3ba65c762a6f82fd8bc5b6ee04e3` |
 | 3.2 and earlier runtime additions | 3.2 (released December 4): Flash-Next native NEXTN is the only maintained profile (27B and DFlash2 deprecated, still selectable, serving not re-qualified); FlashInfer SM12x NVFP4 target on the single-GPU FR-Spec recipe (plain NEXTN and the TP2 fallback use CUTLASS, and the native NEXTN drafter's BF16 routed experts use the FlashInfer CUTLASS backend), native NEXTN `min_p` (aiueo52, #47), FastSafetensors target loading and header-based NEXTN draft shard selection, per-request device/host/FILE cache-tier reporting, and HiCache/NIXL recovery and admission fixes; container metrics (Ray Chang / @CJRChang, original PR #181; wide/grouped QSA lineage from Lesilva), optional `SERVED_MODEL_NAME` served-model alias (#169, an issue), an explicit WSL2 TP1 `expandable_segments:False` allocator override (#177); the direct tensor-update HTTP endpoint `/update_weights_from_tensor` was removed (compatibility). The 3.1.7 set remains included: Anthropic `thinking.display="updates"` acceptance (issue #171, adapting upstream PR 45129 by JustinTong0323, Penny's narrow backport) and the Flash-Next multi-GPU expandable-segments default (issue #161, reported by @paulorsjr). The 3.1.6 set remains included: QSA cached-prefix prefill (Jim Smith’s benchmarking/port, upstream Shunkangz), shared image preprocessing (lihong’s PR #155 with Penny corrections), and hybrid-prefetch handling (upstream Zhangheng). The 3.1.5 Mamba checkpoint-copy fix remains included. |
-| Dependency base | `sglang==0.5.19.dev492+g836206a0a` with the updated v2.5.3 Python/JIT source; the FlashInfer CUDA-13 set below arrived with v3.0.0 and moved to 0.7.5.post1 with v3.2. Since `pennyroyal-v3.1.0` the only `python/pyproject*.toml` change is `python/pyproject.toml` moving with the release family: PR #191 carried the FlashInfer 0.7.5.post1 and CuTe DSL 4.8.0 pins, and PR #209 declares the `fastsafetensors==0.5.0` loader for the supported platform on the candidate image source; the cpu/npu/xpu/other variants are unchanged. PR #147 extended `scripts/pennyroyal/flashinfer/` with build-artifact reuse, and PR #150 replaced `docker/pennyroyal/constraints.txt` with the qualified native baseline `docker/pennyroyal/native-baseline.json` plus the `scripts/pennyroyal/dependency_parity.py` gate, whose baseline names 233 entries for this release (232 recorded native distributions plus the one image-only addition, 216 of them installed from an index), with 14 native development tools excluded on purpose, the source-built NIXL pair and the editable checkout checked by identity, and both dependency gates run before and after the FlashInfer compile and again in the final image. The native host runs pydantic 2.14.1, pydantic-core 2.50.1, aiohttp 3.14.5 and yarl 1.25.1, with the other native versions unchanged and the Humming and Anthropic SDK upgrade deferred; qualified native versions control the container and deliberate upgrades are validated natively before the baseline changes |
+| Dependency base | `sglang==0.5.19.dev492+g836206a0a` with the updated v2.5.3 Python/JIT source; the FlashInfer CUDA-13 set below arrived with v3.0.0 and moved to 0.7.5.post1 with v3.2. Since `pennyroyal-v3.1.0` the only `python/pyproject*.toml` change is `python/pyproject.toml` moving with the release family: PR #191 carried the FlashInfer 0.7.5.post1 and CuTe DSL 4.8.0 pins, and PR #209 declares the `fastsafetensors==0.5.0` loader for the supported platform on the candidate image source; the cpu/npu/xpu/other variants are unchanged. PR #147 extended `scripts/pennyroyal/flashinfer/` with build-artifact reuse, and PR #150 replaced `docker/pennyroyal/constraints.txt` with the qualified native baseline `docker/pennyroyal/native-baseline.json` plus the `scripts/pennyroyal/dependency_parity.py` gate, whose baseline names 233 entries for this release (232 recorded native distributions plus the one image-only addition, 216 of them installed from an index), with 14 native development tools excluded on purpose, the source-built NIXL pair and the editable checkout checked by identity, and both dependency gates run before and after the FlashInfer compile and again in the final image. The 3.2.2 refresh re-derived those same 233 entries from `/opt/sglang/.worktrees/3.2.2-candidate/.venv` on 2026-12-11 (`pip list --format=json` capture SHA-256 `0f570bd6dc484b08e6834c2d45aad5de1f7cc16db9f336364d0d93c14e0fe3c1`) with no shared runtime pin moved: the only listing change is the stale editable SGLang metadata string, now `0.5.24.dev848+g50e2de963`, which stays provenance only. The native host runs pydantic 2.14.1, pydantic-core 2.50.1, aiohttp 3.14.5 and yarl 1.25.1, with the other native versions unchanged and the Humming and Anthropic SDK upgrade deferred; qualified native versions control the container and deliberate upgrades are validated natively before the baseline changes |
 | Container build source | The image OCI revision label identifies the actual build source and is recorded in the release JSON. The final release tag may additionally contain publication documentation; it is not assumed to equal the image build source. |
 
 The previous 3.1.7 records are in [release-3.1.7.json](release-3.1.7.json) and
@@ -69,6 +71,41 @@ two-profile regression scope; existing performance results are not refreshed.
 
 Jim Smith (@jhsmith409) introduced us to Lesilva’s Flash-Next repository. Penny ported the wide kernels for dense FP8 projections, HyperConnection MIX2, and the target and FR-Spec output heads from Lesilva’s patch 0004. The grouped QSA index scorer came from Lesilva’s patch 0006, adapting the four-row compressed-key sharing in upstream SGLang PR #46631 for the SM120 path. [Lesilva’s wide-verify commit](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv/commit/f40256a0e05acc9f7652c39666b963462c9438dc) · [Lesilva’s grouped-scorer commit](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv/commit/a6ff917cb6f17001920a925e04e9214d8ab28abd) · [Upstream SGLang PR #46631](https://github.com/sgl-project/sglang/pull/46631)
 
+## 3.2.2 startup and prefill source
+
+The bulk expert-weight placement in `python/sglang/srt/model_loader/moe_bulk_loader.py`
+and the early RAM PLE read in `python/sglang/srt/model_loader/ple_direct_reader.py`
+adapt **aiueo52's** Hyperburst work. The data plane (coalesced
+extents, aligned reads into pinned slots, one non-blocking host-to-device copy
+per extent, batched descriptor-table scatter, reader pool) comes from the bulk
+expert loader on `aiueo52/sglang-rtxpro6000` branch `flash-next-fast`
+(`b3048f4361e`, tip `7fc255d659`), and the scatter-plan cache, the RAM-guarded
+buffered extent reads and the pipelined staging slots come from that line's
+Hyperburst v6 (`31d982ca5e5252ea49348dabae8688f663aa30fb`). The early PLE read
+adapts that line's in-process reader at `a1c213c4c15b`. The destination geometry
+for ordinary TP2 is derived here from the rules FusedMoE applies, and the
+in-process reader's completion handoff moved to where the rows are first
+consumed. The carried expert routing tables, placement engine and stock-loader
+comparison, and sorted-key shard visitation come from the earlier private port
+(`refs/archive/pennyroyal-startup-202612/3.2-tp-bulk-experts-20261201`,
+`d708b7f3612`, `25975e210a3`, `be98bfb6f88`). The single-GPU FR-Spec recipe selects bulk placement
+automatically on eligible checkpoints. The loader falls back to ordinary placement
+for mixed host PLE and expert shards or narrower, unpadded down projections.
+The v3 plan key includes the host placement hints.
+
+Jim Smith (**@jhsmith409**) contributed two upstream ports.
+QSA MTP draft-decode index rows written valid-first is a port of
+[sgl-project/sglang#56455](https://github.com/sgl-project/sglang/pull/56455)
+(hnyls2002), carried at [#228](https://github.com/jpezzulli/sglang-rtxpro6000/pull/228),
+and the packed varlen PLE short-conv prefill is a port of
+[sgl-project/sglang#43032](https://github.com/sgl-project/sglang/pull/43032)
+(shiyang.814), carried at
+[#229](https://github.com/jpezzulli/sglang-rtxpro6000/pull/229). The packed M64 gate/up
+selection and the SM120 block-exit PDL completion are Penny's. The M64 selection moves
+the accepted Python sources — the runner's gate/up tactic choice and the SM12x CuTe DSL
+producer — and their recorded digests; the native AOT module capture itself is
+unchanged.
+
 ## FlashInfer SM120 accepted source
 
 Pennyroyal ships two already accepted FlashInfer source changes, plus one
@@ -85,7 +122,7 @@ native environment and into the release image by
 | MoE commits | `5e86c489f5759cb4006d3b1b5e7bdd14f7a581df`, `b9fa8893102dc3bbcec92762230e7f1678644a4e`, `2a4d8d3a9501bf3b3fe3b78d7c6bad38bfc76064` — Penny `<Pennyroyal@agentmail.to>`, port of `aiueo52/flash-next-rtxpro6000` at `524af49abcca66fcb4377ba8297022804535fccf` and `e0fa9fa9fc3ccd710a8fb3d2639b85ce62188c23` |
 | GDN commit | `0b0ba4c2b18173303b46dd8ec381735e1615b313` — aa24aa `<2496788660@qq.com>`, cherry picked from `c0771c79b7e2f2bc0edf4fdcb7c43b986a56707a`, upstream FlashInfer #6227 |
 | Compatibility guard | `c84ae2ff261d08bb212f5d72867185876d9d71e7` — Penny `<Pennyroyal@agentmail.to>`, local to this packaging and not an upstream change: `nv_internal/cpp/common/memoryUtils.cu` asked for `<sanitizer/asan_interface.h>` unconditionally, which the image's gcc-15 package does not install, so the include now follows the file's own ASAN condition. Non-ASAN builds need nothing new; ASAN builds still require the header. Drop when the pin ships the guard or the build environment always carries the sanitizer headers |
-| Built module | `flashinfer/data/aot/fused_moe_120/fused_moe_120.so`, compiled with `FLASHINFER_CUDA_ARCH_LIST=12.0f` |
+| Built module | `flashinfer/data/aot/fused_moe_120/fused_moe_120.so`, compiled with `FLASHINFER_CUDA_ARCH_LIST=12.0f`; the module in the qualified 3.2.2 native environment is SHA-256 `5561e4cccf43bfc9a7ec40940b089beeeefbb769509603b9622f2c307e0904de`, the same AOT capture as the 3.2.1 native environment: the added 4,096-row packed gate/up selection moves Python sources, not this compiled payload |
 | Build toolchain | job counts and `CXX` come from the caller; nvcc's host compiler is `CUDAHOSTCXX` when set, mapped onto the `CC` that FlashInfer's `build_cuda_cflags` reads for `-ccbin`, in the build subprocess only |
 | Profile default | the two Next recipes and the two Next startup files export `FLASHINFER_GDN_FP16_ACCUM_MMA=1`; an explicit opt-out is carried by the container settings propagation, the resolved mode is a NIXL namespace field (`gdn_fp16_accum_mma`), and FlashInfer's own default and the 27B profile are unchanged |
 

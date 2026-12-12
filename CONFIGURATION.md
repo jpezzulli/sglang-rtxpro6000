@@ -109,7 +109,7 @@ no JSON to copy, no launch flag to keep in step and no wizard run needed.
 | `PENNYROYAL_PROFILE` | `next` | New setups default to the maintained native-MTP Flash-Next profile with FR-Spec (`next-plain` is the same without the map). As of 3.2 the two native-MTP Flash-Next profiles are the only maintained paths; `next-dflash2` and `27b` are **deprecated** but keep their existing recipes and stay selectable, and saved profile choices are always preserved (see [legacy profiles](#legacy-profiles)). |
 | `REPO_ROOT` / `VENV_PATH` | native: your checkout and its `.venv` | Recipes use `$REPO_ROOT/.venv/bin/sglang` and its Python. |
 | `SGLANG_EXE` / `PYTHON` | derived | Overrides for an environment outside the checkout. |
-| `CACHE_BASE` | native `~/.cache/pennyroyal`; container `/cache` mount | Compiler/JIT and runtime caches; recipes create subdirectories. WSL2 note below. |
+| `CACHE_BASE` | native `~/.cache/pennyroyal`; container `/cache` mount | Writable root for compiler, runtime and [startup caches](#startup-caching). See the WSL2 note below. |
 | `NIXL_STORAGE_BASE` | native `~/.local/share/pennyroyal/nixl`; container `/nixl` mount | Persistent NIXL root; required only while `NIXL=on`. |
 
 <a id="capacity-and-memory"></a>
@@ -123,7 +123,7 @@ no JSON to copy, no launch flag to keep in step and no wizard run needed.
 | `MAX_RUNNING_REQUESTS` | per-profile table above | Admitted requests. Pinned to 4 on `27b`. |
 | `MAX_MAMBA_CACHE_SIZE` | per-profile table above | Recurrent-state slots; pinned to 24 on `27b`. The documented six-request Flash-Next shape is 6 / 36. |
 | `SGLANG_HICACHE_NIXL_MAX_CACHE_GB` | 0 (no cap) | Soft byte budget for the NIXL FILE cache, in GiB. This is a cleanup target (cleanup aims for 90% of the budget), not a hard quota, and it covers the active namespace only. **0 means uncapped, not disabled** — disabling is `NIXL=off`. Only meaningful while the disk tier is mounted. |
-| `NIXL` | `on` | Disk tier. `off` keeps the GPU radix cache and the RAM HiCache tier and deletes nothing; the NIXL root, config and storage arguments simply are not used. In the container, the choice must agree with `run.sh` (`--no-nixl` skips the `/nixl` mount). |
+| `NIXL` | `on` | Disk tier. `off` keeps the GPU radix cache and the RAM HiCache tier and deletes nothing; the NIXL root, config and storage arguments simply are not used. In the container, the choice must agree with `run.sh` (`--no-nixl` skips the `/nixl` mount). [Startup caching](#startup-caching) under `CACHE_BASE` is separate and stays on with `NIXL=off`. |
 | `PENNY_PLE_BACKEND` | `ram` | Flash-Next PLE table placement: RAM residency or an `nvme` snapshot streamed from SSD ([NVME-PLE.md](NVME-PLE.md)). Independent of `NIXL`; combining NVMe PLE with `NIXL=off` needs `run.sh --nvme-ple` for the io_uring permission. |
 | `PENNY_PLE_NVME_MODEL` | none | Prepared NVMe PLE snapshot directory. Meaningless for `27b`. |
 
@@ -223,11 +223,31 @@ export PENNY_MM_PREPROCESS_CACHE_SIZE_MB=3072
 | `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | 4 | Host thread caps for the launched process; set larger to retain a deliberate configuration. |
 | `NUMPY_MADVISE_HUGEPAGE` | `0` | Avoids observed huge-page compaction stalls during CPU image-array allocation; `1` restores NumPy's default. Read at import, so changing it needs a restart. System huge-page policy and GPU pools are untouched. |
 
+<a id="startup-caching"></a>
+
+### Startup caching
+
+On one GPU, FR-Spec automatically saves two kinds of startup data. Keep the
+same writable `$CACHE_BASE/sglang` directory across native restarts. In Docker,
+keep the same writable `/cache` mount. The files live under `/cache/sglang`.
+
+| Directory | What Penny reuses | Space on the tested Flash-Next checkpoint |
+|---|---|---:|
+| `bulk_plan` | The plan for placing expert weights in GPU memory | 16 MiB |
+| `packed_scales` | Validated packed expert scales for 48 layers | 3.88 GiB |
+
+The first start builds these files. Later starts validate them and rebuild
+missing or invalid entries. The model’s default scales skip `packed_scales`.
+
+NIXL uses separate writable storage for conversation history. Turning it off
+leaves both startup caches active. If you use `run.sh --no-nixl`, also set
+`NIXL=off` in the mounted startup file.
+
 ### Flash-Next FR-Spec settings
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNY_MOE_RUNNER_BACKEND` | `flashinfer_sm12x_nvfp4_penny` at TP1, `flashinfer_sm12x_nvfp4` at FR-Spec TP2 | The unset default packs FP8 expert scales losslessly at startup on the single-GPU FR-Spec launch, freeing GPU memory for the KV pool. Select `flashinfer_sm12x_nvfp4` at TP1 to use the model’s default FP8 scales. TP2 already uses them. Use `flashinfer_cutlass` for the TP2 control. Packed scales are created at startup. Use the default scales for live weight updates, CPU offload, or the CUDA IPC weight cache. Changing the selector requires a restart and preserves the prefix-cache format. |
+| `PENNY_MOE_RUNNER_BACKEND` | `flashinfer_sm12x_nvfp4_penny` at TP1, `flashinfer_sm12x_nvfp4` at FR-Spec TP2 | The unset default packs FP8 expert scales losslessly at startup on the single-GPU FR-Spec launch, freeing GPU memory for the KV pool. Select `flashinfer_sm12x_nvfp4` at TP1 to use the model’s default FP8 scales. TP2 already uses them. Use `flashinfer_cutlass` for the TP2 control. The first start creates packed scales. Later starts can [reuse them](#startup-caching). Use the default scales for live weight updates, CPU offload, or the CUDA IPC weight cache. Changing the selector requires a restart and preserves the prefix-cache format. |
 | `TOKENIZERS_PARALLELISM` | `true` | Enables the tokenizer's parallel path for eligible long text prompts. Set `false` to use serial tokenization, then restart. |
 
 Both settings can be exported for a native launch, saved through the container configurator, or set in the Compose `.env`.
@@ -236,7 +256,7 @@ Both settings can be exported for a native launch, saved through the container c
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. The shared image cache requires 3.1.6 or newer. |
+| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. The shared image cache requires 3.1.6 or newer. |
 | `PENNYROYAL_PORT` / `--port` | 8001 | Published API port. |
 | `PENNYROYAL_USER` / `--user`, `USER_ID`/`GROUP_ID` | `1000:1000` | Numeric identity that must own the writable cache mounts. |
 | `PENNYROYAL_STARTUP` / `--startup` | `config/start-flash-next-frspec.sh` | Selected host startup file; the whole directory is mounted read-only at `/config`. |

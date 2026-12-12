@@ -13,6 +13,13 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 
 [Build and launch](#build-and-launch) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation)
 
+## What's new in 3.2.2
+
+- **Faster restarts on one GPU.** Flash-Next now saves the packed expert scales and the plan for loading expert weights. On the next start, Penny validates and reuses both while it reads the RAM-backed embedding table in parallel. Keep your usual cache directory across restarts, even if you turn NIXL off. [How it works](RELEASE_NOTES_3.2.2.md#faster-flash-next-starts-on-one-gpu) · [Credit to aiueo52’s Hyperburst work](PROVENANCE.md#322-startup-and-prefill-source)
+- **Less startup overhead.** The native and built-in Docker launchers now check GPU access and set up the NIXL cache in the Python process that starts FR-Spec. This saves two interpreter launches.
+- **Long-prompt prefill.** A change to the packed expert kernel cut prefill time by 4.2 seconds in our 490K-token test. The 64K test took 0.2 seconds longer. [Paired measurements](RESULTS.md#penny-royal-322)
+- **Two fixes from Jim Smith.** His upstream ports keep draft tokens visible to attention on short contexts and let the embedding layer process mixed-length prompts without padding every prompt to the longest one. [#228](https://github.com/jpezzulli/sglang-rtxpro6000/pull/228) · [#229](https://github.com/jpezzulli/sglang-rtxpro6000/pull/229)
+
 ## What's new in 3.2.1
 
 - **17.75% more GPU KV cache.** Single-GPU FR-Spec now packs FP8 expert scales losslessly using four-bit offsets. A modified FlashInfer kernel reads the packed scales directly. On our RTX PRO 6000 this made room for **201,408 more cached tokens**. Compared with 3.2.0, mean decode throughput was **3.5% lower with one request** and **2.3% lower with six**. [Measurements](RESULTS.md#packed-expert-scales) · [Compression paper on Zenodo](https://doi.org/10.5281/zenodo.25015814)
@@ -27,14 +34,23 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 - **Native NEXTN supports `min_p` sampling.** FR-Spec narrows the vocabulary the head searches to 65,536 tokens. The target still verifies proposals against its full vocabulary.
 - **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
 
-[3.2.1 release notes](RELEASE_NOTES_3.2.1.md) · [3.2.0 notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
+[3.2.2 release notes](RELEASE_NOTES_3.2.2.md) · [3.2.1 release notes](RELEASE_NOTES_3.2.1.md) · [3.2.0 notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
 
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
 
 ## Performance
 
-In the 3.2.1 single-GPU qualification with the model’s default FP8 expert scales, native mean / sampled peak decode was **225.67 / 398.24 tok/s** at one request, **555.17 / 728.77** across four, and **665.52 / 1,114.15** across six. [3.2.1 settings and interval counts](RESULTS.md#penny-royal-321)
+On December 11, we tested 3.2.2 on one 96 GB RTX PRO 6000 with packed scales, adaptive width, xhigh reasoning, six request slots, 36 Mamba slots and 37 GB HiCache. Automatic sizing left room for **1,335,936 GPU KV tokens**.
+
+| Active requests | Native mean tok/s | Sampled peak tok/s | Complete decode intervals |
+|---|---:|---:|---:|
+| One | 206.53 | 279.30 | 157 |
+| Six, aggregate | 652.89 | 759.88 | 146 |
+
+[3.2.2 settings and interval counts](RESULTS.md#penny-royal-322)
+
+In the published 3.2.1 single-GPU qualification with the model’s default FP8 expert scales, native mean / sampled peak decode was **225.67 / 398.24 tok/s** at one request, **555.17 / 728.77** across four, and **665.52 / 1,114.15** across six. [3.2.1 settings and interval counts](RESULTS.md#penny-royal-321)
 
 ### 3.2.0 measurements
 
@@ -56,7 +72,7 @@ The run used Flash-Next with FR-Spec, adaptive width, xhigh reasoning, six reque
 
 ## Qualification
 
-[3.2.1 qualification](RESULTS.md#penny-royal-321) covers the December 8 native run, cache recovery, and GPU checks on both the local and hosted images. The table below records the December 3 qualification of 3.2.0.
+[3.2.2 qualification](RESULTS.md#penny-royal-322) covered cold prefill and retrieval, NIXL restore, dependent tool calls and vision on one GPU. We checked the two-GPU launch configuration on CPU. [3.2.1 qualification](RESULTS.md#penny-royal-321) covers the December 8 native run, cache recovery, and GPU checks on both the local and hosted images. The table below records the December 3 qualification of 3.2.0.
 
 | December 3 check | Result on one RTX PRO 6000 |
 |---|---|
@@ -85,7 +101,7 @@ The native qualification used a single inference GPU. The subsequent two-GPU tes
 | Native | [Build the runtime and get the weights](BUILD.md), then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec). |
 | Guided setup | [Use the beta configurator](CONFIGURE.md) to write the same configuration files for either installation. |
 
-Penny Royal 3.2 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. The default `next` recipe enables FR-Spec. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
+Penny Royal 3.2 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. Support covers checkpoint files as distributed, with their original shard layout. User-repacked checkpoints are unsupported. The default `next` recipe enables FR-Spec. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
 
 Image preprocessing can use the CPU or a separate Ampere or Ada GPU. [Media setup](RUN.md#cpu-model-gpu-or-secondary-gpu-media-preprocessing)
 

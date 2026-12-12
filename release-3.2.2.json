@@ -1,0 +1,322 @@
+{
+  "schema": "release-notes/3.2.2",
+  "version": "3.2.2",
+  "status": {
+    "is_draft": false,
+    "published": true,
+    "publication_approved": true,
+    "published_date": "2026-12-11",
+    "release_url": "https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.2"
+  },
+  "source": {
+    "previous_release_tag": "pennyroyal-v3.2.1",
+    "previous_release_commit": "dedee1858d1d4173cef65bfd460f9f100094dcbe",
+    "native_qualified": "0e1ce6eadcf24143a9274debb22ed9fe0f43759d",
+    "accepted": "2026-12-11",
+    "accepted_note": "Focused native qualification used the December 11 source. The release adds automatic startup defaults, bulk placement fallbacks and a v3 bulk plan. The integrated revision passed native, local image and hosted image startup and tool checks.",
+    "upstream_package_version": "0.5.24.dev864+gd8828e6a9",
+    "image_build_revision": "d8828e6a9a9ad78e21589b83fc2febf32da856cd",
+    "release_tag": "pennyroyal-v3.2.2",
+    "dependency_baseline": {
+      "pins": "docker/pennyroyal/native-baseline.json",
+      "pins_sha256": "1feda86ca86e1c53d88104bebf08d845e3fad4f6a9d97d8517ebf974432a5edd",
+      "python": "3.12.13",
+      "platform": "linux-x86_64",
+      "inspected": "2026-12-11",
+      "native_distributions": 232,
+      "native_inventory_sha256": "0f570bd6dc484b08e6834c2d45aad5de1f7cc16db9f336364d0d93c14e0fe3c1",
+      "qualification_editable_version": "0.5.24.dev848+g50e2de963",
+      "native_only_development_tools": 14,
+      "image_only": [
+        "types-PyYAML==6.0.12.20260906"
+      ],
+      "shared_external_versions_changed": 0
+    },
+    "flashinfer": {
+      "distribution": "flashinfer_python[cu13]==0.7.5.post1",
+      "sm120_aot_module": "flashinfer/data/aot/fused_moe_120/fused_moe_120.so",
+      "sm120_aot_sha256": "5561e4cccf43bfc9a7ec40940b089beeeefbb769509603b9622f2c307e0904de",
+      "note": "The native SM120 module matches 3.2.1. The new 4,096-row choice is in the Python runner and CuTe DSL sources."
+    }
+  },
+  "changes": [
+    "Single-GPU FR-Spec reuses validated packed expert scales and a bulk placement plan. Parallel RAM PLE reads overlap GPU weight loading.",
+    "Native and built-in Docker FR-Spec startup share one Python process for GPU checks, NIXL cache identity and server launch.",
+    "Packed gate/up projections use 64-row tiles for 4,096-row prefill. With dependent launches enabled, SM120 MIX2 and FP8 GEMV rely on block-exit completion.",
+    "Jim Smith ported the upstream QSA draft position fix and packed PLE short convolution for mixed-length prefill batches."
+  ],
+  "defaults_and_policy": {
+    "mtp_width_policy": "tiered",
+    "diagnostics": "off",
+    "tp1_frspec": "Bulk expert loading, RAM-guarded page-cache reads, early reads for RAM-backed PLE and automatic scale caching for packed weights.",
+    "startup_cache": {
+      "root_native": "$CACHE_BASE/sglang",
+      "root_container": "/cache/sglang",
+      "subdirectories": [
+        "bulk_plan",
+        "packed_scales"
+      ],
+      "requires_nixl": false
+    },
+    "tp2_startup": "unchanged"
+  },
+  "native_qualification": {
+    "date": "2026-12-11",
+    "topology": "TP1",
+    "hardware": "one RTX PRO 6000, 96 GB",
+    "model": "Flash-Next ModelOpt NVFP4",
+    "speculation": "native NEXTN/FR-Spec, adaptive width at xhigh",
+    "scale_mode": "packed",
+    "hicache_gb": 37,
+    "gpu_kv_tokens": 1335936,
+    "scope": "Focused TP1 startup, decode, cold prefill, retrieval, restore, dependent tools and vision.",
+    "decode": {
+      "C1": {
+        "mean_tok_s": 206.53,
+        "sampled_peak_tok_s": 279.3,
+        "eligible_intervals": 157
+      },
+      "full_C6_aggregate": {
+        "mean_tok_s": 652.89,
+        "sampled_peak_tok_s": 759.88,
+        "complete_full_concurrency_intervals": 146
+      },
+      "note": "Native rates include complete active intervals only. The six-request window excludes batch fill and drain."
+    },
+    "cold_prefill": [
+      {
+        "tokens": 63906,
+        "scheduler_prefill_tok_s": 14350,
+        "client_ttft_seconds": 5.16,
+        "reply": "READY",
+        "note": "measured after kernel warmup"
+      },
+      {
+        "tokens": 489921,
+        "scheduler_prefill_tok_s": 12840,
+        "client_ttft_seconds": 42.94,
+        "needle_answers_returned": 3
+      }
+    ],
+    "nixl_fresh_process": {
+      "restored_gpu_kv_tokens": 31936,
+      "expected_gpu_kv_tokens": 31940,
+      "mamba_state_restored": true,
+      "needle_answers_returned": 3,
+      "note": "the three needle answers in the prompt were all retrieved after the restart"
+    },
+    "dependent_tool_calls_passed": true,
+    "vision_passed": true,
+    "startup_observation": {
+      "accepted_source_warm_boots_to_lan_ready": [
+        "2:47.6",
+        "2:13.8"
+      ],
+      "warm_boot_note": "Measured to a generated READY over the LAN on 0e1ce6eadcf with 48 cached packed-scale entries (3.88 GiB) and one 16 MiB plan."
+    }
+  },
+  "packed_gate_up_tile": {
+    "source": "2066fc43",
+    "shape": "the padded 4,096-row prefill dispatch of the packed SM12x path",
+    "paired_cold_prefix_runs": [
+      {
+        "prompt_tokens": 63906,
+        "m32_scheduler_seconds": 4.686,
+        "m64_scheduler_seconds": 4.888
+      },
+      {
+        "prompt_tokens": 489921,
+        "m32_scheduler_seconds": 44.462,
+        "m64_scheduler_seconds": 40.261
+      }
+    ],
+    "note": "warm-kernel cold-prefix pairings recorded with the accepted kernel source on December 10, 2026: the long prefill gains 4.2 s and the short one gives up 0.2 s, so the selection is scoped to that dispatch rather than made a general rule. The packed 64-row gate/up output matched the qualified 32-row bytes bit for bit on balanced and skewed frozen routing with actual scales."
+  },
+  "tp2": {
+    "coverage": "CPU launch and configuration checks. Prior two-GPU reports used the 3.2.0 test image.",
+    "change": "Startup defaults unchanged."
+  },
+  "pull_requests": [
+    {
+      "number": 228,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/228",
+      "change": "QSA MTP draft-decode rows valid-first (port of sgl-project/sglang#56455)",
+      "disposition": "merged",
+      "contributor": "Jim Smith (@jhsmith409)",
+      "issue": "https://github.com/jpezzulli/sglang-rtxpro6000/issues/225"
+    },
+    {
+      "number": 229,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/229",
+      "change": "Packed varlen PLE short-conv prefill (port of sgl-project/sglang#43032)",
+      "disposition": "merged",
+      "contributor": "Jim Smith (@jhsmith409)"
+    },
+    {
+      "number": 231,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/231",
+      "change": "Signal SM120 dependent launches at block exit",
+      "disposition": "merged"
+    },
+    {
+      "number": 232,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/232",
+      "change": "Select M64 gate/up for 4,096-row packed expert prefill",
+      "disposition": "merged"
+    },
+    {
+      "number": 233,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/233",
+      "change": "Support direct reads for Flash-Next host PLE shards",
+      "disposition": "merged"
+    },
+    {
+      "number": 234,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/234",
+      "change": "Reuse validated packed expert scales on warm starts",
+      "disposition": "merged"
+    },
+    {
+      "number": 235,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/235",
+      "change": "Overlap early RAM PLE reads with target weight loading",
+      "disposition": "merged"
+    },
+    {
+      "number": 236,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/236",
+      "change": "Load TP1 Flash-Next experts in bulk",
+      "disposition": "merged"
+    },
+    {
+      "number": 237,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/237",
+      "change": "Parallelize RAM PLE reads and defer host pinning",
+      "disposition": "merged"
+    },
+    {
+      "number": 238,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/238",
+      "change": "Start native and built-in Docker FR-Spec in one Python process",
+      "disposition": "merged"
+    },
+    {
+      "number": 239,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/239",
+      "change": "Update release references, baseline metadata and documentation",
+      "disposition": "merged"
+    },
+    {
+      "number": 240,
+      "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/240",
+      "change": "Enable automatic startup caching and parallel loading on single-GPU FR-Spec",
+      "disposition": "merged"
+    }
+  ],
+  "credits": {
+    "bulk_loader_and_parallel_ple_reader": "Adapted from aiueo52’s Hyperburst work. See PROVENANCE.md for source revisions."
+  },
+  "container": {
+    "local": {
+      "source": "d8828e6a9a9ad78e21589b83fc2febf32da856cd",
+      "image": "localhost/pennyroyal:3.2.2-rc-d8828e6a9a9",
+      "manifest_digest": "sha256:c00622642848ba39829bb8ba41c5c3160a5b85ce996679c25eb6e7d40198e158",
+      "image_bytes": 16500871215,
+      "flashinfer_sm120_module_sha256": "851a66ab97bf6db4a9f194661fff21ce93749f15d699c7df39a281ccfa2c7e01",
+      "python": "3.12.13",
+      "upstream_sglang": "0.5.19+gd8828e6a9a9a",
+      "image_parity_entries": 233,
+      "installed_distributions": 219,
+      "unexplained_package_differences": 0,
+      "flashinfer_sm120_aot": "0.7.5.post1",
+      "nixl_posix": "available",
+      "tp1_default_smoke": {
+        "date": "2026-12-11",
+        "hardware": "RTX PRO 6000 Blackwell 96 GB",
+        "model": "OrcaRouter Flash-Next ModelOpt NVFP4",
+        "profile": "next",
+        "scale_mode": "packed",
+        "selector": "unset",
+        "mtp_policy": "tiered",
+        "max_requests": 4,
+        "mamba_slots": 24,
+        "nixl": "off",
+        "bulk_plan_version": 3,
+        "expert_tensors": 270336,
+        "ram_guard_allowed_page_cache": true,
+        "cold": {
+          "lan_reply": "READY",
+          "gpu_kv_tokens": 1386880,
+          "packed_entries_written": 48
+        },
+        "warm": {
+          "lan_reply": "READY",
+          "gpu_kv_tokens": 1386752,
+          "bulk_plan_hit": true,
+          "packed_entries_restored": 48,
+          "packed_entries_rewritten": 0,
+          "dependent_tool_calls": [
+            "lookup_customer",
+            "list_orders"
+          ]
+        }
+      }
+    },
+    "hosted": {
+      "source": "d8828e6a9a9ad78e21589b83fc2febf32da856cd",
+      "workflow": "https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48886212958",
+      "build_tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:build-d8828e6a9a9ad78e21589b83fc2febf32da856cd",
+      "image": "ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:2854461ec0bcac5d319524d5222d2b552bc9cbfab7a2cacbf767fa780312ba0e",
+      "index_digest": "sha256:2854461ec0bcac5d319524d5222d2b552bc9cbfab7a2cacbf767fa780312ba0e",
+      "linux_amd64_manifest": "sha256:6dad2021b3bd2ed787afa39c8baeafb89719df8dcb76932b85e6ad1141bb06c1",
+      "config_digest": "sha256:2b104334a9a81bb3834e5ce89c47e639fbd35557c6590f556ac2c1ab3a46b0b2",
+      "compressed_layer_bytes": 7785480756,
+      "image_bytes": 16500809677,
+      "flashinfer_sm120_module_sha256": "2875355f9b9e76bf35582dcea56c4cca25771d7966e62f7443ac467e586e2d3f",
+      "python": "3.12.13",
+      "upstream_sglang": "0.5.19+gd8828e6a9a9a",
+      "image_parity_entries": 233,
+      "installed_distributions": 219,
+      "unexplained_package_differences": 0,
+      "flashinfer_sm120_aot": "0.7.5.post1",
+      "nixl_posix": "available",
+      "tp1_default_smoke": {
+        "date": "2026-12-11",
+        "hardware": "RTX PRO 6000 Blackwell 96 GB",
+        "model": "OrcaRouter Flash-Next ModelOpt NVFP4",
+        "profile": "next",
+        "scale_mode": "packed",
+        "selector": "unset",
+        "mtp_policy": "tiered",
+        "max_requests": 4,
+        "mamba_slots": 24,
+        "nixl": "off",
+        "bulk_plan_version": 3,
+        "expert_tensors": 270336,
+        "ram_guard_allowed_page_cache": true,
+        "cold": {
+          "lan_reply": "READY",
+          "gpu_kv_tokens": 1386880,
+          "packed_entries_written": 48
+        },
+        "warm": {
+          "lan_reply": "READY",
+          "gpu_kv_tokens": 1386752,
+          "bulk_plan_hit": true,
+          "packed_entries_restored": 48,
+          "packed_entries_rewritten": 0,
+          "dependent_tool_calls": [
+            "lookup_customer",
+            "list_orders"
+          ]
+        }
+      },
+      "release_tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2",
+      "promotion": {
+        "workflow": "https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48907264404",
+        "rebuilt": false,
+        "verified_index_digest": "sha256:2854461ec0bcac5d319524d5222d2b552bc9cbfab7a2cacbf767fa780312ba0e"
+      }
+    }
+  }
+}

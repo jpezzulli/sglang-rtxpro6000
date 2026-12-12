@@ -1,6 +1,11 @@
 # Build SGLang for NVIDIA RTX PRO 6000 Blackwell (SM120)
 
-Build Penny Royal 3.2 for Qwen3.8 Flash-Next NVFP4 and its native NEXTN head on RTX PRO 6000 Blackwell. The December 3 qualification covered one GPU. Choose a [fresh install](#fresh-install) or [upgrade from 3.1.7](#update-an-existing-install).
+Build Penny Royal for Qwen3.8 Flash-Next ModelOpt NVFP4 and its native NEXTN
+head on RTX PRO 6000 Blackwell. Choose a [fresh install](#fresh-install) or
+[update an existing install](#update-an-existing-install).
+
+Install Penny Royal 3.2.2 from the `pennyroyal-v3.2.2` ref used below.
+[Release notes](RELEASE_NOTES_3.2.2.md) · [Release record](release-3.2.2.json)
 
 For a prebuilt environment, use the
 [Penny Royal container guide](docker/pennyroyal/README.md). Its GitHub
@@ -31,7 +36,7 @@ Run this sequence in Bash. It creates a new checkout and Python environment,
 installs the build tools, then installs SGLang and its dependencies once:
 
 ```bash
-RELEASE_REF='pennyroyal-v3.2.1'
+RELEASE_REF='pennyroyal-v3.2.2'
 git clone https://github.com/jpezzulli/sglang-rtxpro6000.git pennyroyal
 cd pennyroyal
 git fetch origin tag "$RELEASE_REF"
@@ -74,23 +79,44 @@ before sourcing it to change that; compiler paths can also be overridden.
 
 ## Update an existing install
 
-Use this path for a working 3.2.0 or 3.1.7 environment. For an older installation, follow the fresh-install sequence in a separate checkout and environment. In particular, v2.5.0 pins a version of `quack-kernels` that conflicts with 3.2’s CuTe DSL.
+Use these instructions for 3.2.1, 3.2.0 or 3.1.7. For older releases,
+[start with a fresh environment](#fresh-install).
 
-Stop the server using this checkout and save any local edits before switching. The commands assume the public remote is named `origin`.
+Stop the server using this checkout and save any local edits before switching. The commands assume the public remote is named `origin`. Run the common steps below, then follow the section for your installed release.
 
 ```bash
 cd /path/to/pennyroyal
-RELEASE_REF='pennyroyal-v3.2.1'
+RELEASE_REF='pennyroyal-v3.2.2'
 git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
 source .venv/bin/activate
 
 source scripts/pennyroyal/build-env.sh
+```
 
+### From 3.2.1
+
+Both releases use FlashInfer `0.7.5.post1`. Reinstall its Python wheel to clear
+the previous release’s patches, then apply the 3.2.2 patches. A working 3.2.1
+installation can reuse its compiled SM120 module.
+
+```bash
+uv pip install --no-build-isolation --no-deps -e python
+uv pip install --no-deps --reinstall-package flashinfer-python 'flashinfer-python==0.7.5.post1'
+.venv/bin/python scripts/pennyroyal/flashinfer/install.py --apply-only
+.venv/bin/python scripts/pennyroyal/flashinfer/install.py --check
+```
+
+If the compiled module is missing, run `.venv/bin/python scripts/pennyroyal/flashinfer/install.py`
+to rebuild it, then repeat `--check`. Continue with [Restart Penny](#restart-penny).
+
+### From 3.2.0 or 3.1.7
+
+```bash
 uv pip install --no-build-isolation --no-deps -e python
 
 # Align FlashInfer and its SM120 JIT provider before compiling.
-uv pip install --prerelease=allow --index-strategy unsafe-best-match \
+uv pip install --reinstall-package flashinfer-python --prerelease=allow --index-strategy unsafe-best-match \
   --extra-index-url https://docs.sglang.ai/whl/cu130/ \
   'flashinfer-python[cu13]==0.7.5.post1'
 uv pip install --no-deps --index-url https://flashinfer.ai/whl/cu130 \
@@ -111,6 +137,8 @@ uv pip install 'nvidia-cutlass-dsl[cu13]==4.8.0' 'nvidia-cudnn-frontend>=1.32,<1
 This upgrade retains the 3.1.7 PyTorch, SGLang kernel and NIXL packages. It aligns FlashInfer and its JIT provider, FastSafetensors, CuTe DSL and cuDNN frontend with the 3.2 runtime. The SM12x target uses CuTe kernels. The native NEXTN head uses the SM120f provider and the package-local CUTLASS module. The optional `flashinfer-cubin` wheel is absent from the tested stack.
 
 Run `scripts/pennyroyal/flashinfer/install.py --check` with the environment’s Python after packaging to verify the installed family and local module.
+
+### Restart Penny
 
 If you use NVMe PLE, also refresh the [isolated reader](#optional-nvme-ple-reader)
 for the new source version. The prepared PLE overlay can be reused.
@@ -256,7 +284,7 @@ These are the versions used for the release. A fresh native install can
 resolve newer versions of unpinned packages. Use the release container for
 the packaged environment.
 
-The 3.2.1 pre-build inventory covered 232 native distributions on Python 3.12.13. Both images passed all 233 package checks, including the image-only `types-PyYAML` package. Each reported Penny Royal 3.2.1 from build revision `b98b459f0a9`. [3.2.1 release record](release-3.2.1.json)
+The 3.2.1 pre-build inventory covered 232 native distributions on Python 3.12.13. Both images passed all 233 package checks, including the image-only `types-PyYAML` package. Each reported Penny Royal 3.2.1 from build revision `b98b459f0a9`. The 3.2.2 baseline is the same 232 native distributions plus that one image-only addition, re-derived from the qualified candidate environment on December 11, 2026 with no shared runtime pin moved. [3.2.1 release record](release-3.2.1.json) · [3.2.2 record](release-3.2.2.json)
 
 <a id="operator-tuning"></a>
 
@@ -352,7 +380,7 @@ fused-MoE module from the result:
 |---|---|---|
 | `patches/moe-source.patch` | Three commits through `2a4d8d3a9501bf3b3fe3b78d7c6bad38bfc76064`; two C++ headers | Penny `<Pennyroyal@agentmail.to>`, port of the `aiueo52/flash-next-rtxpro6000` donor patches at `524af49abcca` and `e0fa9fa9fc3c` |
 | `patches/gdn-source.patch` | `0b0ba4c2b18173303b46dd8ec381735e1615b313`; four Python files | aa24aa `<2496788660@qq.com>`, upstream FlashInfer #6227 |
-| `patches/sm12x-csf-source.patch` | `d11654410b2d3a09c61754b3808f356a4439b142`; the two Python files of the SM12x CuTe-DSL W4A4 MoE | Penny `<Pennyroyal@agentmail.to>`, local to this packaging (config 28 of the `sm12x_csf` experiment); not an upstream change |
+| `patches/sm12x-csf-source.patch` | Four commits through `b43f5318bf36af9c4a307d59e7129b16a488c2c5` covering the SM12x CuTe DSL runner and packed expert kernels | Penny `<Pennyroyal@agentmail.to>`, local to this packaging (config 28 of the `sm12x_csf` experiment); not an upstream change |
 | `patches/asan-include-compat.patch` | `c84ae2ff261d08bb212f5d72867185876d9d71e7`; one stock `.cu` file | Penny `<Pennyroyal@agentmail.to>`, local to this packaging; not an upstream change |
 
 Each mailbox keeps its original author, date, subject and commit message; the

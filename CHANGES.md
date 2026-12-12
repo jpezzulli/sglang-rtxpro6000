@@ -1,5 +1,18 @@
 # Penny Royal release history
 
+## 3.2.2 — faster single-GPU starts, one-process FR-Spec launch, kernel and upstream fixes
+
+On one GPU, FR-Spec reuses [packed expert scales and a bulk loading plan](CONFIGURATION.md#startup-caching)
+and reads RAM-backed PLE embeddings in parallel with target weight loading.
+Native and built-in Docker launchers now start FR-Spec in a single Python process.
+
+Packed prefill uses a 64-row gate/up tile at 4,096 rows. With `SGLANG_TRITON_PDL=1`,
+SM120 MIX2 and FP8 GEMV signal completion at block exit. Jim Smith ported the
+QSA draft attention fix and packed PLE prefill from SGLang #56455 and #43032.
+The public width policy stays `tiered` and diagnostics stay off.
+
+[Release notes](RELEASE_NOTES_3.2.2.md) · [December 11 results](RESULTS.md#penny-royal-322) · [Release record](release-3.2.2.json)
+
 ## 3.2.1 — more GPU KV capacity, parallel tokenization and TP2 FR-Spec
 
 Lossless expert-scale packing added 201,408 GPU KV tokens in a matched single-GPU test. The FR-Spec recipe enables parallel tokenization for eligible long text requests. On two GPUs the recipe uses SM12x with the model’s default scales and adopts wider verification from the community test image. [Release notes](RELEASE_NOTES_3.2.1.md) · [Qualifications and measurements](RESULTS.md#penny-royal-321)

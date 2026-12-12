@@ -52,10 +52,10 @@ is copied out of the image and no image rebuild is needed.
 
 ## Get the launch files
 
-Use the launch files from the same release as the image. These commands download the Penny Royal 3.2.1 launcher and configuration templates.
+Use the launch files from the same release as the image. These commands download the Penny Royal 3.2.2 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.2.2.md) · [Release record](../../release-3.2.2.json)
 
 ```bash
-RELEASE_REF='pennyroyal-v3.2.1'
+RELEASE_REF='pennyroyal-v3.2.2'
 BASE="https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
@@ -84,6 +84,13 @@ container. For example, if `/srv/models` is mounted at `/models`, the host's
 `/srv/models/MyCheckpoint` becomes `/models/MyCheckpoint`. The 27B and
 Flash-Next DFlash2 startups also need `DRAFT_MODEL`. RAM cache size, tensor-parallel size, request capacity,
 PLE placement and image preprocessing are in this startup file.
+
+On one GPU, the FR-Spec launcher keeps two startup caches under `/cache`,
+`/cache/sglang/bulk_plan` and `/cache/sglang/packed_scales`. The next FR-Spec
+boot reuses the cached scatter plan and packed expert scales. The launcher
+checks the mount and requires it to be writable by the running UID/GID. These
+caches do not use the NIXL disk tier.
+[Startup caching](../../CONFIGURATION.md#startup-caching)
 
 <a id="profiles-and-checks"></a>
 
@@ -152,14 +159,22 @@ requested there by name instead of ignoring it.
 
 ## Start and verify
 
-From your launch folder, start the tested image with the default Flash-Next FR-Spec recipe. It needs only the target checkpoint.
+Start the 3.2.2 image from your launch folder. The default Flash-Next FR-Spec
+recipe needs only the target checkpoint.
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88'
+IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2'
 ./run.sh --image "$IMAGE"
 ```
 
 For Compose, set `PENNYROYAL_IMAGE` to the same reference.
+
+To pin the exact [tested image](../../release-3.2.2.json), use this full reference
+for `IMAGE` or `PENNYROYAL_IMAGE` in place of the version tag.
+
+```text
+ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:2854461ec0bcac5d319524d5222d2b552bc9cbfab7a2cacbf767fa780312ba0e
+```
 
 The script runs `docker run` in the foreground and shows the server logs.
 Docker pulls the image if needed. Wait for API readiness, then check it from

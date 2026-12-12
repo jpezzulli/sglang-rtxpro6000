@@ -48,7 +48,7 @@ saved configuration with `./run-penny --config /path/to/file.env --show-config`.
 ./configure-penny --container
 ```
 
-The default container image is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.1`. To select the exact build, paste the full image reference from the container guide into **Expert: which container image to start** (`PENNYROYAL_IMAGE`) before saving. [Container guide](docker/pennyroyal/README.md#start-and-verify)
+The default container image is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2`. To select the exact build, paste the full image reference from the container guide into **Expert: which container image to start** (`PENNYROYAL_IMAGE`) before saving. [Container guide](docker/pennyroyal/README.md#start-and-verify)
 
 Saving creates a **new timestamped folder** containing the host `run.sh`,
 startup/configuration files, and the saved settings. Use the printed command
@@ -135,7 +135,7 @@ optimization flags.
 
 ## Updating the setup files
 
-The [standalone 3.2.1 configurator update](https://github.com/jpezzulli/sglang-rtxpro6000/tree/a7ba2e33bace9b2426781a744eb59a25637ebf3e) adds the two-GPU preflight and works with the published 3.2.1 runtime and image. For other runtime versions, use their matching setup files.
+The [standalone 3.2.1 configurator update](https://github.com/jpezzulli/sglang-rtxpro6000/tree/a7ba2e33bace9b2426781a744eb59a25637ebf3e) adds the two-GPU preflight and works with the 3.2.1 runtime and image. For other runtime versions, use their matching setup files.
 Keep the configuration you currently use, generate a new one with the new
 checkout, and use its printed command when you are ready to switch.
 
