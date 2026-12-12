@@ -1,11 +1,10 @@
 # Qwen3.8 Flash-Next online FP8 on RTX PRO 6000
 
-Pennyroyal converts eligible Flash-Next weights to FP8 while loading the
-model **automatically** on the single-GPU NVIDIA RTX PRO 6000 Blackwell
-(SM120) recipe: a fresh or default launch needs no kernel switch and answers
-no kernel questions. The conversion engages only for a recognized Flash-Next
-checkpoint on exact SM120; anything unsupported simply keeps the checkpoint's
-original precision layout.
+Penny Royal automatically converts eligible Flash-Next weights to row-wise
+FP8 when the model loads. The [automatic selection](python/sglang/kernels/ops/gemm/sm120_online_fp8.py)
+requires a recognized Flash-Next checkpoint, an SM120 CUDA device, BF16
+compute and untied input and output embeddings. If any condition is missing,
+automatic selection leaves the weights in their original format.
 
 In the v2.5.0 RTX PRO 6000 measurements, online FP8 improved
 single-request post-first-token throughput by **15.8–28.3%** across short,
@@ -36,19 +35,11 @@ Boolean), so precision changes select a separate cache namespace without
 deleting the old one; the older `online_mxfp8=true` namespaces named the
 mixed-MXFP8 build and cannot claim rowwise-FP8 caches.
 
-Opting out of the conversion is one decision. The low-row head GEMV and the
-other companion kernels follow the resolved selection by default, and
-`SGLANG_FP8_W8A16_GEMV=false` turns that one path off without turning the
-conversion off. The wide verification kernels keep their own switches. The
-NVFP4 expert scales are a separate choice as well; see
-[the backend guide](BACKENDS.md#precision-and-weight-loading).
-
-The conversion needs a recognized Flash-Next checkpoint on an exact SM120 CUDA
-device, BF16 compute dtype and untied input and output embeddings. Other
-hardware, other module shapes and an unmet condition keep the original path
-automatically; explicit requests for them fail loudly. The deprecated
-separate-draft recipes retain their recorded settings.
-[Legacy profiles](CONFIGURATION.md#legacy-profiles)
+The small-batch kernels follow the automatic selection unless overridden.
+The wider verification kernels have their own switches and still need
+compatible weights and shapes. [Expert scale packing](BACKENDS.md#precision-and-weight-loading)
+is independent of online FP8. [Legacy profiles](CONFIGURATION.md#legacy-profiles)
+keep their recorded settings.
 
 ### Donor W8A16 GEMV for the output heads
 
@@ -60,8 +51,8 @@ row scales and the FR-Spec token map are used as they are; nothing is
 re-quantized. The original low-row kernel covers up to 16 rows. In 3.2, eligible 17–64-row projection and head calls can use the wide kernels where the conversion is engaged and the weight and shape qualify. Other calls use their standard dispatch. [Backend selection](BACKENDS.md#precision-and-weight-loading)
 The low-row path reserves about 16 MiB of split-K scratch per device when enabled, allocated
 before CUDA-graph capture. `SGLANG_FP8_W8A16_GEMV_MAX_M` (default 16) can only
-narrow the row budget. `SGLANG_FP8_W8A16_GEMV=false` is the private opt-out
-that retreats to the rowwise kernel alone.
+narrow the row budget. `SGLANG_FP8_W8A16_GEMV=false` disables this low-row output-head kernel
+while keeping the row-wise FP8 weights and the separate wide-kernel settings.
 
 ## What changes and what stays the same
 

@@ -31,15 +31,14 @@ between those snapshots.
 
 The public reference checkpoint is
 [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4).
-Other checkpoints need the same Flash-Next architecture. The preparer and
-launcher check the model and table format before use.
+Use the [supported ModelOpt NVFP4 checkpoints](BUILD.md#reference-and-measured-checkpoints)
+in their original shard layout. The preparer and launcher check the model and
+table format before use.
 
 ## Install the optional reader
 
-This step is for a native install. The container image ships the matching
-reader, and a mounted launch needs no install step.
-
-From the release checkout:
+For Docker, skip to [Inside the container](#inside-the-container).
+For a native install, run this from the release checkout.
 
 ```bash
 PYTHON="$PWD/.venv/bin/python" bash tools/ple_nvme/install.sh
@@ -107,16 +106,17 @@ it automatically.
 
 ### Inside the container
 
-The image already carries the matching reader at `/opt/pennyroyal/.ple-nvme`, so
-a mounted launch needs no install step. Keep the image and the mounted startup
-files on the same release. A reader older than the launcher is refused at
-preflight, which asks for adapter build `0.2.0+pennyroyal2`.
+Use the [3.2.2 launch files](docker/pennyroyal/README.md) with the matching
+image. It includes the required reader (`0.2.0+pennyroyal2`) in
+`/opt/pennyroyal/.ple-nvme`. This example keeps conversation caching in
+GPU and host memory while streaming the PLE table from NVMe.
 
 The manifest records the source path, and every ordinary checkpoint file in the
-overlay is a symlink to its absolute resolved source path. Both must be what
-`/models` sees at serving time. Prepare the overlay inside the same image, with
-the same mounts, and run it as your own uid and gid so the output stays
-writable:
+overlay is a symlink to its absolute resolved source path. The serving
+container must see those paths, including targets outside the checkpoint
+directory. Start with a
+self-contained model directory and a writable `/srv/models/prepared` on the
+host. Run preparation as your own user. The output subdirectory must be new.
 
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" \
@@ -129,12 +129,10 @@ docker run --rm --user "$(id -u):$(id -g)" \
     --output /models/prepared/flash-next-ple
 ```
 
-`/srv/models/prepared` must already exist and be writable. `run.sh` mounts the
-models root read-only at `/models`, and the serving launch only reads the
-overlay.
-
-Then edit the four lines in your mounted startup file
-(`config/start-flash-next-frspec.sh`):
+The serving launcher mounts `/srv/models` read-only at `/models`. The user
+running the container needs read access to both directories. Set these
+values in `config/start-flash-next-frspec.sh`, adding `PENNY_PLE_NVME_MODEL`
+next to `PENNY_PLE_BACKEND`.
 
 ```bash
 TARGET_MODEL=/models/RadixArk-Qwen3.8-Flash-Next-NVFP4
@@ -143,30 +141,28 @@ PENNY_PLE_NVME_MODEL=/models/prepared/flash-next-ple
 NIXL=off
 ```
 
-Start it with the disk-cache mount skipped and the reader's own permission kept:
+Run this from the launch folder with the usual GPU and cache settings.
 
 ```bash
 ./run.sh --models /srv/models --no-nixl --nvme-ple
 ```
 
-`--no-nixl` skips the `/nixl` mount and must match `NIXL=off` in the file.
-`--nvme-ple` decides one thing, the seccomp setting that keeps `io_uring`
-available to the reader. It is needed whenever NIXL is off, because the same
-setting otherwise arrives with the NIXL mount. A container that keeps NIXL on
-already has it. Other `run.sh` settings, including the cache root and the GPU
-choice, keep their documented defaults.
+`--no-nixl` skips the `/nixl` mount and goes with `NIXL=off`. Pass
+`--nvme-ple` to keep `io_uring` available for the reader in this mode.
+The startup file’s `PENNY_PLE_BACKEND` setting selects NVMe placement.
+To keep NIXL on, leave `NIXL=on` and omit `--no-nixl`. That launch already
+allows `io_uring`.
 
-If the preflight reports an asset that does not resolve, the overlay was built
-against a different path. Inspect a target with
-`readlink -f /models/prepared/flash-next-ple/config.json`, then prepare again
-with the mounts the serving launch will use.
+If preflight reports a broken link, check the source and resolved paths
+inside the container. For example, `readlink -f /models/prepared/flash-next-ple/config.json`
+should resolve to the original configuration. If the paths changed, prepare
+a new overlay using the paths the serving container sees.
 
 ### The RAM early read is separate
 
-The FR-Spec single-GPU launch reads a RAM-backed table in parallel with the
-rest of the load and defers its page-lock registration until the rows are in
-place. That belongs to RAM placement. NVMe mode owns these bytes instead and
-takes no early read.
+Single-GPU FR-Spec reads a RAM-backed table in parallel with the target
+weights and pins it once the rows are in place. NVMe placement skips that
+step and streams rows as needed.
 
 ## Startup integrity and persistence
 
@@ -185,8 +181,8 @@ checkpoint, or required hook-application failure stops startup.
 
 NVMe mode receives a separate NIXL namespace containing the overlay manifest
 identity. Existing RAM-mode namespaces are neither deleted nor modified.
-Both standalone NVMe and combined online-FP8/NVMe modes passed identical-
-restart checks with four concurrent saved 64K/490K responses.
+In the v2.5.0 tests, both standalone NVMe and combined online-FP8/NVMe modes
+passed identical-restart checks with four concurrent saved 64K/490K responses.
 
 The NVMe PLE table and NIXL prefix store serve different purposes and may share
 an SSD only if its I/O budget is sufficient. Sharing introduces possible

@@ -4,9 +4,8 @@
 also accept `nvme`; the 27B launcher is unchanged. This changes storage, not
 PLE precision or model weights. Both Flash-Next recipes leave KV capacity to
 the engine's memory-based sizing; either accepts a positive, page-64-aligned
-`MAX_TOTAL_TOKENS` override when you want a cap of your own. Startup logs
-remain the source of truth for actual capacity; the launcher does not silently
-shrink a requested cap.
+`MAX_TOTAL_TOKENS` override when you want a cap of your own. A cap limits the pool. Check the startup log for the
+actual allocation, which can be smaller.
 
 The FP8 PLE table occupies approximately 47.68 GiB when pinned in RAM. Streaming
 uses two 16 MiB row buffers, row-ID staging and a 32 MiB reader pool instead.
@@ -53,9 +52,9 @@ the original checkpoint path and pinned-table arguments. No automatic fallback
 occurs when NVMe is explicitly selected. No NUMA or kernel policy is changed.
 Media preprocessing defaults to CPU; `SGLANG_MM_PREPROCESS_DEVICE=cuda:0` and
 `cuda:1` remain available when the chosen device is visible to the process.
-Online row-wise FP8 is automatic on an eligible SM120 Flash-Next launch and
-needs no setting here; `SGLANG_SM120_ONLINE_MXFP8=false` is the private opt-out
-and `=true` the private force. [Online FP8](../../FP8.md)
+Eligible SM120 Flash-Next launches select row-wise FP8 automatically.
+See [online FP8](../../FP8.md) for the private overrides and
+[Docker setup](../../NVME-PLE.md#inside-the-container) for mounted paths.
 The optional reader is imported only in NVMe mode; its registration also requires
 the explicit mode, protecting RAM/27B startup from plugin auto-discovery.
 The launcher requires Pennyroyal adapter build `0.2.0+pennyroyal2`; older local
