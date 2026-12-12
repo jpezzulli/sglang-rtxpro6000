@@ -2741,8 +2741,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             int(self.pp_group.is_last_rank),
         )
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
+    @staticmethod
+    def _stacked_weight_mapping():
+        return [
             ("qkv_proj", "q_proj", "q"),
             ("qkv_proj", "k_proj", "k"),
             ("qkv_proj", "v_proj", "v"),
@@ -2757,6 +2758,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ("in_proj_ba.", "in_proj_a.", 1),
         ]
 
+    def _expert_weight_mappings(self):
+        """The expert routing tables load_weights uses, for load and for planning.
+
+        Both the ordinary stream and the bulk expert loader's pre-tensor router
+        read these, so a checkpoint key cannot route two ways.
+        """
         num_experts = getattr(self.config, "num_experts", None)
         expert_params_mapping = (
             FusedMoE.make_expert_params_mapping(
@@ -2791,6 +2798,104 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             "_weight_scale",
             "_input_scale",
         )
+        return (
+            expert_params_mapping,
+            expert_weight_name_to_mapping,
+            fused_expert_params_mapping,
+            ignore_suffixes,
+            num_experts,
+        )
+
+    @staticmethod
+    def _normalize_load_weight_name(name):
+        if "language_model" in name:
+            name = name.replace("model.language_model.", "model.")
+        if ".self_attn." in name:
+            name = name.replace(".self_attn", "")
+        if name.endswith(".k_proj.k_scale"):
+            return name.replace(".k_proj.k_scale", ".attn.k_scale")
+        if name.endswith(".v_proj.v_scale"):
+            return name.replace(".v_proj.v_scale", ".attn.v_scale")
+        return name
+
+    @staticmethod
+    def _is_fused_expert_checkpoint_weight(name):
+        return "experts.gate_up_proj" in name or "experts.down_proj" in name
+
+    def _bulk_expert_weight_router(self, params):
+        """Resolve expert routing before any tensor exists, for the bulk loader.
+
+        Returns ``(mapped_param_name, expert_id, shard_id, fused)`` for a
+        checkpoint key the expert stream owns, the fused flag being the one
+        signal that the bulk path has to stand down. Names the stock loop sends
+        elsewhere (multimodal, MTP, PLE, another layer range) return None.
+        """
+        expert_mapping, index, fused_mapping, ignore_suffixes, num_experts = (
+            self._expert_weight_mappings()
+        )
+        if num_experts is None:
+            return lambda name: None
+        stacked = self._stacked_weight_mapping()
+
+        def candidates(name):
+            # The stock loop's own O(1) hit first: a name with one "experts."
+            # occurrence can match at most one entry. Anything ambiguous falls
+            # back to the list scan, so the first match stays the first match.
+            hit = _expert_params_mapping_lookup(name, index)
+            if hit is not None:
+                yield hit
+                return
+            yield from expert_mapping
+
+        def route(name):
+            if (
+                "experts." not in name
+                or "rotary_emb.inv_freq" in name
+                or "mtp" in name
+                or ("visual" in name and self.language_model_only)
+                or self.config.encoder_only
+            ):
+                return None
+            name = self._normalize_load_weight_name(name)
+            layer_id = get_layer_id(name)
+            if (
+                layer_id is not None
+                and not self.start_layer <= layer_id < self.end_layer
+            ):
+                return None
+            # The stacked loop skips mlp.experts names, so only keys it would
+            # really claim have to stay out of the expert route.
+            if "mlp.experts" not in name and any(
+                source in name and name.replace(source, target) in params
+                for target, source, _ in stacked
+            ):
+                return None
+            fused = self._is_fused_expert_checkpoint_weight(name)
+            mappings = fused_mapping if fused else candidates(name)
+            for target, source, expert_id, shard_id in mappings:
+                if source not in name or "visual" in name:
+                    continue
+                mapped = name.replace(source, target)
+                if (
+                    not fused
+                    and mapped.endswith(ignore_suffixes)
+                    and mapped not in params
+                ):
+                    continue
+                return mapped, expert_id, shard_id, fused
+            return None
+
+        return route
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        stacked_params_mapping = self._stacked_weight_mapping()
+        (
+            expert_params_mapping,
+            expert_weight_name_to_mapping,
+            fused_expert_params_mapping,
+            ignore_suffixes,
+            num_experts,
+        ) = self._expert_weight_mappings()
 
         def load_fused_expert_weights(
             name: str,
@@ -2938,14 +3043,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if "visual" in name and self.language_model_only:
                 skipped_visual_count += 1
                 continue
-            if "language_model" in name:
-                name = name.replace("model.language_model.", "model.")
-            if ".self_attn." in name:
-                name = name.replace(".self_attn", "")
-            if name.endswith(".k_proj.k_scale"):
-                name = name.replace(".k_proj.k_scale", ".attn.k_scale")
-            elif name.endswith(".v_proj.v_scale"):
-                name = name.replace(".v_proj.v_scale", ".attn.v_scale")
+            name = self._normalize_load_weight_name(name)
 
             if self._load_qwen4_exp_ple_buffer(
                 name, loaded_weight, buffers, loaded_buffers

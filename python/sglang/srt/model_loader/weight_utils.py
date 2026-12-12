@@ -801,6 +801,28 @@ def partition_safetensors_files_by_key_hints(
     return runs
 
 
+def partition_files_by_hinted_keys(
+    hf_weights_files: List[str],
+    keys_by_file: Dict[str, Sequence[str]],
+    key_hints: Sequence[str],
+) -> List[Tuple[bool, List[str]]]:
+    """Group files into runs by a hint, using key names the caller already holds.
+
+    The same runs as :func:`partition_safetensors_files_by_key_hints`, for a
+    caller that has each shard's key list in hand and must not scan the headers a
+    second time - the bulk expert loader read them all when it planned the shard,
+    and a shard whose every key it placed itself is not even in this stream.
+    """
+    runs: List[Tuple[bool, List[str]]] = []
+    for path in hf_weights_files:
+        holds = _holds_key_hints(keys_by_file.get(path, ()), key_hints)
+        if runs and runs[-1][0] == holds:
+            runs[-1][1].append(path)
+        else:
+            runs.append((holds, [path]))
+    return runs
+
+
 def filter_safetensors_files_by_key_hints(
     hf_weights_files: List[str],
     key_hints: Sequence[str],
@@ -1173,8 +1195,16 @@ def safetensors_weights_iterator(
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    keys_by_file: Optional[Dict[str, Sequence[str]]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """Iterate over the weights in the model safetensor files."""
+    """Iterate over the weights in the model safetensor files.
+
+    ``keys_by_file`` selects the keys to read per shard (``keys_by_file[path]``).
+    The bulk expert loader uses it so the tensors it placed itself are never
+    materialized a second time; a shard with an empty list is not opened at all.
+    ``disable_mmap`` still reads whole files, as it does today, and only filters
+    what it yields.
+    """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -1191,14 +1221,19 @@ def safetensors_weights_iterator(
         bar_format=BAR_FORMAT,
         position=tqdm._get_free_pos(),
     ):
+        wanted = None if keys_by_file is None else keys_by_file.get(st_file)
+        if wanted is not None and not wanted:
+            continue
         if disable_mmap:
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
                 for name in sorted(result.keys()):
+                    if wanted is not None and name not in wanted:
+                        continue
                     yield name, result[name]
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                for name in f.keys():
+                for name in f.keys() if wanted is None else wanted:
                     yield name, f.get_tensor(name)
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
@@ -1315,6 +1350,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    keys_by_file: Optional[Dict[str, Sequence[str]]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
@@ -1331,13 +1367,20 @@ def buffered_multi_thread_safetensors_weights_iterator(
     )
 
     def _load_file(st_file: str):
+        wanted = None if keys_by_file is None else keys_by_file.get(st_file)
+        if wanted is not None and not wanted:
+            # Every key in this shard was placed elsewhere; do not read it.
+            return {}, wanted
         if disable_mmap:
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
+            if wanted is not None:
+                result = {k: v for k, v in result.items() if k in wanted}
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                result = {k: f.get_tensor(k) for k in f.keys()}
-        return result
+                names = f.keys() if wanted is None else wanted
+                result = {k: f.get_tensor(k) for k in names}
+        return result, wanted
 
     # Sliding window: max_workers loading + 1 prefetched.
     buffer_size = max_workers + 1
@@ -1359,7 +1402,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
         ) as pbar:
             while pending:
                 st_file, future = pending.popleft()
-                state_dict = future.result()
+                state_dict, wanted = future.result()
                 del future  # let GC reclaim the Future's internal result
 
                 # Replenish: submit the next file to keep the buffer full.
@@ -1367,10 +1410,20 @@ def buffered_multi_thread_safetensors_weights_iterator(
                 if next_file is not None:
                     pending.append((next_file, executor.submit(_load_file, next_file)))
 
-                for name in sorted(state_dict.keys()):
+                # Unfiltered, this reader sorts, as it always did. Filtered, it
+                # yields the caller's selection in the order it was given: the
+                # bulk expert loader planned those keys against the order the
+                # checkpoint's own reader uses, and a colliding expert scalar is
+                # won by the key that arrives last.
+                names = (
+                    sorted(state_dict)
+                    if wanted is None
+                    else [name for name in wanted if name in state_dict]
+                )
+                for name in names:
                     yield name, state_dict[name]
                 del state_dict
-                if drop_cache_after_load:
+                if drop_cache_after_load and (wanted is None or wanted):
                     # DONTNEED reduces page-cache pressure after copying weights,
                     # but later mmap-backed tensor access may fault pages again.
                     _drop_file_cache_after_load(st_file)

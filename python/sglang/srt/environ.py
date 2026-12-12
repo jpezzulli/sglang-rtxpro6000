@@ -333,6 +333,47 @@ class Envs:
     # Copy rank-local MoE slices into independent CPU storage before H2D when
     # they reference a larger mmap-backed checkpoint storage.
     SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D = EnvBool(False)
+    # Bulk placement of the serialized ModelOpt NVFP4 routed-expert target
+    # weights: aligned direct reads, pinned slots and a batched Triton scatter
+    # instead of materializing and copying every expert tensor.  Supported
+    # topologies are MoE EP1 with TP1 or ordinary TP2; anything else logs one
+    # line with the reason and stays on the stock loader, so the flag is opt-in
+    # and the everyday path is the path that ships (see
+    # model_loader/moe_bulk_loader.py for the full support matrix).
+    #
+    # This is the whole opt-in for the qualified TP1 launch: the server keeps its
+    # --load-format fastsafetensors, and the filtered residue is read selectively
+    # (FastSafetensors takes whole shards, so it cannot carry a key list).  Set it
+    # alone, with nothing else, to qualify the fast target load.
+    SGLANG_MOE_BULK_LOAD = EnvBool(False)
+    # Concurrent direct readers.
+    SGLANG_MOE_BULK_LOAD_THREADS = EnvInt(4)
+    # Bytes per direct read; also bounds one expert tensor's extent.
+    SGLANG_MOE_BULK_LOAD_BLOCK_MB = EnvInt(32)
+    # Total pinned staging budget across all slots.
+    SGLANG_MOE_BULK_LOAD_BUFFER_MB = EnvInt(1024)
+    # Sample expert tensors re-loaded through the stock loader and compared byte
+    # for byte after placement (0 disables the check).
+    SGLANG_MOE_BULK_LOAD_CHECK = EnvInt(0)
+    # Re-read a cached plan instead of the shard headers: the extents, their
+    # descriptor tables and the key lists the ordinary loader still owes, keyed
+    # by the checkpoint's own identity and by the settings below. Honoured only
+    # with the check disabled, and only after every destination the plan names
+    # has been derived from the model again.
+    SGLANG_MOE_BULK_PLAN_CACHE = EnvBool(True)
+    # Where cached plans live; empty means $SGLANG_CACHE_DIR/bulk_plan, and no
+    # cache at all when that is unset too.
+    SGLANG_MOE_BULK_PLAN_CACHE_DIR = EnvStr("")
+    # Read the extents through the page cache instead of O_DIRECT on a host with
+    # the RAM to spare (the guard, and the thresholds it applies, are in
+    # model_loader/boot_fast_utils.py). Raises the reader count and caps the slot
+    # budget unless both are set explicitly, since a warm cache is read from RAM.
+    SGLANG_MOE_BULK_PAGE_CACHE = EnvBool(False)
+    # Reader threads take extents off a queue rather than one future each.
+    SGLANG_MOE_BULK_FAST_PUMP = EnvBool(True)
+    # Cut extents below the read block by the scatter table and the alignment
+    # slack, so one slot is one pinned allocation rather than twice its size.
+    SGLANG_MOE_BULK_LOAD_EXACT_SLOT = EnvBool(True)
     SGLANG_LOAD_SNAPSHOT_USE_ZMQ = EnvBool(False)
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN = EnvBool(False)
     HF_HUB_DISABLE_XET = EnvBool(False)
