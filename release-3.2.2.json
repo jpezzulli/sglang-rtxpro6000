@@ -142,7 +142,8 @@
       "url": "https://github.com/jpezzulli/sglang-rtxpro6000/pull/228",
       "change": "QSA MTP draft-decode rows valid-first (port of sgl-project/sglang#56455)",
       "disposition": "merged",
-      "contributor": "Jim Smith (@jhsmith409)"
+      "contributor": "Jim Smith (@jhsmith409)",
+      "issue": "https://github.com/jpezzulli/sglang-rtxpro6000/issues/225"
     },
     {
       "number": 229,
