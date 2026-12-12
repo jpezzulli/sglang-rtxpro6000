@@ -43,11 +43,12 @@ profile's launch path.
 ## README and documentation
 
 - [ ] Configuration reference completed after release scope and defaults are agreed: all supported settings and overrides, defaults and recommendations for each profile, where to set them, interactions, and restart/cache effects (see [CONFIGURATION.md](CONFIGURATION.md)). Record the checked revision on the release item.
-- [ ] README and affected documentation updated for the final included features, settings and measured results. Record the checked revision on the release item.
+- [ ] Update the [README](README.md#documentation), `llms.txt`, release notes and machine-readable release JSON together. Follow their links to the current setup and download instructions, including the native and Docker upgrade paths.
+- [ ] Check [limitations](LIMITATIONS.md), [memory and persistence](MEMORY-AND-PERSISTENCE.md), [backends](BACKENDS.md) and affected specialist guides against the actual launchers. Check defaults, supported checkpoints, cache locations, units, and what a restart reuses.
+- [ ] Separate [community reports](COMMUNITY-RESULTS.md) from [release measurements](RESULTS.md). Label the tested version, hardware, topology and settings. Keep prior measurements with their original conditions. Record the checked revision on the release item.
 - [ ] Human-readable wording; no defensive qualification boilerplate. In public copy, call the model’s original FP8 expert scales “default scales” and the losslessly compressed representation “packed scales.”
 - [ ] Search terms, descriptive headings and canonical links preserved.
 - [ ] Current results shown for the maintained profile; deprecated-profile and earlier results linked as dated history.
-- [ ] `llms.txt` and machine-readable release notes updated.
 - [ ] Penny Royal name, approved logo assets and light/dark presentation are consistent.
 - [ ] Native SGLang mean/peak measurements follow `RESULTS.md`; client wall-time rates stay separately labelled.
 - [ ] README, setup-guide links and section anchors checked.
@@ -76,20 +77,20 @@ packaging changes, build and smoke-test the candidate image. Record any agreed
 exception and its scope and date on the release item. Reuse accepted runtime
 qualification and promote the verified digest without rebuilding.
 
-- [ ] README/documentation and configurator gates above are both complete for this candidate; a runtime test pass does not complete these gates.
-- [ ] John approves the final release notes and publication.
-- [ ] Publish the reviewed source and immutable release tag; never move an already published tag.
-- [ ] Publish release notes and start the container build.
-- [ ] Confirm build checks pass and the versioned image points to the correct source. Until checked, its status is pending.
-- [ ] Before publication, compare the candidate image's actual installed versions against the approved native baseline and pins. Missing, extra or mismatched runtime dependencies block release; only explained development/build/platform-only differences are allowed. Record the baseline identity, pin-file revision and parity result on the release item.
-- [ ] Verify the public README, release and installation links.
+- [ ] Compare the candidate image’s installed versions against the approved native inventory and pins. Missing, extra or mismatched runtime dependencies block publication. Document any differences confined to development, build or platform packages. Record the baseline identity, pin file revision and parity result on the release item.
+- [ ] Verify the hosted image by digest on the target hardware. Record the source revision, registry digest, version banner and smoke results. For startup-cache changes check both first use and reuse on the same writable mount.
+- [ ] Complete the documentation and configurator checks above. Obtain John’s approval for the final notes and publication.
+- [ ] Merge the reviewed source through the original PRs. Compare the release tree with the verified image source and account for any differences before tagging.
+- [ ] Use the [container workflow](.github/workflows/pennyroyal-container.yml) with `promote_digest` and `image_tag` to promote the verified digest. Check that the build step was skipped and the version tag resolves to that digest.
+- [ ] Tag the approved source and publish the notes. Never move a published tag.
+- [ ] Publishing a GitHub release also triggers the container workflow. If the verified image has already been promoted, cancel the duplicate release-triggered build for that tag and confirm the public digest again.
+- [ ] Verify the public README, release body, image reference and versioned downloads.
 
 ## Return to everyday use
 
-Do this immediately after validation, before returning the service to normal use.
+Restore the agreed service after each validation window. Complete the checkout and cleanup steps once the release is published.
 
-- [ ] Bring the normal native checkout to the published main branch and install from it. Use stable environment and launcher paths; no live dependency on candidate or investigation directories. Keep private diagnostics explicitly separate from published defaults.
-- [ ] Publishing a new version does not by itself change the running/selected native service; the operator relaunches to adopt it. Bring the normal native checkout to the published main branch and install from it, using stable environment and launcher paths with no live dependency on candidate or investigation directories.
+- [ ] Bring the normal native checkout to published main and install from it using stable paths. Check the launcher, virtual environment and live worker paths for candidate dependencies. Publication alone does not restart the service.
 - [ ] Publish with stall diagnostics off — the public default — and keep any loaded local diagnostic profile as a separate operator preference (it may be on), not a public default and not baked into the published settings.
 - [ ] When the operator does relaunch, confirm API readiness and the operator's chosen diagnostic state for that launch; a launcher flag alone is insufficient.
 - [ ] Retire completed local release worktrees, candidate environments and temporary build artifacts after checking live references and uncommitted work. Preserve ongoing investigations and deliberate qualification results; name any cleanup still pending.
