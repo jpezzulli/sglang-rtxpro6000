@@ -2,7 +2,7 @@
 
 Model: [`jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4`](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4).
 Model created: **2026-09-17T03:42:44.000Z**. First captured: **2026-10-06T00:29:45Z**.
-Latest capture: **2026-12-13T11:16:33Z**.
+Latest capture: **2026-12-13T13:27:49Z**.
 
 | Metric | Latest reported | Change from previous archived day |
 | --- | ---: | ---: |
@@ -84,7 +84,7 @@ These are Hugging Face public API counters, not unique users or verified install
 | 2026-12-10 | 2026-12-10T14:27:41Z | 7,573 | 1,201 | 21 |
 | 2026-12-11 | 2026-12-11T15:04:41Z | 7,610 | 1,169 | 21 |
 | 2026-12-12 | 2026-12-12T14:47:39Z | 7,695 | 1,181 | 21 |
-| 2026-12-13 | 2026-12-13T11:16:33Z | 7,738 | 1,160 | 21 |
+| 2026-12-13 | 2026-12-13T13:27:49Z | 7,738 | 1,160 | 21 |
 
 Provenance: unauthenticated public API metadata from
 `https://huggingface.co/api/models/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4?expand%5B%5D=createdAt&expand%5B%5D=lastModified&expand%5B%5D=downloads&expand%5B%5D=downloadsAllTime&expand%5B%5D=likes`
