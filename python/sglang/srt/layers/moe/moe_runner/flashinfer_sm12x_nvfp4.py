@@ -64,6 +64,7 @@ from sglang.srt.distributed import get_tp_group
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
@@ -375,6 +376,12 @@ class Sm12xNvfp4Experts:
         runner = api["SM12xNvfp4Runner"](config, device)
         runner.check_support()
         runner.build()
+        if envs.SGLANG_QSA_STALL_DIAGNOSTICS.get():
+            from sglang.srt.layers.attention.qsa.stall_diagnostics import (
+                instrument_packed_prefill,
+            )
+
+            instrument_packed_prefill(runner)
         return cls(runner=runner, max_num_tokens=ceiling)
 
     def prepare(

@@ -5,6 +5,7 @@ import math
 import mmap
 import re
 import time
+from collections import deque
 from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -25,6 +26,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.layers.attention.qsa.stall_diagnostics import mark_decoder_stage
 from sglang.srt.layers.communicator import get_attn_tp_context
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather,
@@ -2050,12 +2052,16 @@ class Qwen4ExpLinearDecoderLayer(
         )
 
         if not forward_batch.forward_mode.is_idle():
+            mark_decoder_stage("before_linear_attention")
             hidden_states = self.linear_attn(hidden_states, forward_batch)
+            mark_decoder_stage("linear_attention")
 
         hidden_states, residual = self._prepare_qwen4_exp_mlp(
             hidden_states, residual, forward_batch
         )
+        mark_decoder_stage("before_experts")
         hidden_states = self._run_qwen4_exp_mlp(hidden_states, forward_batch)
+        mark_decoder_stage("experts")
         return self._postprocess_qwen4_exp_layer(hidden_states, residual, forward_batch)
 
 
@@ -2147,7 +2153,9 @@ class Qwen4ExpAttentionDecoderLayer(
 
             sparse_backend = resolve_qsa_sparse_backend(get_attn_backend())
             diagnostics = getattr(sparse_backend, "qsa_stall_diagnostics", None)
-            if diagnostics is not None:
+            if diagnostics is not None and diagnostics.is_tracking(self.layer_id):
+                diagnostics.mark_stage(self.layer_id, "layer_entry")
+            elif diagnostics is not None:
                 with diagnostics.track(
                     layer_id=self.layer_id,
                     hidden_states=hidden_states,
@@ -2234,11 +2242,14 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
+            mark_decoder_stage("sparse_attention")
 
         hidden_states, residual = self._prepare_qwen4_exp_mlp(
             hidden_states, residual, forward_batch
         )
+        mark_decoder_stage("before_experts")
         hidden_states = self._run_qwen4_exp_mlp(hidden_states, forward_batch)
+        mark_decoder_stage("experts")
         return self._postprocess_qwen4_exp_layer(hidden_states, residual, forward_batch)
 
 
@@ -2375,13 +2386,39 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         # visits layers ascending while the draft's fc expects the configured
         # order, which is the checkpoint's and need not be sorted.
         dflash_features: dict[int, torch.Tensor] = {}
+        diagnostics = None
+        if (
+            forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and not get_is_capture_mode()
+            and envs.SGLANG_QSA_STALL_DIAGNOSTICS.get()
+        ):
+            from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+
+            backend = resolve_qsa_sparse_backend(get_attn_backend())
+            diagnostics = getattr(backend, "qsa_stall_diagnostics", None)
+        # A host readback in the next sparse layer can wait on any of the
+        # intervening linear layers. Keep their events only within this forward.
+        history = deque(maxlen=32) if diagnostics is not None else None
+        layer_span = nullcontext(False)
         for i in range(self.start_layer, self.end_layer):
             layer = self.layers[i]
             if i + 1 < self.end_layer:
                 next_ple = getattr(self.layers[i + 1], "ple", None)
                 if next_ple is not None:
                     next_ple.start_prefetch(ple_batch, forward_batch)
-            with get_global_expert_distribution_recorder().with_current_layer(i):
+            if diagnostics is not None:
+                layer_span = diagnostics.track(
+                    layer_id=i,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                    history=history,
+                )
+            with (
+                get_global_expert_distribution_recorder().with_current_layer(i),
+                layer_span as tracked,
+            ):
+                if tracked:
+                    mark_decoder_stage("prepare")
                 hidden_states, residual = layer(
                     positions=positions,
                     hidden_states=hidden_states,
