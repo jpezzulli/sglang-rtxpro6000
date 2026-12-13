@@ -257,6 +257,62 @@ def test_stage_record_failure_is_diagnostic_only(monkeypatch, caplog):
     assert "compressed_keys_updated=unavailable(RuntimeError)" in caplog.text
 
 
+def test_prefill_retains_previous_layers_at_next_sparse_readback(monkeypatch, caplog):
+    from collections import deque
+
+    from sglang.srt.layers.attention.qsa.stall_diagnostics import (
+        instrument_packed_prefill,
+        mark_decoder_stage,
+    )
+
+    now = [0.0]
+    monitor = QSAStallDiagnostics(clock=lambda: now[0], start_thread=False)
+    batch = _forward_batch(seq_lens=(165440,), extend_lens=(4096,))
+    hidden = torch.empty((4096, 2560), device="meta")
+    history = deque(maxlen=32)
+    ready = [True]
+    monkeypatch.setattr(torch.cuda, "Event", lambda: _Event(ready[0]))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+
+    def gate_up(x):
+        if monitor.is_tracking(37):
+            ready[0] = False
+        return x
+
+    fc1 = SimpleNamespace(cute_dsl_sm12x_route_fc1_act_q1_nvfp4=gate_up)
+    fc2 = SimpleNamespace(cute_dsl_sm12x_fc2_finalize_nvfp4=lambda x: x)
+    runner = SimpleNamespace(_fc1_module=fc1, _fc2_module=fc2)
+    instrument_packed_prefill(runner)
+    assert fc1.cute_dsl_sm12x_route_fc1_act_q1_nvfp4 is gate_up
+
+    with caplog.at_level(logging.ERROR):
+        for i in range(35, 40):
+            with monitor.track(
+                layer_id=i, hidden_states=hidden, forward_batch=batch, history=history
+            ):
+                if i == 39:
+                    monitor.mark_stage(i, "layer_entry")
+                    monitor.set_phase(i, "before_req_indices_to_list")
+                    now[0] += 31
+                    assert monitor._check_once()
+                    break
+                mark_decoder_stage(
+                    "sparse_attention" if i == 35 else "linear_attention"
+                )
+                x = runner._fc1_module.cute_dsl_sm12x_route_fc1_act_q1_nvfp4(hidden)
+                assert runner._fc2_module.cute_dsl_sm12x_fc2_finalize_nvfp4(x) is hidden
+    assert "L35.sparse_attention=ready" in caplog.text
+    assert "L36.down=ready" in caplog.text
+    assert "L37.linear_attention=ready" in caplog.text
+    assert "L37.gate_up=pending" in caplog.text
+    assert "L38.down=pending" in caplog.text
+    assert "layer_entry=pending" in caplog.text
+    assert monitor._active is None
+    before = tuple(history)
+    mark_decoder_stage("outside")
+    assert tuple(history) == before
+
+
 def test_prefill_scoring_topk_and_expansion_stage_order(monkeypatch):
     from sglang.srt.layers.attention.qsa import qsa_indexer
 

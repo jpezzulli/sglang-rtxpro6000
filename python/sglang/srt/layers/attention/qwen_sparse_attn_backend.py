@@ -459,7 +459,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             QSAStallDiagnostics() if envs.SGLANG_QSA_STALL_DIAGNOSTICS.get() else None
         )
         if self.qsa_stall_diagnostics is not None:
-            logger.info("QSA stall diagnostics enabled (30s stall threshold)")
+            logger.info(
+                "QSA stall diagnostics enabled (30s stall threshold, cross-layer prefill markers)"
+            )
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
