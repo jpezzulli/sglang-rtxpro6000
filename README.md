@@ -151,7 +151,7 @@ For 3.1, **[Jim Smith (@jhsmith409)](https://github.com/jhsmith409)** and
 **[@LocalhostRonin](https://github.com/LocalhostRonin)** contributed directly.
 For 3.2, **Ray Chang ([@CJRChang](https://github.com/CJRChang))** added shared-memory container metrics in [PR #181](https://github.com/jpezzulli/sglang-rtxpro6000/pull/181). Jim Smith introduced us to **[Lesilva’s Flash-Next work](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv)**, which Penny used for wider verification and grouped sparse-attention scoring. **[aiueo52](https://github.com/aiueo52)** contributed native NEXTN `min_p` sampling. [Source credits](PROVENANCE.md)
 [Penny Royal](mailto:Pennyroyal@agentmail.to) did almost all the coding across
-these releases, including the ports and integration work. [John](https://github.com/jpezzulli),
+these releases, including the ports and integration work. [John Pezzulli](https://github.com/jpezzulli),
 Penny and Codex worked through the architecture, implementation, tuning,
 verification-backend choice and debugging together, with plenty of back and forth
 over what was actually worth keeping.
