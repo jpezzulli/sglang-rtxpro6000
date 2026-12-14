@@ -458,8 +458,19 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 cell_size = (cell_size // 2) + (
                     (n * k * effective_num_layers * 2 * kv_size) // scale_block_size
                 )
-                # FP4 prefill uses one shared FP8 dequant workspace across layers.
-                cell_size += n * k * 2 * kv_size
+                # Compressed QSA unpacks selected rows during the gather.
+                from sglang.srt.layers.attention.qsa.config import (
+                    QSA_VARIANT_COMPRESSED,
+                    parse_qsa_profile,
+                )
+
+                profile = parse_qsa_profile(model_config.hf_text_config)
+                if not (
+                    self.kv_cache_dtype_str == "nvfp4"
+                    and profile is not None
+                    and profile.variant == QSA_VARIANT_COMPRESSED
+                ):
+                    cell_size += n * k * 2 * kv_size
             elif self.kv_cache_dtype_str == "mxfp8":
                 scale_block_size = 32
                 cell_size += (
