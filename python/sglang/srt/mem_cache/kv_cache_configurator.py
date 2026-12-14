@@ -270,17 +270,22 @@ class KVCacheConfigurator:
             in set(self.model_config.hf_text_config.mtp_local_layer_ids)
         )
 
-    def _build_fp4_quant_method(self, *, num_layers: int):
+    def _build_fp4_quant_method(self, *, num_layers: int, compressed_qsa=False):
         if not is_float4_e2m1fn_x2(self.kv_cache_dtype):
             return None
         quant_name = resolve_kv_cache_quant(self.kv_cache_dtype_str)
         if quant_name is None:
             return None
-        quant_method = get_kv_cache_quant_method(
-            quant_name,
-            num_layers=num_layers,
-            device=self.device,
-        )
+        if compressed_qsa and quant_name == "nvfp4":
+            from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+                QSANVFP4KVCacheMethod,
+            )
+
+            quant_method = QSANVFP4KVCacheMethod(num_layers, self.device)
+        else:
+            quant_method = get_kv_cache_quant_method(
+                quant_name, num_layers=num_layers, device=self.device
+            )
         quant_method.load_scales_from_model(self.model)
         return quant_method
 
@@ -1646,9 +1651,6 @@ class KVCacheConfigurator:
                 if self.layer_info.start_layer <= i < self.layer_info.end_layer
             ]
         )
-        quant_method = self._build_fp4_quant_method(
-            num_layers=len(full_attention_layer_ids)
-        )
         # MXFP8 KV cache needs the block-scaled pool (data + UE8M0 scale
         # buffers) for the full-attention layers, same as the SWA branch.
         full_pool_class = (
@@ -1657,6 +1659,7 @@ class KVCacheConfigurator:
             else mha_pool_class
         )
         from sglang.srt.layers.attention.qsa.config import (
+            QSA_VARIANT_COMPRESSED,
             QSA_VARIANT_TOKENWISE,
             parse_qsa_profile,
         )
@@ -1666,6 +1669,11 @@ class KVCacheConfigurator:
         )
 
         qsa_profile = parse_qsa_profile(self.model_config.hf_text_config)
+        quant_method = self._build_fp4_quant_method(
+            num_layers=len(full_attention_layer_ids),
+            compressed_qsa=qsa_profile is not None
+            and qsa_profile.variant == QSA_VARIANT_COMPRESSED,
+        )
         if qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
