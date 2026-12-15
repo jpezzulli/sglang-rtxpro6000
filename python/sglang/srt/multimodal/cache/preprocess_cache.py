@@ -13,7 +13,7 @@ import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     Any,
     Awaitable,
@@ -60,7 +60,14 @@ class CacheMiss(Generic[K, V]):
 @dataclass
 class _Entry(Generic[V]):
     value: V
+    # Own footprint: the whole allocation set charged once inside this value.
     size_bytes: int
+    # Bytes charged to this entry alone, and the CPU storages it keeps alive
+    # keyed by allocation address and extent. ``current_size_bytes`` follows these
+    # two, so an allocation shared by cached entries is charged once while any of
+    # them retains it. Entries sized by an explicit charge own no allocation.
+    inline_bytes: int = 0
+    allocations: dict[tuple[int, int], int] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -70,9 +77,14 @@ class CacheSizeProvider(Protocol):
     def cache_size_items(self) -> Sequence[Any]: ...
 
 
-def estimate_cache_size_bytes(value: Any) -> Optional[int]:
-    """Estimate owned CPU bytes, returning None for GPU-backed artifacts."""
+def _measure_owned_size(value: Any) -> Optional[tuple[int, dict[tuple[int, int], int]]]:
+    """Split a value into its own bytes and the CPU allocations it pins.
+
+    Returns ``None`` when the value reaches a GPU tensor, exactly like
+    ``estimate_cache_size_bytes``.
+    """
     seen: set[int] = set()
+    allocations: dict[tuple[int, int], int] = {}
 
     def visit(item: Any) -> Optional[int]:
         if item is None or isinstance(item, (bool, int, float)):
@@ -85,7 +97,14 @@ def estimate_cache_size_bytes(value: Any) -> Optional[int]:
         if isinstance(item, torch.Tensor):
             if item.device.type != "cpu":
                 return None
-            return item.untyped_storage().nbytes()
+            storage = item.untyped_storage()
+            # Charge the backing allocation, not the slice, so views of one batch
+            # are the same bytes however many of them a value holds. The extent is
+            # part of the identity because separately created storages can wrap
+            # one buffer at different lengths, which are charged apart.
+            extent = storage.nbytes()
+            allocations.setdefault((storage.data_ptr(), extent), extent)
+            return 0
         if isinstance(item, np.ndarray):
             return int(item.nbytes)
         if isinstance(item, Image.Image):
@@ -115,7 +134,20 @@ def estimate_cache_size_bytes(value: Any) -> Optional[int]:
             return total
         return sys.getsizeof(item)
 
-    return visit(value)
+    inline_bytes = visit(value)
+    return None if inline_bytes is None else (inline_bytes, allocations)
+
+
+def estimate_cache_size_bytes(value: Any) -> Optional[int]:
+    """Estimate owned CPU bytes, returning None for GPU-backed artifacts.
+
+    A CPU tensor counts as its backing allocation, so several views over one
+    storage contribute those bytes once rather than once per view.
+    """
+    measured = _measure_owned_size(value)
+    if measured is None:
+        return None
+    return measured[0] + sum(measured[1].values())
 
 
 class MultimodalPreprocessCache(Generic[K, V]):
@@ -123,6 +155,8 @@ class MultimodalPreprocessCache(Generic[K, V]):
 
     ``max_size_bytes`` and ``max_entries`` bound retained values. In-flight
     computations are tracked separately and are not part of the LRU budget.
+    Values that pin the same CPU allocation share its charge while any of them
+    is cached, so per-image views of one preprocessed batch cost that batch.
     ``clear()`` invalidates cache writes from old computations so a flush cannot
     be undone by work that started before it.
     """
@@ -135,6 +169,8 @@ class MultimodalPreprocessCache(Generic[K, V]):
         self.max_size_bytes = max_size_bytes
         self.max_entries = max_entries
         self._entries: OrderedDict[K, _Entry[V]] = OrderedDict()
+        # (allocation address, extent) -> (cached entries retaining it, charged bytes).
+        self._alloc_refs: dict[tuple[int, int], tuple[int, int]] = {}
         self._inflight: dict[K, tuple[concurrent.futures.Future[V], int]] = {}
         self._background_tasks: set[asyncio.Task] = set()
         self._lock = threading.Lock()
@@ -188,11 +224,38 @@ class MultimodalPreprocessCache(Generic[K, V]):
             if not predicate(entry.value):
                 if evict_on_reject:
                     self._entries.pop(key)
-                    self.current_size_bytes -= entry.size_bytes
+                    self._release(entry)
                 return None
             self._entries.move_to_end(key)
             self.hits += 1
             return entry.value
+
+    def _acquire(self, entry: _Entry[V]) -> None:
+        """Charge an entry, adding only allocations no other entry retains.
+
+        Callers hold ``self._lock``. An entry never reports its shared allocation
+        as free while another cached entry pins it.
+        """
+        charged = entry.inline_bytes
+        for pointer, nbytes in entry.allocations.items():
+            retained = self._alloc_refs.get(pointer)
+            if retained is None:
+                self._alloc_refs[pointer] = (1, nbytes)
+                charged += nbytes
+            else:
+                self._alloc_refs[pointer] = (retained[0] + 1, retained[1])
+        self.current_size_bytes += charged
+
+    def _release(self, entry: _Entry[V]) -> None:
+        """Retire an entry, freeing allocations no other entry retains."""
+        for pointer in entry.allocations:
+            retained = self._alloc_refs[pointer]
+            if retained[0] == 1:
+                del self._alloc_refs[pointer]
+                self.current_size_bytes -= retained[1]
+            else:
+                self._alloc_refs[pointer] = (retained[0] - 1, retained[1])
+        self.current_size_bytes -= entry.inline_bytes
 
     def put(
         self,
@@ -206,13 +269,22 @@ class MultimodalPreprocessCache(Generic[K, V]):
 
         With automatic sizing, returns ``False`` when caching is disabled, the
         value contains a GPU tensor, the value is too large, or its generation
-        predates ``clear()``.
+        predates ``clear()``. The too-large test uses the value's own footprint,
+        which is what the cache would retain once nothing else is left to evict;
+        an entry aliasing an already cached allocation still adds nothing for it.
+        An explicit ``size_bytes`` is charged exactly as the caller reports it.
         """
         if not self.enabled:
             return False
+        inline_bytes = size_bytes
+        allocations: dict[tuple[int, int], int] = {}
         if size_bytes is None:
-            size_bytes = estimate_cache_size_bytes(value)
-        if size_bytes is None or size_bytes < 0 or size_bytes > self.max_size_bytes:
+            measured = _measure_owned_size(value)
+            if measured is None:
+                return False
+            inline_bytes, allocations = measured
+            size_bytes = inline_bytes + sum(allocations.values())
+        if size_bytes < 0 or size_bytes > self.max_size_bytes:
             return False
 
         with self._lock:
@@ -222,16 +294,24 @@ class MultimodalPreprocessCache(Generic[K, V]):
                 return False
             old = self._entries.pop(key, None)
             if old is not None:
-                self.current_size_bytes -= old.size_bytes
-            while self._entries and (
-                self.current_size_bytes + size_bytes > self.max_size_bytes
-                or len(self._entries) >= self.max_entries
+                self._release(old)
+            entry = _Entry(
+                value=value,
+                size_bytes=size_bytes,
+                inline_bytes=inline_bytes,
+                allocations=allocations,
+            )
+            # Claim the new value before evicting so a victim aliasing its
+            # allocation cannot hand back bytes the cache still pins.
+            self._acquire(entry)
+            self._entries[key] = entry
+            while len(self._entries) > 1 and (
+                self.current_size_bytes > self.max_size_bytes
+                or len(self._entries) > self.max_entries
             ):
                 _, evicted = self._entries.popitem(last=False)
-                self.current_size_bytes -= evicted.size_bytes
+                self._release(evicted)
                 self.evictions += 1
-            self._entries[key] = _Entry(value=value, size_bytes=size_bytes)
-            self.current_size_bytes += size_bytes
             return True
 
     def pop(self, key: K) -> Optional[V]:
@@ -240,13 +320,14 @@ class MultimodalPreprocessCache(Generic[K, V]):
             entry = self._entries.pop(key, None)
             if entry is None:
                 return None
-            self.current_size_bytes -= entry.size_bytes
+            self._release(entry)
             return entry.value
 
     def clear(self) -> None:
         """Drop values and prevent older in-flight work from repopulating them."""
         with self._lock:
             self._entries.clear()
+            self._alloc_refs.clear()
             self.current_size_bytes = 0
             # Let active requests finish, but prevent work started before this
             # flush from repopulating the cache afterwards.
@@ -368,7 +449,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
                     continue
                 if entry is not None:
                     self._entries.pop(key)
-                    self.current_size_bytes -= entry.size_bytes
+                    self._release(entry)
 
                 self.misses += 1
                 inflight = self._inflight.get(key)
