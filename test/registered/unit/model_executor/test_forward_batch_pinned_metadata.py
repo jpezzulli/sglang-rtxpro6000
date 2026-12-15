@@ -13,6 +13,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     ForwardMode,
 )
+from sglang.srt.utils.common import async_h2d_stack
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -266,6 +267,47 @@ class TestForwardBatchPinnedMetadata(CustomTestCase):
             result.extend_prefix_lens,
             torch.tensor([10, 20], dtype=torch.int32, device="cuda"),
         )
+
+
+class TestAsyncH2DStackPromotion(CustomTestCase):
+    """``async_h2d_stack`` must keep ``torch.stack``'s dtype promotion. The
+    pinned staging path (uniform dtypes, e.g. Flash-Next's int64 mrope deltas
+    with int64 text placeholders) is untouched; mixed dtypes must match plain
+    ``torch.stack(...).to(device)`` exactly, including order-sensitive cases
+    where the promoted dtype depends on a non-first tensor."""
+
+    def _assert_matches_plain_stack(self, tensors):
+        device = torch.device("cpu")
+        got = async_h2d_stack(tensors, device=device)
+        expected = torch.stack(tensors).to(device=device)
+        self.assertEqual(got.dtype, expected.dtype)
+        self.assertTrue(torch.equal(got, expected))
+        return got
+
+    def test_int64_first_then_float32_promotes_to_float(self):
+        got = self._assert_matches_plain_stack(
+            [
+                torch.tensor([0], dtype=torch.int64),
+                torch.tensor([3.5], dtype=torch.float32),
+            ]
+        )
+        self.assertIs(got.dtype, torch.float32)
+
+    def test_int32_first_then_wide_int64_does_not_truncate(self):
+        got = self._assert_matches_plain_stack(
+            [
+                torch.tensor([0], dtype=torch.int32),
+                torch.tensor([2**34 + 3], dtype=torch.int64),
+            ]
+        )
+        self.assertIs(got.dtype, torch.int64)
+        self.assertEqual(got[1, 0].item(), 2**34 + 3)
+
+    def test_uniform_dtype_fast_path_matches_plain_stack(self):
+        for dtype in (torch.int64, torch.int32, torch.float32):
+            tensors = [torch.tensor([i, -i], dtype=dtype) for i in range(3)]
+            got = self._assert_matches_plain_stack(tensors)
+            self.assertIs(got.dtype, dtype)
 
 
 if __name__ == "__main__":
