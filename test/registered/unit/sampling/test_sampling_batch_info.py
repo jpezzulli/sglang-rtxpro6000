@@ -6,6 +6,7 @@ register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 register_cpu_ci(est_time=6, suite="base-c-test-cpu")
 
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -679,6 +680,246 @@ class TestFromScheduleBatch(CustomTestCase):
         self.assertFalse(mask[1].item())
         # custom_params should be collected for all reqs
         self.assertEqual(len(info.custom_params), 2)
+
+    # --- logit_bias construction: one batched indexed write, not one per entry
+    # (Discussion #216: a 103,330-entry bias map stalled other decodes).
+
+    BIG_VOCAB = 103_344
+
+    def _bias(self, reqs, vocab_size=None):
+        """Build the step's bias rows, counting how they were written."""
+        vocab_size = vocab_size or VOCAB_SIZE
+        batch = MagicMock()
+        batch.reqs = reqs
+        batch.device = DEVICE
+        counts = {"setitem": 0, "index_put": 0}
+        real_setitem, real_index_put = torch.Tensor.__setitem__, torch.Tensor.index_put_
+
+        def setitem(self, key, value):
+            if self.dim() == 2 and self.shape[1] == vocab_size:
+                counts["setitem"] += 1
+            return real_setitem(self, key, value)
+
+        def index_put(self, indices, values=None, accumulate=False):
+            if self.dim() == 2 and self.shape[1] == vocab_size:
+                counts["index_put"] += 1
+            return real_index_put(self, indices, values, accumulate)
+
+        # Scoped to the call under test: setUp patches the exec bag with
+        # start()/addCleanup(stop()) and stopall() would take that down too.
+        with patch.object(torch.Tensor, "__setitem__", setitem), patch.object(
+            torch.Tensor, "index_put_", index_put
+        ):
+            info = SamplingBatchInfo.from_schedule_batch(batch, vocab_size)
+        return info.logit_bias, counts
+
+    @staticmethod
+    def _scalar_loop_bias(reqs, vocab_size):
+        """The dense rows the previous per-entry construction produced."""
+        bias = torch.zeros(len(reqs), vocab_size, device=DEVICE)
+        for i, r in enumerate(reqs):
+            if r.sampling_params.logit_bias is not None:
+                for key, value in r.sampling_params.logit_bias.items():
+                    bias[i, int(key)] = value
+        return bias
+
+    def test_logit_bias_many_entries_one_indexed_write(self):
+        """A 103,330-entry map is applied in one write and matches the old loop."""
+        big = {str(i): float(i % 97) - 48 for i in range(103_330)}
+        reqs = [
+            self._make_req(logit_bias=big),
+            self._make_req(),  # neutral row
+            self._make_req(logit_bias={"7": 3.5, "1": -0.25}),
+        ]
+        bias, counts = self._bias(reqs, self.BIG_VOCAB)
+
+        self.assertEqual(counts["setitem"], 0, "per-key scalar writes are back")
+        self.assertEqual(
+            counts["index_put"], 1, "entries must be applied in one write"
+        )
+        self.assertTrue(
+            torch.equal(bias, self._scalar_loop_bias(reqs, self.BIG_VOCAB))
+        )
+
+    def test_logit_bias_duplicate_normalized_keys_last_write_wins(self):
+        """Keys that normalize to one token id keep the last value, as before."""
+        reqs = [
+            self._make_req(logit_bias={"1": 1.0, "01": 2.0, "001": 3.0, "5": -2.5})
+        ]
+        bias, counts = self._bias(reqs)
+
+        self.assertEqual(bias.dtype, torch.float32)
+        self.assertEqual(counts["setitem"], 0)
+        self.assertAlmostEqual(bias[0, 1].item(), 3.0)
+        self.assertAlmostEqual(bias[0, 5].item(), -2.5)
+        self.assertTrue(torch.equal(bias, self._scalar_loop_bias(reqs, VOCAB_SIZE)))
+
+    def test_logit_bias_empty_dict_is_dense_zero_rows(self):
+        """An empty map is present-but-neutral: dense zero rows, not None."""
+        bias, counts = self._bias([self._make_req(logit_bias={})])
+
+        self.assertIsNotNone(bias)
+        self.assertEqual(bias.shape, (1, VOCAB_SIZE))
+        self.assertEqual(counts["setitem"], 0)
+        self.assertEqual(counts["index_put"], 0)  # nothing staged, nothing written
+        self.assertEqual(bias.sum().item(), 0.0)
+
+    def test_logit_bias_expands_across_verify_rows(self):
+        """Row expansion for a verify block: one row per request, repeated.
+
+        Only the tensor shape/content a verify step consumes is checked here --
+        not the sampling decision made from it.
+        """
+        reqs = [
+            self._make_req(logit_bias={"3": 2.0}),
+            self._make_req(logit_bias={"4": -1.0}),
+        ]
+        bias, _ = self._bias(reqs)
+        draft_token_num = 4
+        logits = torch.zeros(len(reqs) * draft_token_num, VOCAB_SIZE)
+        logits.add_(torch.repeat_interleave(bias, draft_token_num, dim=0))
+
+        self.assertEqual(logits.shape, (len(reqs) * draft_token_num, VOCAB_SIZE))
+        for i, (token_id, bias_value) in enumerate(((3, 2.0), (4, -1.0))):
+            for row in range(i * draft_token_num, (i + 1) * draft_token_num):
+                self.assertAlmostEqual(logits[row, token_id].item(), bias_value)
+                self.assertEqual(logits[row].sum().item(), bias_value)
+
+    @contextmanager
+    def _default_dtype(self, dtype):
+        """Temporarily make `dtype` the default, restoring whatever it was."""
+        original = torch.get_default_dtype()
+        torch.set_default_dtype(dtype)
+        try:
+            yield
+        finally:
+            torch.set_default_dtype(original)
+
+    def test_logit_bias_wide_int_values_round_once(self):
+        """Wide Python ints keep the value the scalar write produced.
+
+        torch.tensor sends Python ints through float64, which rounds twice: a
+        float32 row would take 2**53+2**29+1 and 2**53+2**29 to the same number,
+        while the per-key assignment kept them a float32 step apart.
+        """
+        wide = 2**53 + 2**29 + 1
+        reqs = [
+            self._make_req(
+                logit_bias={
+                    "0": wide,
+                    "1": wide - 1,
+                    "2": -wide,
+                    "3": 0.1,
+                    "4": 7,
+                    "5": 2**53,
+                }
+            ),
+            self._make_req(),  # neutral row
+            self._make_req(logit_bias={"2": wide}),
+        ]
+        bias, _ = self._bias(reqs)
+
+        self.assertTrue(torch.equal(bias, self._scalar_loop_bias(reqs, VOCAB_SIZE)))
+        self.assertNotEqual(bias[0, 0].item(), bias[0, 1].item())
+        self.assertEqual(bias[0, 0].item(), 9007200328482816.0)
+        self.assertEqual(bias[0, 1].item(), float(2**53))
+
+    def test_logit_bias_values_follow_the_row_dtype(self):
+        """Non-default row dtypes still take the staged values (no hard-coded fp32)."""
+        for dtype in (torch.float64, torch.bfloat16):
+            reqs = [self._make_req(logit_bias={"0": 0.1, "2": -3.0})]
+            with self._default_dtype(dtype):
+                bias, counts = self._bias(reqs)
+                expected = self._scalar_loop_bias(reqs, VOCAB_SIZE)
+
+            self.assertEqual(bias.dtype, dtype, f"rows must be {dtype}")
+            self.assertEqual(counts["index_put"], 1, f"{dtype} rows")
+            self.assertTrue(torch.equal(bias, expected), f"{dtype} rows")
+
+    def test_logit_bias_float64_rows_hold_float64_values(self):
+        """Under a float64 default, a value past float32 is not clipped to inf."""
+        reqs = [self._make_req(logit_bias={"0": 1e40})]
+        with self._default_dtype(torch.float64):
+            bias, _ = self._bias(reqs)
+
+        self.assertEqual(bias[0, 0].item(), 1e40)
+
+    def test_logit_bias_out_of_range_value_still_raises(self):
+        """A finite value the rows cannot hold raises, as the scalar write did."""
+        for expected, logit_bias in (
+            (RuntimeError, {"0": 1e40}),  # past float32 max
+            (RuntimeError, {"0": -1e40}),
+            (RuntimeError, {"0": 1e40, "00": 0.1}),  # alias of the same token
+            (RuntimeError, {"00": 0.1, "0": 1e40}),  # ... and the alias hiding it
+            (RuntimeError, {"0": 0.1, "1": 1e40}),  # the bad entry need not be first
+            (ValueError, {"0": 10**40}),  # torch could not unpack these, any dtype
+            (ValueError, {"0": 10**400}),
+        ):
+            with self.subTest(logit_bias=logit_bias):
+                with self.assertRaises(expected):
+                    self._bias([self._make_req(logit_bias=logit_bias)])
+
+        # Deliberate infinities, and the widest in-range value, are kept.
+        bias, _ = self._bias(
+            [
+                self._make_req(
+                    logit_bias={
+                        "1": float("inf"),
+                        "2": float("-inf"),
+                        "3": 3.4e38,
+                    }
+                )
+            ]
+        )
+        self.assertEqual(bias[0, 1].item(), float("inf"))
+        self.assertEqual(bias[0, 2].item(), float("-inf"))
+        self.assertEqual(bias[0, 3].item(), torch.tensor(3.4e38).item())
+
+    def test_logit_bias_narrow_rows_keep_saturating(self):
+        """Rows narrower than float32 saturate to +-inf instead of refusing."""
+        reqs = [self._make_req(logit_bias={"0": 1e40, "1": -1e40})]
+        with self._default_dtype(torch.bfloat16):
+            bias, _ = self._bias(reqs)
+            expected = self._scalar_loop_bias(reqs, VOCAB_SIZE)
+
+        self.assertEqual(bias[0, 0].item(), float("inf"))
+        self.assertEqual(bias[0, 1].item(), float("-inf"))
+        self.assertTrue(torch.equal(bias, expected))
+
+    def test_logit_bias_survives_filter(self):
+        """Filtering keeps each surviving request's own row."""
+        reqs = [
+            self._make_req(logit_bias={"1": 1.0}),
+            self._make_req(logit_bias={"2": 2.0}),
+            self._make_req(logit_bias={"3": 3.0}),
+        ]
+        batch = MagicMock()
+        batch.reqs = reqs
+        batch.device = DEVICE
+        info = SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
+        info.filter_batch([2, 0], torch.tensor([2, 0]))
+
+        self.assertEqual(info.logit_bias.shape, (2, VOCAB_SIZE))
+        self.assertAlmostEqual(info.logit_bias[0, 3].item(), 3.0)
+        self.assertAlmostEqual(info.logit_bias[1, 1].item(), 1.0)
+        self.assertEqual(info.logit_bias[0, 1].item(), 0.0)
+
+    def test_logit_bias_survives_merge(self):
+        """Merging a biased batch into a bias-free one keeps both sets of rows."""
+        batch_a = MagicMock()
+        batch_a.reqs = [self._make_req(logit_bias={"1": 1.0}), self._make_req()]
+        batch_a.device = DEVICE
+        batch_b = MagicMock()
+        batch_b.reqs = [self._make_req(logit_bias={"2": 2.0})]
+        batch_b.device = DEVICE
+        info_a = SamplingBatchInfo.from_schedule_batch(batch_a, VOCAB_SIZE)
+        info_b = SamplingBatchInfo.from_schedule_batch(batch_b, VOCAB_SIZE)
+        info_a.merge_batch(info_b)
+
+        self.assertEqual(info_a.logit_bias.shape, (3, VOCAB_SIZE))
+        self.assertAlmostEqual(info_a.logit_bias[0, 1].item(), 1.0)
+        self.assertEqual(info_a.logit_bias[1].sum().item(), 0.0)
+        self.assertAlmostEqual(info_a.logit_bias[2, 2].item(), 2.0)
 
 
 if __name__ == "__main__":
