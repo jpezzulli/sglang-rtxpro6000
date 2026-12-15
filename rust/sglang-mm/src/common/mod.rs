@@ -30,13 +30,26 @@ pub fn pool() -> &'static rayon::ThreadPool {
     })
 }
 
+/// Full BLAKE3 digest of `data`. The cache keys on all 32 bytes (a 64-bit
+/// identity would let two different images share an entry, and an entry served
+/// to the wrong image is a wrong answer, not a slow one); the request only ever
+/// sees [`hash_u64_of`] of this same digest.
+pub fn content_digest(data: &[u8]) -> [u8; 32] {
+    *blake3::hash(data).as_bytes()
+}
+
+/// The [`content_hash_u64`] value of a digest the caller already holds, so a
+/// request hashes its bytes exactly once.
+pub fn hash_u64_of(digest: &[u8; 32]) -> u64 {
+    u64::from_be_bytes(digest[..8].try_into().unwrap())
+}
+
 /// Content hash for cache/dedup identity: blake3 truncated to its first 8
 /// bytes, big-endian. Deliberately *not* Python's `mm_utils.data_hash` (which
 /// is SHA-256 truncated the same way) — hashes are consistent within a path,
 /// never comparable across the Rust and Python paths.
 pub fn content_hash_u64(data: &[u8]) -> u64 {
-    let digest = blake3::hash(data);
-    u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap())
+    hash_u64_of(&content_digest(data))
 }
 
 pub fn decode_rgb(data: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
@@ -192,8 +205,25 @@ pub use python::register;
 
 #[cfg(test)]
 mod tests {
-    use super::decode_rgb;
+    use super::{content_digest, content_hash_u64, decode_rgb, hash_u64_of};
     use image::ImageFormat;
+
+    /// The request-visible identity is the digest's first 8 bytes, big-endian:
+    /// the exact expression the pre-cache code used, restated here against the
+    /// helpers, plus a literal pin for the empty input so a refactor cannot
+    /// silently renumber every hash the prefix cache has already seen.
+    #[test]
+    fn content_hash_is_the_digest_prefix() {
+        assert_eq!(content_hash_u64(b""), 0xaf13_49b9_f5f9_a1a6);
+        for data in [b"a".as_slice(), b"some image bytes".as_slice()] {
+            // The expression `content_hash_u64` had before the cache existed.
+            let old = u64::from_be_bytes(blake3::hash(data).as_bytes()[..8].try_into().unwrap());
+            let digest = content_digest(data);
+            assert_eq!(digest, *blake3::hash(data).as_bytes());
+            assert_eq!(hash_u64_of(&digest), old, "visible hash changed");
+            assert_eq!(content_hash_u64(data), old);
+        }
+    }
 
     fn encode(img: &image::DynamicImage, fmt: ImageFormat) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
