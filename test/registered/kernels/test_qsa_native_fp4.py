@@ -4,6 +4,7 @@ import unittest
 from itertools import pairwise
 
 import torch
+
 from sglang.srt.layers.attention.qsa.native_fp4 import native_attention
 from sglang.srt.layers.attention.qsa.nvfp4_kv import reference_dequant
 

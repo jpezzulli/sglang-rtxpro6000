@@ -2288,9 +2288,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 nvfp4,
                 topk_indices,
                 self.req_to_token_pool.req_to_token,
-                metadata.row_req_pool_indices
-                if metadata.row_req_pool_indices is not None
-                else forward_batch.req_pool_indices,
+                (
+                    metadata.row_req_pool_indices
+                    if metadata.row_req_pool_indices is not None
+                    else forward_batch.req_pool_indices
+                ),
                 metadata.sequence_lengths,
                 layer.scaling,
             )
