@@ -97,6 +97,20 @@ class TestNativeFP4(unittest.TestCase):
         q, *args = case(1, 32)
         self.assertIsNone(native_attention(q[:, :16], *args))
 
+    def test_large_verify_workspace(self):
+        # A full 32-way split needs 96.75 MiB for 128 rows. At this batch
+        # size row parallelism should keep scratch below half that even on
+        # the 188-SM RTX PRO 6000.
+        args = case(128, 2051)
+        native_attention(*args)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        result = native_attention(*args)
+        peak = torch.cuda.max_memory_allocated() - before
+        self.assertLess(peak, 48 * 1024**2)
+        self.check_output(args, result)
+
     def test_maximum_v_uniform_weights(self):
         args = case(1, 32)
         args[0].zero_()

@@ -40,6 +40,11 @@ and [Quasar](https://github.com/Lesilva/quasar/tree/d4aeb2b0737c0a09a96cd03eb586
 QK uses two NVFP4 terms per query with FP32 accumulation. V is unpacked
 on chip for FP16 PV. Unlike ZenQSA's tile union, each warp walks one row
 and one 12-head group; shared positions may be reread across queries.
+Split-K targets four blocks per SM across both KV heads, capped at 32
+splits and one split per 32-position tile. The captured query shape fixes
+the split count during graph replay. Different batch or padding sizes can
+change the FP32 reduction order and the rounded output. Short prefix chunks
+may allocate extra partial results; sufficiently large chunks skip the merge.
 Check numerical error and graph replay with
 `python -m pytest test/registered/kernels/test_qsa_native_fp4.py`.
 
