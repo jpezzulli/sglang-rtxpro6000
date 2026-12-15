@@ -503,7 +503,7 @@ pub(super) async fn prepare_chat_request(
 /// Python-shaped template declarations are rebuilt from it, per
 /// [`chat_template_tool_declarations`]); `None` falls back to the typed
 /// request value.
-pub(super) async fn prepare_chat_request_with_kwargs(
+pub(in crate::api_server) async fn prepare_chat_request_with_kwargs(
     state: &AppState,
     mut request: CreateChatCompletionRequest,
     request_template_kwargs: Option<Map<String, Value>>,
@@ -557,7 +557,9 @@ pub(super) async fn prepare_chat_request_with_kwargs(
 /// tool-choice constraint, the unary parser and the streaming jail all take.
 /// Shared with `/v1/responses`, which reaches the same parser through the
 /// chat request it is translated into.
-pub(super) fn chat_tools(request: &CreateChatCompletionRequest) -> Option<Vec<ToolDefinition>> {
+pub(in crate::api_server) fn chat_tools(
+    request: &CreateChatCompletionRequest,
+) -> Option<Vec<ToolDefinition>> {
     request.tools.as_ref().map(|tools| {
         tools
             .iter()
@@ -1080,7 +1082,7 @@ impl OAIChatLikeRequest for TemplatedChatRequest<'_> {
 /// handler: endpoint defaults → tool-choice validation + constraint → clamp.
 /// The tool-choice checks run regardless of whether a parser is configured
 /// (see `apply_tool_constraint`).
-pub(super) fn chat_sampling(
+pub(in crate::api_server) fn chat_sampling(
     request: &CreateChatCompletionRequest,
     defaults: SamplingDefaults,
     parser: Option<&str>,
@@ -1139,7 +1141,7 @@ fn merge_template_stops(request: &mut CreateChatCompletionRequest, formatter: &C
 /// generation_config (when `--sampling-defaults model`) > OpenAI terminal
 /// default (`_DEFAULT_SAMPLING_PARAMS`: chat uses 1.0/1.0, and `top_k` -1,
 /// which `SamplingParams::post_init` maps to the whole vocabulary).
-pub(super) struct SamplingDefaults {
+pub(in crate::api_server) struct SamplingDefaults {
     /// Model defaults; `None` when the model config doesn't set them or when
     /// `--sampling-defaults openai` (the Python dump is then empty).
     temperature: Option<f64>,
@@ -1156,7 +1158,7 @@ pub(super) struct SamplingDefaults {
 impl SamplingDefaults {
     /// `protocol.py` chat `_DEFAULT_SAMPLING_PARAMS`: temperature 1.0, top_p 1.0,
     /// `top_k` -1 (handled by `SamplingParams::post_init`).
-    pub(super) const CHAT: SamplingDefaults = SamplingDefaults {
+    pub(in crate::api_server) const CHAT: SamplingDefaults = SamplingDefaults {
         temperature: None,
         top_p: None,
         top_k: None,
@@ -1248,7 +1250,7 @@ pub(super) fn chat_sampling_params(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn unary_chat(
+pub(in crate::api_server) async fn unary_chat(
     submitted: Vec<(usize, Rid, mpsc::Receiver<ResponseItem>)>,
     mut guard: AbortGuard,
     response_id: String,
@@ -1332,7 +1334,7 @@ pub(super) async fn unary_chat(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn chat_event_stream(
+pub(in crate::api_server) fn chat_event_stream(
     submitted: Vec<(usize, Rid, mpsc::Receiver<ResponseItem>)>,
     mut guard: AbortGuard,
     response_id: String,
@@ -1697,7 +1699,10 @@ pub(super) fn chat_logprobs(extras: Option<&ChunkExtras>) -> ChatChoiceLogprobs 
 /// `qwen3-thinking` R1 fallback would swallow a tool envelope that arrives
 /// without a reasoning close). Closed, off, and plain prompts keep `qwen3`;
 /// every other parser name, and no parser, pass through untouched.
-pub(super) fn reasoning_parser_for_prompt(name: Option<&str>, prompt: &str) -> Option<String> {
+pub(in crate::api_server) fn reasoning_parser_for_prompt(
+    name: Option<&str>,
+    prompt: &str,
+) -> Option<String> {
     match name {
         Some("qwen3") if prompt.trim_end().ends_with("\x3cthink\x3e") => {
             // Internal selector (see `reasoning::QWEN3_PROMPT_OPENED`): the
@@ -2076,6 +2081,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            tokenizer: None,
             response_activity: Default::default(),
         });
         let body = serde_json::json!({
@@ -2153,6 +2159,7 @@ mod tests {
             response_buf: 8,
             server_args: server_args(),
             chat_formatter: Some(vision_formatter()),
+            tokenizer: None,
             response_activity: Default::default(),
         });
         let response = post_json(
@@ -2189,6 +2196,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            tokenizer: None,
             response_activity: Default::default(),
         });
         let task = tokio::spawn(post_json(
@@ -2251,6 +2259,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            tokenizer: None,
             response_activity: Default::default(),
         });
         let images: Vec<serde_json::Value> = (0..=MAX_ITEMS_PER_REQUEST)

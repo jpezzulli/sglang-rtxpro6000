@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use axum::Router;
 
+use super::anthropic;
 use super::disaggregation::bootstrap as pd_bootstrap;
 use super::{common, log, native_api, openai};
 use crate::message::config::ServerArgs;
 use crate::tokenizer_manager::from_scheduler::ActivityCounter;
+use crate::tokenizer_manager::tokenizer::TextTokenizer;
 use crate::tokenizer_manager::wiring::Senders;
 
 /// Shared handler state: submission handles, immutable server configuration,
@@ -24,6 +26,11 @@ pub(super) struct AppState {
     pub(super) response_buf: usize,
     pub(super) server_args: Arc<ServerArgs>,
     pub(super) chat_formatter: Option<openai::ChatFormatter>,
+    /// The tokenizer pool's own instance, shared (not a second one): the only
+    /// route that needs to encode without generating is
+    /// `/v1/messages/count_tokens`. `None` under `skip_tokenizer_init`, where
+    /// chat — and with it every route behind it — is already disabled.
+    pub(super) tokenizer: Option<Arc<dyn TextTokenizer>>,
     /// Response heartbeat (bumped per drained ring frame).
     pub(super) response_activity: ActivityCounter,
 }
@@ -33,6 +40,9 @@ pub async fn serve(
     senders: Senders,
     response_buf: usize,
     server_args: Arc<ServerArgs>,
+    // The one loaded tokenizer, shared with the tokenizer pool and the detok
+    // shards rather than reloaded here.
+    tokenizer: Option<Arc<dyn TextTokenizer>>,
     response_activity: ActivityCounter,
     // The runtime's shutdown signal, shared with every worker stage: it fires
     // (disconnects) when `Runtime::request_shutdown` drops the sender, at
@@ -46,13 +56,15 @@ pub async fn serve(
         response_buf,
         server_args: server_args.clone(),
         chat_formatter,
+        tokenizer,
         response_activity,
     });
     // Each endpoint module registers its own routes and merges here.
     let router = Router::new()
         .merge(common::routes())
         .merge(native_api::routes())
-        .merge(openai::routes());
+        .merge(openai::routes())
+        .merge(anthropic::routes());
 
     // TODO(auth): no API-key boundary yet. Python gates every route (except
     // /health*, /metrics*, OPTIONS) via `add_api_key_middleware`; until ported,

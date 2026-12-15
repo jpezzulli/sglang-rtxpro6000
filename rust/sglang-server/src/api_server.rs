@@ -3,6 +3,7 @@
 //! `/generate` submits a `Request` then awaits one `Done` (unary) or relays SSE
 //! frames (`data: {json}` … `[DONE]`), byte-compatible with Python
 //! `http_server.generate_request`; `/server_info` reuses it for one control result.
+mod anthropic;
 pub mod app;
 mod common;
 mod disaggregation;

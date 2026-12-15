@@ -18,6 +18,13 @@ mod template;
 mod tools;
 
 pub(super) use template::ChatFormatter;
+// The Anthropic route composes the chat path through these; they stay private
+// to `api_server`, and `chat`/`tools` themselves stay module-private.
+pub(super) use chat::{
+    SamplingDefaults, chat_event_stream, chat_sampling, chat_tools,
+    prepare_chat_request_with_kwargs, reasoning_parser_for_prompt, unary_chat,
+};
+pub(super) use tools::dynamo_tool_choice;
 
 use super::app::AppState;
 use super::frame::OutputAccumulator;
@@ -84,7 +91,7 @@ fn unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-fn unix_seconds_u32() -> u32 {
+pub(super) fn unix_seconds_u32() -> u32 {
     u32::try_from(unix_seconds()).unwrap_or(u32::MAX)
 }
 
@@ -160,7 +167,7 @@ async fn collect_output(
     Ok(output)
 }
 
-async fn submit_generation(
+pub(super) async fn submit_generation(
     state: &AppState,
     request: GenerateRequest,
     stream: bool,
@@ -217,4 +224,4 @@ fn contains_media(value: &serde_json::Value) -> bool {
 }
 
 #[cfg(test)]
-mod test_utils;
+pub(crate) mod test_utils;

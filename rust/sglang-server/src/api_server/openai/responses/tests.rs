@@ -74,6 +74,7 @@ fn app(senders: Senders, parser: Option<&str>) -> Router<()> {
             ..Default::default()
         }),
         chat_formatter: Some(chatml_formatter()),
+        tokenizer: None,
         response_activity: Default::default(),
     });
     routes().with_state(state)
@@ -702,6 +703,7 @@ fn tool_turn_app(senders: Senders, parser: Option<&str>) -> Router<()> {
             ..Default::default()
         }),
         chat_formatter: Some(formatter),
+        tokenizer: None,
         response_activity: Default::default(),
     });
     routes().with_state(state)
