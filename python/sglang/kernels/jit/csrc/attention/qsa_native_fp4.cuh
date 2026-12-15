@@ -336,12 +336,21 @@ __global__ void attend(
   float mU = -1.0e30f, mL = -1.0e30f, lU = 0.f, lL = 0.f;
   const int mi = lane >> 3, r_ld = lane & 7;
   const __half* vbase = vb + ((mi & 1) * 8 + r_ld) * kVBStrideFP16 + (mi >> 1) * 8;
-  for (int col = sp * BN; col < width; col += splits * BN) {
+  // Quasar's resolve_tile lookahead, specialized for one warp. Keep one
+  // slot per lane instead of allocating a second shared K/V buffer.
+  const int step = splits * BN;
+  auto resolve_slot = [&](int col) {
     const int pos = col + lane < width ? idx[int64_t(row) * width + col + lane] : -1;
-    const int slot = pos >= 0 && pos < length ? mapping[int64_t(req[b]) * stride + pos] : -1;
+    return pos >= 0 && pos < length ? mapping[int64_t(req[b]) * stride + pos] : -1;
+  };
+  int slot = resolve_slot(sp * BN);
+  for (int col = sp * BN; col < width; col += step) {
     const bool ok = unsigned(slot) < unsigned(slots);
     const uint32_t valid = __ballot_sync(0xffffffffu, ok);
-    if (!valid) continue;
+    if (!valid) {
+      slot = resolve_slot(col + step);
+      continue;
+    }
     const int64_t src = int64_t(ok ? slot : 0) * kHKV + kvh;
     stage(raw_k + lane * kKVRow + 128, ks + src * 16, ok);
     stage(raw_v + lane * kKVRow + 128, vs + src * 16, ok);
@@ -354,6 +363,7 @@ __global__ void attend(
       if (i == 12) cp_async_commit();
     }
     cp_async_commit();
+    slot = resolve_slot(col + step);
     cp_async_wait<0>();
     __syncwarp();
 
