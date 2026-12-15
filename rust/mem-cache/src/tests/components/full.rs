@@ -841,6 +841,7 @@ fn dec_lock_ref_replays_the_skip_set() {
     tc.component_state_mut(FULL).evictable_size = 2;
     let result = tc.inc_lock_ref(tc.arena.node(n3).id);
     let params = DecLockRefParams {
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: result.skip_lock_node_ids,
         ..Default::default()
     };
@@ -913,6 +914,7 @@ fn temp_lock_skips_the_evicted_anchor_and_mirrors_on_release() {
     assert_eq!(tc.arena.device_lock_ref(a, FULL), 2);
     // Releasing the temp lock mirrors its skip set: the anchor keeps its lock.
     let temp_params = DecLockRefParams {
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: temp_lock.skip_lock_node_ids,
         ..Default::default()
     };
@@ -925,6 +927,7 @@ fn temp_lock_skips_the_evicted_anchor_and_mirrors_on_release() {
     assert_eq!(tc.arena.device_lock_ref(y, FULL), 1);
     assert_eq!(tc.arena.device_lock_ref(a, FULL), 1);
     let second_params = DecLockRefParams {
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: second_lock.skip_lock_node_ids,
         ..Default::default()
     };
@@ -1118,6 +1121,15 @@ fn host_lock_anchor(tc: &mut UnifiedTreeCore<Vec<i64>>) -> NodeIdx_ {
     node
 }
 
+fn dec_params(lock: IncLockRefResult) -> DecLockRefParams {
+    DecLockRefParams {
+        swa_uuid_for_lock: lock.swa_uuid_for_lock,
+        swa_uuid_for_host_lock: lock.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: lock.full_uuid_for_host_lock,
+        skip_lock_node_ids: lock.skip_lock_node_ids,
+    }
+}
+
 #[test]
 fn inc_host_lock_ref_pins_the_backuped_anchor() {
     let mut tc = core();
@@ -1126,6 +1138,8 @@ fn inc_host_lock_ref_pins_the_backuped_anchor() {
     let result = tc.inc_host_lock_ref(tc.arena.node(node).id);
     assert_eq!(result.delta, None);
     assert!(result.skip_lock_node_ids.is_empty());
+    // The receipt carries the segment boundary the matching release needs.
+    assert!(result.full_uuid_for_host_lock.is_some());
     assert_eq!(tc.arena.host_lock_ref(node, FULL), 1);
     // The pinned anchor leaves the H-leaf set; the device tier is untouched.
     assert!(!tc.evictable_host_leaves.contains(node));
@@ -1213,8 +1227,8 @@ fn dec_host_lock_ref_unpins_and_restores_the_h_leaf_set() {
     let mut tc = core();
     let node = host_lock_anchor(&mut tc);
     tc.component_state_mut(FULL).evictable_size = 7;
-    tc.inc_host_lock_ref(tc.arena.node(node).id);
-    tc.dec_host_lock_ref(tc.arena.node(node).id, /* params = */ None);
+    let params = dec_params(tc.inc_host_lock_ref(tc.arena.node(node).id));
+    tc.dec_host_lock_ref(tc.arena.node(node).id, Some(&params));
     assert_eq!(tc.arena.host_lock_ref(node, FULL), 0);
     assert!(tc.evictable_host_leaves.contains(node));
     let state = tc.component_state(FULL);
@@ -1235,9 +1249,9 @@ fn dec_host_lock_ref_keeps_the_counter_when_the_host_value_is_gone() {
     // A host-evicted anchor keeps its pin count under write-through.
     let mut tc = core();
     let node = host_lock_anchor(&mut tc);
-    tc.inc_host_lock_ref(tc.arena.node(node).id);
+    let params = dec_params(tc.inc_host_lock_ref(tc.arena.node(node).id));
     let _ = tc.arena.take_host_value(node, FULL);
-    tc.dec_host_lock_ref(tc.arena.node(node).id, /* params = */ None);
+    tc.dec_host_lock_ref(tc.arena.node(node).id, Some(&params));
     assert_eq!(tc.arena.host_lock_ref(node, FULL), 1);
 }
 
@@ -1245,8 +1259,8 @@ fn dec_host_lock_ref_keeps_the_counter_when_the_host_value_is_gone() {
 fn host_lock_round_trip_under_write_back_is_a_pure_counter() {
     let mut tc = write_back_core();
     let (_n1, n2) = lock_chain(&mut tc);
-    tc.inc_host_lock_ref(tc.arena.node(n2).id);
-    tc.dec_host_lock_ref(tc.arena.node(n2).id, /* params = */ None);
+    let params = dec_params(tc.inc_host_lock_ref(tc.arena.node(n2).id));
+    tc.dec_host_lock_ref(tc.arena.node(n2).id, Some(&params));
     assert_eq!(tc.arena.host_lock_ref(n2, FULL), 0);
     let state = tc.component_state(FULL);
     assert_eq!(state.evictable_size, 5);
@@ -1270,9 +1284,9 @@ fn acquire_host_arm_updates_the_h_leaf_set_without_the_dispatcher() {
 fn release_host_arm_updates_the_h_leaf_set_without_the_dispatcher() {
     let mut tc = core();
     let node = host_lock_anchor(&mut tc);
-    tc.inc_host_lock_ref(tc.arena.node(node).id);
+    let params = dec_params(tc.inc_host_lock_ref(tc.arena.node(node).id));
     FullComponent.release_component_lock(
-        &mut tc, node, /* params = */ None, /* lock_host = */ true,
+        &mut tc, node, Some(&params), /* lock_host = */ true,
     );
     assert!(tc.evictable_host_leaves.contains(node));
 }
@@ -1281,12 +1295,12 @@ fn release_host_arm_updates_the_h_leaf_set_without_the_dispatcher() {
 fn nested_host_locks_release_pairwise() {
     let mut tc = core();
     let node = host_lock_anchor(&mut tc);
-    tc.inc_host_lock_ref(tc.arena.node(node).id);
-    tc.inc_host_lock_ref(tc.arena.node(node).id);
-    tc.dec_host_lock_ref(tc.arena.node(node).id, /* params = */ None);
+    let first_params = dec_params(tc.inc_host_lock_ref(tc.arena.node(node).id));
+    let second_params = dec_params(tc.inc_host_lock_ref(tc.arena.node(node).id));
+    tc.dec_host_lock_ref(tc.arena.node(node).id, Some(&second_params));
     assert_eq!(tc.arena.host_lock_ref(node, FULL), 1);
     assert!(!tc.evictable_host_leaves.contains(node));
-    tc.dec_host_lock_ref(tc.arena.node(node).id, /* params = */ None);
+    tc.dec_host_lock_ref(tc.arena.node(node).id, Some(&first_params));
     assert_eq!(tc.arena.host_lock_ref(node, FULL), 0);
     assert!(tc.evictable_host_leaves.contains(node));
 }
@@ -2111,14 +2125,66 @@ fn redistribute_preserves_preexisting_parent_slot_value() {
 }
 
 #[test]
-fn redistribute_does_not_copy_host_lock_ref() {
+fn redistribute_copies_host_lock_ref_and_moves_the_boundary() {
     let mut tc = core();
     let (parent, child) = nodes(&mut tc);
     tc.arena
         .node_mut(child)
         .set_lock_ref_(ValueSlotIdx::host(FULL), 5);
+    tc.arena.node_mut(child).full_host_uuid = Some(41);
     FullComponent.redistribute_on_node_split(&mut tc, parent, child);
-    assert_eq!(tc.arena.host_lock_ref(parent, FULL), 0);
+    // The prefix fragment inherits the segment pin, and the boundary moves to
+    // it: the receipt still releases the whole segment exactly once.
+    assert_eq!(tc.arena.host_lock_ref(parent, FULL), 5);
+    assert_eq!(tc.arena.host_lock_ref(child, FULL), 5);
+    assert_eq!(tc.arena.node(parent).full_host_uuid, Some(41));
+    assert_eq!(tc.arena.node(child).full_host_uuid, None);
+}
+
+#[test]
+fn dec_host_lock_ref_without_a_receipt_releases_nothing() {
+    let mut tc = core();
+    let node = host_lock_anchor(&mut tc);
+    tc.inc_host_lock_ref(tc.arena.node(node).id);
+    tc.dec_host_lock_ref(tc.arena.node(node).id, /* params = */ None);
+    assert_eq!(
+        tc.arena.host_lock_ref(node, FULL),
+        1,
+        "a receipt-less release must not drop a pin another rank still holds"
+    );
+}
+
+#[test]
+fn host_lock_survives_a_split_and_releases_once_on_the_matching_receipt() {
+    let mut tc = core();
+    let node = host_lock_anchor(&mut tc);
+    let anchor = tc.arena.node(node).id;
+    let params = dec_params(tc.inc_host_lock_ref(anchor));
+    // A divergent insert over the anchored prefix splits it in two.
+    let key = tc.arena.node(node).key.clone();
+    let split_at = key.atom_len() / 2;
+    tc.split_node_(node, split_at);
+    // The host tier stays pinned across the split: the pin moved to the prefix.
+    assert_eq!(tc.arena.host_lock_ref(node, FULL), 1);
+    tc.dec_host_lock_ref(anchor, Some(&params));
+    assert_eq!(
+        tc.arena.host_lock_ref(node, FULL),
+        0,
+        "the fragment chain must unwind behind one receipt"
+    );
+    assert!(tc.evictable_host_leaves.contains(node));
+}
+
+#[test]
+fn write_back_root_host_lock_round_trips_without_a_parent_boundary() {
+    let mut tc = write_back_core();
+    let root = tc.arena.root();
+    let baseline = tc.arena.host_lock_ref(root, FULL);
+    let root_handle = tc.arena.node(root).id;
+    let params = dec_params(tc.inc_host_lock_ref(root_handle));
+    assert_eq!(tc.arena.host_lock_ref(root, FULL), baseline + 1);
+    tc.dec_host_lock_ref(root_handle, Some(&params));
+    assert_eq!(tc.arena.host_lock_ref(root, FULL), baseline);
 }
 
 #[test]

@@ -214,6 +214,133 @@ fn refresh_lru_match_end_touches_only_the_matched_node() {
 }
 
 #[test]
+fn refresh_lru_match_end_ranks_a_host_only_state_hot_too() {
+    // The match consumed the host copy as well, so it re-ranks on the host tier:
+    // without this the next host reclaim drops the state that was just reused.
+    let mut tc = mamba_core(/* page_size = */ 1);
+    let [a, b] = chain::<2>(&mut tc);
+    for (node, full_slot, mamba_slot) in [(a, 60, 70), (b, 61, 71)] {
+        set_full_host(&mut tc, node, full_slot);
+        set_mamba_host(&mut tc, node, mamba_slot);
+    }
+    let host_lru = tc.host_lru_list_mut(MAMBA);
+    host_lru.insert_mru(b);
+    host_lru.insert_mru(a);
+    assert_eq!(lru_order(tc.host_lru_list(MAMBA)), vec![a, b]);
+    mamba_component().refresh_lru(&mut tc, LRURefreshPhase::MatchEnd, b);
+    assert_eq!(lru_order(tc.host_lru_list(MAMBA)), vec![b, a]);
+}
+
+#[test]
+fn host_eviction_after_a_match_hit_spares_the_hit_node() {
+    let mut tc = mamba_core(/* page_size = */ 1);
+    tc.set_hicache_enabled();
+    // Two unrelated host leaves, so neither is a redundant linear checkpoint
+    // and only LRU rank decides the victim.
+    let root = tc.arena.root();
+    let mut nodes = Vec::new();
+    for (key, full_slot, mamba_slot) in [(vec![1], 60, 70), (vec![2], 61, 71)] {
+        let node = tc
+            .arena
+            .alloc_child(root, key, /* priority = */ 0, /* extra_key = */ None)
+            .unwrap();
+        set_full_host(&mut tc, node, full_slot);
+        set_mamba_host(&mut tc, node, mamba_slot);
+        tc.update_evictable_leaf_sets_(node);
+        nodes.push(node);
+    }
+    let [a, b] = [nodes[0], nodes[1]];
+    let b_handle = tc.arena.node(b).id;
+    let host_lru = tc.host_lru_list_mut(MAMBA);
+    host_lru.insert_mru(a);
+    host_lru.insert_mru(b);
+    // a was the colder host leaf until the match consumed it.
+    mamba_component().refresh_lru(&mut tc, LRURefreshPhase::MatchEnd, a);
+    let mut tracker = HashMap::from([(MAMBA, 0)]);
+    let mut device_frees = HashMap::new();
+    let mut host_frees = HashMap::new();
+    mamba_component().drive_host_eviction(
+        &mut tc,
+        /* num_tokens = */ 1,
+        &mut tracker,
+        &mut device_frees,
+        &mut host_frees,
+    );
+    // The cold host leaf is taken atomically, node and all; the state the match
+    // just consumed survives on the host tier.
+    assert!(tc.arena.try_resolve(b_handle).is_none(), "the cold state goes");
+    assert!(tc.arena.node(a).has_host_value(MAMBA), "the reused state stays");
+    assert_eq!(tracker[&MAMBA], 1);
+}
+
+#[test]
+fn host_eviction_prefers_a_redundant_linear_checkpoint_over_an_older_leaf() {
+    // b's state is redundant: its only child c already carries a complete
+    // component-consensus boundary, so b goes before the older unrelated leaf.
+    let mut tc = mamba_core(/* page_size = */ 1);
+    tc.set_hicache_enabled();
+    let [a, b, c] = chain::<3>(&mut tc);
+    for (node, full_slot, mamba_slot) in [(a, 60, 70), (b, 61, 71), (c, 62, 72)] {
+        set_full_host(&mut tc, node, full_slot);
+        set_mamba_host(&mut tc, node, mamba_slot);
+    }
+    let root = tc.arena.root();
+    let leaf = tc
+        .arena
+        .alloc_child(root, /* key = */ vec![9], /* priority = */ 0, /* extra_key = */ None)
+        .unwrap();
+    set_full_host(&mut tc, leaf, 63);
+    set_mamba_host(&mut tc, leaf, 73);
+    let host_lru = tc.host_lru_list_mut(MAMBA);
+    host_lru.insert_mru(leaf);
+    host_lru.insert_mru(b);
+    let mut tracker = HashMap::from([(MAMBA, 0)]);
+    let mut device_frees = HashMap::new();
+    let mut host_frees = HashMap::new();
+    mamba_component().drive_host_eviction(
+        &mut tc,
+        /* num_tokens = */ 1,
+        &mut tracker,
+        &mut device_frees,
+        &mut host_frees,
+    );
+    assert!(!tc.arena.node(b).has_host_value(MAMBA), "the redundant checkpoint goes");
+    assert!(
+        tc.arena.node(leaf).has_host_value(MAMBA),
+        "the older unrelated leaf is spared, as this tree's component selects"
+    );
+    assert!(tc.arena.node(c).has_host_value(MAMBA), "the restore unit stays");
+    assert_eq!(tracker[&MAMBA], 1);
+}
+
+#[test]
+fn host_eviction_skips_a_load_back_pinned_state() {
+    let mut tc = mamba_core(/* page_size = */ 1);
+    let [a, b] = chain::<2>(&mut tc);
+    for (node, full_slot, mamba_slot) in [(a, 60, 70), (b, 61, 71)] {
+        set_full_host(&mut tc, node, full_slot);
+        set_mamba_host(&mut tc, node, mamba_slot);
+    }
+    let host_lru = tc.host_lru_list_mut(MAMBA);
+    host_lru.insert_mru(b);
+    host_lru.insert_mru(a);
+    let anchor = tc.arena.node(a).id;
+    tc.arena.node_mut(a).load_back_pending_id = Some(anchor);
+    let mut tracker = HashMap::from([(MAMBA, 0)]);
+    let mut device_frees = HashMap::new();
+    let mut host_frees = HashMap::new();
+    mamba_component().drive_host_eviction(
+        &mut tc,
+        /* num_tokens = */ 1,
+        &mut tracker,
+        &mut device_frees,
+        &mut host_frees,
+    );
+    assert!(tc.arena.node(a).has_host_value(MAMBA), "in-flight DMA is not cut");
+    assert!(!tc.arena.node(b).has_host_value(MAMBA));
+}
+
+#[test]
 fn refresh_lru_insert_end_is_a_noop() {
     let mut tc = mamba_core(/* page_size = */ 1);
     let [a, b] = chain::<2>(&mut tc);
@@ -329,6 +456,7 @@ fn skip_aware_lock_records_only_the_mamba_target() {
         leaf_handle,
         Some(&DecLockRefParams {
             swa_uuid_for_lock: result.swa_uuid_for_lock,
+            full_uuid_for_host_lock: None,
             skip_lock_node_ids: result.skip_lock_node_ids,
             ..Default::default()
         }),
@@ -363,6 +491,7 @@ fn swa_only_release_honors_a_skipped_mamba_target() {
 
     let skipped_params = DecLockRefParams {
         swa_uuid_for_lock: skipped.swa_uuid_for_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: skipped.skip_lock_node_ids,
         ..Default::default()
     };
@@ -373,6 +502,7 @@ fn swa_only_release_honors_a_skipped_mamba_target() {
     );
     let owner_params = DecLockRefParams {
         swa_uuid_for_lock: owner.swa_uuid_for_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: owner.skip_lock_node_ids,
         ..Default::default()
     };
@@ -399,6 +529,7 @@ fn tombstone_lock_is_recorded_and_replayed_at_release() {
     assert_eq!(tc.arena.node(a).device_lock_ref(MAMBA), 0);
     // The replayed skip set keeps the release from touching the node.
     let params = DecLockRefParams {
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: result.skip_lock_node_ids.clone(),
         ..DecLockRefParams::default()
     };
@@ -1770,6 +1901,7 @@ fn skip_set_release_after_a_restore_and_relock_keeps_the_new_lock() {
     assert_eq!(tc.evictable_size_(MAMBA), 0);
     assert_eq!(tc.protected_size_(MAMBA), 1);
     let params = DecLockRefParams {
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: first.skip_lock_node_ids.clone(),
         ..DecLockRefParams::default()
     };

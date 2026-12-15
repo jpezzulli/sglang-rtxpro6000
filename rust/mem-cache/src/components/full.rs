@@ -85,6 +85,12 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         let (new_parent, child) = tree_core.arena.node_pair_mut(new_parent_id, child_id);
         let split_len = new_parent.key.atom_len() as i64;
         new_parent.copy_device_lock_ref(FULL, child);
+        // A Full host lock is a segment, not a single node: a zero-copy storage
+        // SET may still be reading the host blocks this split hands to the prefix
+        // fragment, so the fragment inherits the lock count and the segment
+        // boundary — the older edge of the segment — moves with it.
+        new_parent.set_lock_ref_(FullComponent::HOST, child.host_lock_ref(FULL));
+        new_parent.full_host_uuid = child.full_host_uuid.take();
         if child.has_device_value(FULL) {
             Node::redistribute_child_device_value(new_parent, child, FULL, split_len);
         }
@@ -280,12 +286,15 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
         // Only the last host node needs to be protected.
         if lock_host {
-            let node = tree_core.arena.node_mut(node_id);
             // write_back mode: the anchor may be device-only (no host_value); pin it anyway.
-            if !node.has_host_value(FULL) && !tree_core.is_write_back {
+            if !tree_core.arena.node(node_id).has_host_value(FULL) && !tree_core.is_write_back {
                 return result;
             }
-            node.inc_host_lock_ref(FULL);
+            // The receipt carries the segment boundary so the release stops at
+            // the outermost fragment, wherever splits have since moved it.
+            let boundary_uuid = self.get_or_fill_uuid(tree_core, node_id, /* host = */ true);
+            result.full_uuid_for_host_lock = Some(boundary_uuid);
+            tree_core.arena.node_mut(node_id).inc_host_lock_ref(FULL);
             tree_core.update_evictable_leaf_sets_(node_id);
             return result;
         }
@@ -346,16 +355,38 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         let ct = FULL;
 
         if lock_host {
-            let node = tree_core.arena.node_mut(node_id);
-            if node.host_lock_ref(FULL) == 0 {
+            // None means this receipt never acquired the Full host lock.
+            let Some(boundary_uuid) = params.and_then(|p| p.full_uuid_for_host_lock) else {
                 return;
+            };
+            // Walk the fragment chain a split created after the lock was taken;
+            // every fragment carries a copy of the lock, and the boundary sits
+            // on the outermost (prefix) fragment.
+            let mut cur = node_id;
+            loop {
+                let node = tree_core.arena.node(cur);
+                // Mirror of `acquire`. write_back uses a pure counter.
+                if !node.has_host_value(FULL) && !tree_core.is_write_back {
+                    return;
+                }
+                if node.host_lock_ref(FULL) == 0 {
+                    return;
+                }
+                let at_boundary = node.full_host_uuid == Some(boundary_uuid);
+                let next = (!at_boundary).then(|| {
+                    node.try_parent().unwrap_or_else(|| {
+                        panic!(
+                            "Full host lock boundary {boundary_uuid} is not an                              ancestor of the receipt anchor"
+                        )
+                    })
+                });
+                tree_core.arena.node_mut(cur).dec_host_lock_ref(FULL);
+                tree_core.update_evictable_leaf_sets_(cur);
+                let Some(parent) = next else {
+                    break;
+                };
+                cur = parent;
             }
-            // Mirror of `acquire`. write_back uses a pure counter.
-            if !node.has_host_value(FULL) && !tree_core.is_write_back {
-                return;
-            }
-            node.dec_host_lock_ref(FULL);
-            tree_core.update_evictable_leaf_sets_(node_id);
             return;
         }
 

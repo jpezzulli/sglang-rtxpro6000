@@ -156,6 +156,16 @@ class UnifiedTreeCoreInterface(ABC):
         """
         ...
 
+    def write_through_pending_id(self, node_id: NodeId) -> Optional[NodeId]:
+        """The node's in-flight write-through ack id, or None when nothing is
+        pending -- the Controller's backup dedupe read.
+
+        Backend-neutral surface: a TreeCore whose nodes are internal (e.g. the
+        Rust core) overrides this instead of handing out node objects, so the
+        default keeps the Python core's behavior exactly.
+        """
+        return self.node_by_id(node_id).write_through_pending_id
+
     @abstractmethod
     def is_backuped(self, node_id: NodeId) -> bool:
         """Whether the node's KV is already backed up to host."""

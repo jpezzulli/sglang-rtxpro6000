@@ -1325,7 +1325,7 @@ class UnifiedRadixCache(BasePrefixCache):
         written = 0
         for node_id in action.node_ids:
             if not write_back and (
-                self.tree_core.node_by_id(node_id).write_through_pending_id is not None
+                self.tree_core.write_through_pending_id(node_id) is not None
             ):
                 # A backup for this node is already in flight (overlapping
                 # chain actions reach it again); its ack publishes the host

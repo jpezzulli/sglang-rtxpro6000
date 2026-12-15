@@ -79,6 +79,99 @@ impl MambaComponent {
     }
 }
 
+impl MambaComponent {
+    /// Pick this round's mamba host-eviction victim, mirroring this tree's
+    /// `MambaComponent._select_host_eviction_candidate`: walk the host LRU from
+    /// the cold end and prefer the oldest *redundant* linear checkpoint over the
+    /// oldest plain entry. A later complete component-consensus boundary already
+    /// carries the recurrent state needed to resume the longer prefix, so its
+    /// intermediate checkpoints are not part of the restore unit; branch points
+    /// are never redundant, since their state may be the only reusable boundary
+    /// for another branch. Nodes whose host slices an in-flight load-back DMA is
+    /// reading are not candidates at all. Session LRU partitions are out of
+    /// scope: the Rust TreeCore refuses --enable-session-radix-cache.
+    pub(crate) fn select_host_eviction_candidate<K: ChildKeyType>(
+        tree_core: &UnifiedTreeCore<K>,
+    ) -> Option<NodeIdx_> {
+        let host_lru = tree_core.host_lru_list(MAMBA);
+        let mut fallback = None;
+        let mut cursor = host_lru.get_lru_no_lock(&tree_core.arena);
+        while let Some(node_id) = cursor {
+            if !host_lru.in_list(Some(node_id)) {
+                break;
+            }
+            let next = host_lru.get_prev_no_lock(node_id, &tree_core.arena);
+            // A load-back pin means an in-flight DMA reads this node's host slices.
+            if !tree_core.arena.node(node_id).is_load_back_pending() {
+                if fallback.is_none() {
+                    fallback = Some(node_id);
+                }
+                if Self::has_later_complete_boundary(tree_core, node_id) {
+                    return Some(node_id);
+                }
+            }
+            cursor = next;
+        }
+        fallback
+    }
+
+    /// Whether a single-child continuation of `node_id` offers a later reusable
+    /// boundary, making `node_id`'s own state redundant.
+    fn has_later_complete_boundary<K: ChildKeyType>(
+        tree_core: &UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+    ) -> bool {
+        let root = tree_core.arena.root();
+        let mut validators: Vec<_> = tree_core
+            .component_drivers()
+            .iter()
+            .map(|component| component.create_match_validator(tree_core, /* device_only = */ false))
+            .collect();
+
+        // Stateful validators (notably SWA's window) must first observe the same
+        // root-to-node history a match walk would have fed them.
+        let mut ancestors = Vec::new();
+        let mut cursor = node_id;
+        while cursor != root {
+            ancestors.push(cursor);
+            let Some(parent) = tree_core.arena.node(cursor).try_parent() else {
+                break;
+            };
+            cursor = parent;
+        }
+        for ancestor in ancestors.iter().rev() {
+            let node = tree_core.arena.node(*ancestor);
+            if node.evicted() && !node.backuped() {
+                return false;
+            }
+            for validator in validators.iter_mut() {
+                validator(tree_core, *ancestor);
+            }
+        }
+
+        let mut cursor = node_id;
+        loop {
+            let node = tree_core.arena.node(cursor);
+            if node.children.len() != 1 {
+                return false;
+            }
+            let child = *node.children.values().next().expect("one child");
+            let child_node = tree_core.arena.node(child);
+            // Match traversal cannot cross a Full-KV hole, regardless of aux state.
+            if child_node.evicted() && !child_node.backuped() {
+                return false;
+            }
+            if validators
+                .iter_mut()
+                .all(|validator| validator(tree_core, child))
+            {
+                return true;
+            }
+            cursor = child;
+        }
+    }
+}
+
 impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     fn component_type(&self) -> ComponentType {
         MAMBA
@@ -103,6 +196,15 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             LRURefreshPhase::MatchEnd => {
                 if tree_core.arena.has_device_value(node_id, MAMBA) {
                     tree_core.device_lru_list_mut(MAMBA).reset_node_mru(node_id);
+                }
+                // The match consumed this node's host state too, so it goes back
+                // to the host LRU's hot end: without it the next reclaim drops
+                // the state that was just reused. Only refresh a node that is
+                // actually in the list — a device-resident state is not in it.
+                if tree_core.arena.has_host_value(node_id, MAMBA)
+                    && tree_core.host_lru_list(MAMBA).in_list(Some(node_id))
+                {
+                    tree_core.host_lru_list_mut(MAMBA).reset_node_mru(node_id);
                 }
             }
             LRURefreshPhase::InsertEnd => {}
@@ -694,27 +796,15 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
     ) {
         let ct = MAMBA;
-        let mut x = tree_core
-            .host_lru_list(MAMBA)
-            .get_lru_no_lock(&tree_core.arena);
         loop {
             if tracker[&ct] >= num_tokens {
                 break;
             }
-            let Some(cur) = x else {
+            // Re-selected every round, as this tree's component does: the
+            // redundant-checkpoint preference depends on what is still listed.
+            let Some(cur) = Self::select_host_eviction_candidate(tree_core) else {
                 break;
             };
-            if !tree_core.host_lru_list(MAMBA).in_list(Some(cur)) {
-                break;
-            }
-            let x_next = tree_core
-                .host_lru_list(MAMBA)
-                .get_prev_no_lock(cur, &tree_core.arena);
-            // A load-back pin means an in-flight DMA reads this node's host slices.
-            if tree_core.arena.node(cur).is_load_back_pending() {
-                x = x_next;
-                continue;
-            }
             if tree_core.evictable_host_leaves.contains(cur) {
                 // Host leaf: atomic eviction (all components host + delete)
                 tree_core.evict_host_leaf_(cur, tracker, device_frees, host_frees);
@@ -741,7 +831,6 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                     EvictLayer::Host,
                 );
             }
-            x = x_next;
         }
     }
 }

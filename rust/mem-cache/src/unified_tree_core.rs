@@ -40,6 +40,10 @@ pub struct IncLockRefResult {
     pub swa_uuid_for_lock: Option<i64>,
     /// SWA lock-window uuid minted/reused by the host lock walk.
     pub swa_uuid_for_host_lock: Option<i64>,
+    /// Full host-lock segment boundary minted/reused by the host lock, from
+    /// Penny 3.2.2's `full_uuid_for_host_lock` receipt. The matching release
+    /// needs it: a Full host lock is a segment, and a split moves its boundary.
+    pub full_uuid_for_host_lock: Option<i64>,
     /// Per-component nodes that were tombstones at acquire time; replayed at
     /// release so the unlock skips them.
     pub skip_lock_node_ids: HashMap<ComponentType, HashSet<NodeId>>,
@@ -52,6 +56,9 @@ pub struct DecLockRefParams {
     pub swa_uuid_for_lock: Option<i64>,
     /// SWA lock-window uuid the host unlock stops at, from the matching acquire.
     pub swa_uuid_for_host_lock: Option<i64>,
+    /// Full host-lock boundary the unlock stops at, from the matching acquire.
+    /// None means this receipt never pinned the Full host tier.
+    pub full_uuid_for_host_lock: Option<i64>,
     /// Per-component nodes the unlock walk skips (from the matching acquire).
     pub skip_lock_node_ids: HashMap<ComponentType, HashSet<NodeId>>,
 }
@@ -310,6 +317,8 @@ pub enum PoolName {
     Mamba,
     Swa,
     Indexer,
+    /// Penny's QSA compressed-KV sidecar pool (python `qsa_compressed`).
+    QsaCompressed,
     DeepseekV4C4,
     DeepseekV4C4Indexer,
     DeepseekV4C128,
@@ -559,6 +568,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// The component's host-tier LRU list.
+    /// The registered component drivers in registration order, for a driver
+    /// that must replay a match against every component (mamba's redundant
+    /// interior-checkpoint classification).
+    pub(crate) fn component_drivers(&self) -> &[Arc<dyn TreeComponent<K> + Send + Sync>] {
+        &self.components
+    }
+
     pub(crate) fn host_lru_list(&self, component_type: ComponentType) -> &UnifiedLRUList {
         self.lru_list_(ValueSlotIdx::host(component_type))
     }
@@ -785,6 +801,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Mint the next SWA lock-window uuid.
     pub(crate) fn next_swa_uuid_(&mut self) -> i64 {
+        self.next_component_uuid_()
+    }
+
+    /// Mint the next component lock uuid. Every component draws its lock-segment
+    /// boundaries from this one counter, so no two components can share a uuid.
+    pub(crate) fn next_component_uuid_(&mut self) -> i64 {
         self.swa_uuid_counter += 1;
         self.swa_uuid_counter
     }
@@ -1264,11 +1286,23 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Increment hit count; check whether a write backup should be fired.
     pub fn inc_hit_count_and_check_(&mut self, node_id: NodeIdx_, chunked: bool) -> bool {
         let node = self.arena.node_mut(node_id);
-        if node.evicted() || chunked {
+        if node.evicted() {
             return false;
         }
         if self.is_write_back {
             return false;
+        }
+        if chunked {
+            // A chunked request must not count its own in-flight prefix as a hit.
+            // Under write_through (threshold 1) that self-hit was the only thing
+            // between a fresh prefix and eviction, so schedule its backup
+            // directly. Under write_through_selective (threshold > 1) a node
+            // still has to earn persistence from real repeat hits, so a chunked
+            // insert fires nothing and stays out of hit accounting.
+            return self.enable_hicache
+                && self.write_through_threshold <= 1
+                && !node.backuped()
+                && node.write_through_pending_id.is_none();
         }
         node.hit_count += 1;
         self.enable_hicache && !node.backuped() && node.hit_count >= self.write_through_threshold
@@ -1604,6 +1638,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .as_mut()
             .expect("insert result exists during commit");
         result.prefix_len = state.total_prefix_length;
+        // total_len stays 0 on the stepped path, exactly as this tree's
+        // UnifiedTreeCore._insert_commit_step leaves it: only insert_host
+        // reports an aligned length, because that is the only result the
+        // Controller reads total_len off (the PREFETCH commit and its SWA
+        // window maths). Do not "fix" this to aligned_key_len.
         result.last_device_node_id = Some(self.arena.node(target_node_id).id);
         let params = InsertParams {
             key: &state.key,
@@ -3281,6 +3320,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     pub fn try_node_backuped(&self, node_id: NodeId) -> Result<bool, TreeCoreRuntimeError> {
         let node_id = self.try_resolve_node_handle_(node_id)?;
         Ok(self.arena.node(node_id).backuped())
+    }
+
+    /// A node's in-flight write-through backup id, or None when nothing is
+    /// pending. The python Controller reads this off `node_by_id` to skip a
+    /// node whose backup is already in flight, so it must stay answerable
+    /// without the test-only inspection feature.
+    pub fn try_write_through_pending_id(
+        &self,
+        node_id: NodeId,
+    ) -> Result<Option<usize>, TreeCoreRuntimeError> {
+        let node_id = self.try_resolve_node_handle_(node_id)?;
+        Ok(self.arena.node(node_id).write_through_pending_id)
     }
 
     /// Whether the node is a (default or named) root.
