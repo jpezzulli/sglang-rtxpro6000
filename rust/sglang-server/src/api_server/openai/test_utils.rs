@@ -21,8 +21,9 @@ use tower::util::ServiceExt;
 use super::{openai_error, routes};
 use crate::message::config::ServerArgs;
 use crate::message::ids::Rid;
-use crate::message::response::{ChunkEvent, ResponseItem};
-use crate::tokenizer_manager::wiring::Senders;
+use crate::message::request::{GenerateRequest, RequestKind};
+use crate::message::response::{ChunkEvent, ResponseItem, ResponseSink};
+use crate::tokenizer_manager::wiring::{AbortSource, Senders, TmEvent};
 
 pub(super) fn senders() -> Senders {
     Senders {
@@ -104,6 +105,64 @@ pub(super) fn app_state(senders: Senders) -> Arc<super::AppState> {
         server_args: server_args(),
         chat_formatter: None,
         response_activity: Default::default(),
+    })
+}
+
+/// The chatml built-in template, so a test clears the template gate and reaches
+/// the scheduler without a tokenizer on disk.
+pub(super) fn chatml_formatter() -> super::ChatFormatter {
+    let spec = super::template::builtin_template("chatml").unwrap();
+    super::ChatFormatter::Legacy(Box::new(super::template::LegacyFormatter { spec }))
+}
+
+/// A router-side mock of the scheduler pipeline: the [`Senders`] an
+/// [`AppState`] submits through, plus the two lanes a fake tokenizer manager
+/// reads — intake (with each request's response sink) and aborts.
+pub(super) struct MockScheduler {
+    pub(super) intake: flume::Receiver<TmEvent>,
+    pub(super) aborts: flume::Receiver<AbortSource>,
+}
+
+pub(super) fn mock_scheduler() -> (Senders, MockScheduler) {
+    let (tok_manager_tx, intake) = flume::unbounded();
+    let (abort_tx, aborts) = flume::unbounded();
+    (
+        Senders {
+            tok_manager_tx,
+            abort_tx,
+            tokenizer_tx: flume::unbounded().0,
+            detokenizer_tx: vec![],
+        },
+        MockScheduler { intake, aborts },
+    )
+}
+
+/// The next request the route handed to the scheduler, as the generate it must
+/// be: its rid, the sink to answer on, and the request as submitted.
+pub(super) async fn take_generate(mock: &MockScheduler) -> (Rid, ResponseSink, GenerateRequest) {
+    let TmEvent::Intake(request) = mock.intake.recv_async().await.unwrap() else {
+        unreachable!("intake carries only Intake events");
+    };
+    let RequestKind::Generate(generate) = request.kind else {
+        panic!("expected a generate request");
+    };
+    (request.rid, request.sink, *generate)
+}
+
+/// A terminal frame with an explicit finish reason (`{"type":"length"}`, …).
+pub(super) fn chunk_finishing(
+    rid: &str,
+    text: &str,
+    finish: Option<serde_json::Value>,
+) -> ResponseItem {
+    ResponseItem::Done(ChunkEvent {
+        rid: rid.into(),
+        text: text.into(),
+        token_ids: vec![1],
+        prompt_tokens: 5,
+        completion_tokens: 1,
+        finish_reason: finish.map(|finish| serde_json::from_value(finish).unwrap()),
+        ..Default::default()
     })
 }
 
@@ -274,10 +333,18 @@ async fn chat_handler_validates_before_submit() {
 }
 
 #[tokio::test]
-async fn basic_openai_router_excludes_responses_api() {
+async fn responses_api_shares_the_openai_router() {
+    // The route is mounted on the same router as chat, so it answers through
+    // the same pipeline — and with no chat template loaded it refuses on the
+    // template gate, exactly as `/v1/chat/completions` does (never 404).
     let app = routes().with_state(app_state(senders()));
     let response = post_json(app, "/v1/responses", json!({"input": "hi"})).await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let value = body_json(response).await;
+    assert_eq!(
+        value["error"]["message"],
+        "this model has no usable chat template"
+    );
 }
 
 /// A closed tm inbox with a *streaming* request must answer inside the

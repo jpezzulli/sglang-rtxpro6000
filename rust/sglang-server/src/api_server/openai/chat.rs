@@ -25,7 +25,7 @@ use dynamo_protocols::types::{
 };
 use futures::StreamExt;
 use sglang_mm::driver::MAX_ITEMS_PER_REQUEST;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::super::guard::AbortGuard;
 use super::completions::completion_usage;
@@ -159,16 +159,7 @@ async fn chat_completions(
     // the Dynamo request type has no such field, so it is always on when the
     // server was launched with `--reasoning-parser`.
     let reasoning_parser = state.server_args.reasoning_parser.clone();
-    let tools = request.tools.as_ref().map(|tools| {
-        tools
-            .iter()
-            .map(|tool| ToolDefinition {
-                name: tool.function.name.clone(),
-                parameters: tool.function.parameters.clone(),
-                strict: tool.function.strict,
-            })
-            .collect::<Vec<_>>()
-    });
+    let tools = chat_tools(&request);
     let tools_slice = tools.as_deref().unwrap_or_default();
 
     let (request, prompt) = match prepare_chat_request(&state, request).await {
@@ -268,6 +259,7 @@ async fn chat_completions(
             uses_tool_call_structural_tag,
             parallel_tool_calls,
             service_tier,
+            None,
         )
         .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
         Sse::new(event_stream).into_response()
@@ -439,6 +431,23 @@ pub(super) async fn prepare_chat_request(
     Ok((request, prompt))
 }
 
+/// The request's function tools as Dynamo definitions — the shape the
+/// tool-choice constraint, the unary parser and the streaming jail all take.
+/// Shared with `/v1/responses`, which reaches the same parser through the
+/// chat request it is translated into.
+pub(super) fn chat_tools(request: &CreateChatCompletionRequest) -> Option<Vec<ToolDefinition>> {
+    request.tools.as_ref().map(|tools| {
+        tools
+            .iter()
+            .map(|tool| ToolDefinition {
+                name: tool.function.name.clone(),
+                parameters: tool.function.parameters.clone(),
+                strict: tool.function.strict,
+            })
+            .collect::<Vec<_>>()
+    })
+}
+
 /// Full sampling resolution for an OpenAI request, mirroring the Python
 /// handler: endpoint defaults → tool-choice validation + constraint → clamp.
 /// The tool-choice checks run regardless of whether a parser is configured
@@ -515,6 +524,14 @@ impl SamplingDefaults {
         temperature: None,
         top_p: None,
         fallback_temperature: 1.0,
+        fallback_top_p: 1.0,
+    };
+    /// `protocol.py` responses `_DEFAULT_SAMPLING_PARAMS`: temperature 0.7,
+    /// top_p 1.0 — the terminal defaults `/v1/responses` falls back to.
+    pub(super) const RESPONSES: SamplingDefaults = SamplingDefaults {
+        temperature: None,
+        top_p: None,
+        fallback_temperature: 0.7,
         fallback_top_p: 1.0,
     };
     /// The resolved model defaults (empty in `--sampling-defaults openai`
@@ -683,6 +700,11 @@ pub(super) fn chat_event_stream(
     uses_tool_call_structural_tag: bool,
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
+    // Where to report the scheduler's own termination kind (`length`, `abort`,
+    // …) before it is mapped onto the OpenAI wire value, for a protocol with a
+    // status vocabulary of its own (`/v1/responses`). Chat passes `None` and its
+    // output is unchanged.
+    mut termination: Option<oneshot::Sender<String>>,
 ) -> impl futures::Stream<Item = String> {
     let count = submitted.len();
     let raw = async_stream::stream! {
@@ -745,6 +767,16 @@ pub(super) fn chat_event_stream(
                 ResponseItem::Frame(output) => output,
                 ResponseItem::Done(output) => {
                     guard.disarm(&rids[index]);
+                    if let Some(termination) = termination.take() {
+                        let _ = termination.send(
+                            output
+                                .finish_reason
+                                .as_ref()
+                                .and_then(|reason| reason.kind_name())
+                                .unwrap_or("stop")
+                                .to_owned(),
+                        );
+                    }
                     output
                 }
                 ResponseItem::Error(error) => {
@@ -1680,6 +1712,7 @@ mod tests {
             false,
             true,
             None,
+            None,
         );
         futures::pin_mut!(stream);
         let frames: Vec<String> = stream.collect().await;
@@ -1725,6 +1758,7 @@ mod tests {
             None,
             false,
             true,
+            None,
             None,
         );
         futures::pin_mut!(stream);

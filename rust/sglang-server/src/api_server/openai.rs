@@ -13,6 +13,7 @@ mod chat;
 mod completions;
 mod models;
 mod reasoning;
+mod responses;
 mod template;
 mod tools;
 
@@ -37,6 +38,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .merge(models::routes())
         .merge(completions::routes())
         .merge(chat::routes())
+        .merge(responses::routes())
 }
 
 /// Resolve the chat formatter, or `None` to disable the OpenAI chat-completions
