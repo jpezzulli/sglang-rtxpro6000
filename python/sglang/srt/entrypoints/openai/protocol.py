@@ -2163,6 +2163,9 @@ class MessageProcessingResult:
     tool_call_constraint: Optional[ToolCallConstraint] = None
     skip_special_tokens: bool = True
     require_reasoning: bool = False
+    # prompt_ids already equal what TokenizerManager would encode from `prompt`,
+    # so the adapters may hand the ids over instead of the rendered text.
+    prompt_ids_reusable: bool = False
 
 
 class ToolCallProcessingResult(NamedTuple):
