@@ -1138,49 +1138,67 @@ async fn a_prompt_cache_hit_splits_the_usage_only_when_the_operator_reports_it()
 /// stream rides on the first content frame gives `message_start` the prompt the
 /// scheduler measured (Python asks for the same snapshots, and the early event is
 /// what an Anthropic client reads for its input count), and the terminal frame
-/// gives `message_delta` the final counts. Output is not guessed at the open, and
-/// the sequence still ends once.
+/// gives `message_delta` the output count and nothing else — Python ships that
+/// frame with `include_input=False`, and a client that folded the repeated prompt
+/// across frames would bill it twice. Output is not guessed at the open, the hit
+/// splits only when the operator reports it, and the sequence still ends once.
 #[tokio::test]
 async fn a_streamed_turn_states_its_prompt_usage_at_message_start() {
-    let (senders, mock) = mock_scheduler();
-    let served = post(
-        routes().with_state(state_with(senders, None, None, None, true)),
-        turn(&[("stream", json!(true))]),
-    )
-    .await;
-    let (rid, sink, _) = take_generate(&mock).await;
-    // Two frames of one turn, each repeating the turn's cumulative counters, as
-    // every real output frame does.
-    sink.try_send(chunk_counted(rid.as_str(), "It is 3C", false, 2, 0))
-        .unwrap();
-    sink.try_send(chunk_counted(rid.as_str(), " in Paris.", true, 2, 0))
-        .unwrap();
+    for report in [false, true] {
+        let (senders, mock) = mock_scheduler();
+        let served = post(
+            routes().with_state(state_with(senders, None, None, None, report)),
+            turn(&[("stream", json!(true))]),
+        )
+        .await;
+        let (rid, sink, _) = take_generate(&mock).await;
+        // Two frames of one turn, each repeating the turn's cumulative counters, as
+        // every real output frame does.
+        sink.try_send(chunk_counted(rid.as_str(), "It is 3C", false, 2, 0))
+            .unwrap();
+        sink.try_send(chunk_counted(rid.as_str(), " in Paris.", true, 2, 0))
+            .unwrap();
 
-    let events = events(&read_all(served.await.unwrap()).await);
-    let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
-    assert_eq!(
-        kinds.first().copied(),
-        Some("message_start"),
-        "the sequence must open with message_start: {kinds:?}"
-    );
-    assert_eq!(kinds.last().copied(), Some("message_stop"), "{kinds:?}");
-    assert_eq!(
-        kinds.iter().filter(|kind| **kind == "message_stop").count(),
-        1,
-        "one stream is one terminal outcome: {kinds:?}"
-    );
-    let start = &events[0].1["message"]["usage"];
-    // Five prompt tokens, two of them a hit: three fresh, stated at the open.
-    assert_eq!(start["input_tokens"], 3, "{start}");
-    assert_eq!(start["cache_read_input_tokens"], 2, "{start}");
-    // The turn has not ended, so no output count is claimed for it yet.
-    assert_eq!(start["output_tokens"], 0, "{start}");
-    let index = kinds.iter().position(|kind| *kind == "message_delta").unwrap();
-    let delta = &events[index].1;
-    assert_eq!(delta["delta"]["stop_reason"], "end_turn", "{delta}");
-    assert_eq!(delta["usage"]["input_tokens"], 3, "{delta}");
-    // Two frames of one output token each, the chat stream's own accumulated count.
-    assert_eq!(delta["usage"]["output_tokens"], 2, "{delta}");
+        let events = events(&read_all(served.await.unwrap()).await);
+        let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(
+            kinds.first().copied(),
+            Some("message_start"),
+            "the sequence must open with message_start: {kinds:?}"
+        );
+        assert_eq!(kinds.last().copied(), Some("message_stop"), "{kinds:?}");
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == "message_stop").count(),
+            1,
+            "one stream is one terminal outcome: {kinds:?}"
+        );
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == "message_delta").count(),
+            1,
+            "one stream is one terminal usage frame: {kinds:?}"
+        );
+        let start = &events[0].1["message"]["usage"];
+        // Five prompt tokens, two of them a hit: three fresh once the operator
+        // reports the hit, and the whole prompt while the split stays unreported.
+        assert_eq!(start["input_tokens"], if report { 3 } else { 5 }, "{start}");
+        assert_eq!(
+            start["cache_read_input_tokens"].as_u64(),
+            report.then_some(2),
+            "{start}"
+        );
+        // The turn has not ended, so no output count is claimed for it yet.
+        assert_eq!(start["output_tokens"], 0, "{start}");
+        let index = kinds.iter().position(|kind| *kind == "message_delta").unwrap();
+        let delta = &events[index].1;
+        assert_eq!(delta["delta"]["stop_reason"], "end_turn", "{delta}");
+        // Two frames of one output token each, the chat stream's own accumulated
+        // count, and that count alone: the prompt was stated at the open.
+        assert_eq!(
+            delta["usage"],
+            json!({ "output_tokens": 2 }),
+            "{delta}: the terminal usage repeats no prompt field"
+        );
+    }
 }
 
 /// A call the chat route's own parser finds in the reply: one `tool_use` block,

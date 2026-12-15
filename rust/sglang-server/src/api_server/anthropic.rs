@@ -58,7 +58,8 @@
 //! Prompt usage is not one of them. This route asks the shared stream for
 //! `continuous_usage_stats` the way Python's adapter does, so the usage snapshot
 //! rides the first content frame and `message_start` states the prompt the
-//! scheduler measured; the counts are never invented, because a frame the
+//! scheduler measured while the terminal `message_delta` states only the output
+//! count, as Python ships it; the counts are never invented, because a frame the
 //! scheduler never measured carries no usage at all and answers as nothing said.
 //!
 //! # Count parity
@@ -1316,14 +1317,26 @@ fn thinking_block(thinking: &str) -> AnthropicResponseContentBlock {
     AnthropicResponseContentBlock::Other(json!({"type": "thinking", "thinking": thinking}))
 }
 
-/// One frame of the Anthropic stream: the event's `type` is its SSE event name.
+/// One frame of the Anthropic event stream: the event's `type` is its SSE event
+/// name. The one thing the typed shape cannot say is trimmed here, at the wire:
+/// Python's terminal `message_delta` usage carries the output count alone (its
+/// `_anthropic_usage_from_openai(usage, include_input=False)` plus
+/// `exclude_none`), because `message_start` already stated the prompt and a client
+/// folds usage across frames. The pinned `AnthropicUsage` requires `input_tokens`,
+/// so the JSON object is narrowed at this boundary rather than by the type or by
+/// a serializer change that would reach every other frame.
 fn sse_event(event: &AnthropicStreamEvent) -> Event {
-    let payload = serde_json::to_value(event).expect("an Anthropic event serializes");
+    let mut payload = serde_json::to_value(event).expect("an Anthropic event serializes");
     let name = payload
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("error")
         .to_owned();
+    if name == "message_delta" {
+        if let Some(usage) = payload.get_mut("usage").and_then(Value::as_object_mut) {
+            usage.retain(|key, _| key == "output_tokens");
+        }
+    }
     Event::default().event(name).data(payload.to_string())
 }
 
