@@ -277,6 +277,8 @@ class KVCacheConfigurator:
         if quant_name is None:
             return None
         if compressed_qsa and quant_name == "nvfp4":
+            if not self.server_args._validate_nvfp4_qsa(self.model_config.hf_config):
+                raise ValueError("Packed QSA KV requires a compressed QSA model")
             from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
                 QSANVFP4KVCacheMethod,
             )

@@ -6679,19 +6679,11 @@ class ServerArgs:
                     "--kv-cache-dtype=nvfp4 requires Blackwell SM100 or SM120. "
                     "Use --kv-cache-dtype=fp4_mx_block16 for the block-size-16 FP4 recipe."
                 )
-            from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
-
             if (
-                os.environ.get("SGLANG_QSA_NVFP4_KV") == "1"
-                and cfg.kv_cache_dtype == "nvfp4"
+                cfg.kv_cache_dtype == "nvfp4"
                 and not use_mla_backend
-                and attention_backend == "flashinfer"
-                and is_qwen_qsa(self.get_model_config().hf_config)
-                and self.get_model_config().hf_config.architectures[0]
-                == "Qwen4ExpForConditionalGeneration"
+                and self._validate_nvfp4_qsa(self.get_model_config().hf_config)
             ):
-                if cfg.hicache_storage_backend:
-                    raise ValueError("QSA NVFP4 supports RAM HiCache only")
                 # Local: QSA layers read NVFP4 through their own dequantizing
                 # gathers (qsa/nvfp4_kv.py); the MHA backend whitelist below
                 # does not describe that path.
@@ -9994,6 +9986,20 @@ class ServerArgs:
                 "constructor argument."
             )
         object.__setattr__(self, name, value)
+
+    def _validate_nvfp4_qsa(self, config):
+        from sglang.srt.layers.attention.qsa.config import validate_nvfp4_qsa
+        from sglang.srt.utils import is_sm120
+
+        cfg = resolving_view(self)
+        prefill, decode = self._resolved_attention_backends()
+        return validate_nvfp4_qsa(
+            config,
+            backend=decode if prefill == decode else None,
+            supported_gpu=is_sm100_supported() or is_sm120(),
+            storage=cfg.hicache_storage_backend,
+            draft=cfg.speculative_draft_kv_cache_dtype,
+        )
 
     def _resolved_attention_backends(self):
         """Mid-resolution (prefill, decode) backends: reads through the pass

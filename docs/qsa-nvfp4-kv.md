@@ -12,8 +12,10 @@ settings (do not pass duplicate flags):
 --hicache-io-backend kernel --hicache-mem-layout page_first
 ```
 
-Set `--hicache-size` in decimal GB. Omit the disk storage backend. Keep the
-linear attention flags and native MTP policy from the recipe. To return to FP8,
+Set `--hicache-size` in decimal GB. Disk storage is rejected both at launch
+and at runtime. Use FlashInfer for both prefill and decode. Leave the draft
+KV dtype unset so it inherits the target format. SM121 is not supported.
+Keep the linear attention flags and native MTP policy from the recipe. To return to FP8,
 unset the environment variable and restore `--kv-cache-dtype fp8_e4m3`.
 
 Each group of 16 values uses eight E2M1 bytes and one E4M3 scale byte.
