@@ -143,6 +143,12 @@ pub struct ServerArgs {
     /// the scheduler simply won't produce them, so the request would 200 with the
     /// field silently missing.
     pub enable_return_hidden_states: bool,
+    /// `--enable-cache-report`. Gates the cache hit in `usage`, exactly as Python's
+    /// `UsageProcessor._details_if_cached` does: the scheduler counted the cached
+    /// prompt tokens either way (they ride the egress frame regardless), but
+    /// advertising them in billing output is opt-in, and the Anthropic adapter
+    /// reads `prompt_tokens_details.cached_tokens` out of that same decision.
+    pub enable_cache_report: bool,
     /// Output slots reserved per request on top of its input (eagle stores draft
     /// tokens there). Not a `server_args` field — `TokenizerManager` derives it and
     /// `RustServer._build_server_args` stamps it in, so both sides count alike.
@@ -181,6 +187,7 @@ impl ServerArgs {
         preferred_sampling_params,
         allow_auto_truncate,
         enable_return_hidden_states,
+        enable_cache_report,
         num_reserved_tokens,
         version,
         max_total_num_tokens,
@@ -212,6 +219,7 @@ impl ServerArgs {
         preferred_sampling_params: Option<PreferredSamplingParams>,
         allow_auto_truncate: bool,
         enable_return_hidden_states: bool,
+        enable_cache_report: bool,
         num_reserved_tokens: u64,
         version: String,
         max_total_num_tokens: u64,
@@ -241,6 +249,7 @@ impl ServerArgs {
             preferred_sampling_params,
             allow_auto_truncate,
             enable_return_hidden_states,
+            enable_cache_report,
             num_reserved_tokens,
             version,
             max_total_num_tokens,
@@ -278,6 +287,7 @@ impl Default for ServerArgs {
             preferred_sampling_params: None,
             allow_auto_truncate: false,
             enable_return_hidden_states: false,
+            enable_cache_report: false,
             num_reserved_tokens: 0,
             version: String::new(),
             max_total_num_tokens: 0,

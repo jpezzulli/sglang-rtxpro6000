@@ -354,6 +354,15 @@ class NativeMmHost:
         )
 
 
+def _nonzero_counts(column: Optional[List[int]]) -> List[int]:
+    """A per-request counter column, or an empty one when every request's count is
+    0 (or the producer sent nothing). The Rust decoder reads an absent entry as 0
+    (``BatchHeader::cached_tokens`` / ``reasoning_tokens`` → ``get(i)`` → 0), so an
+    empty column is the same statement as an all-zero one and costs a fraction of
+    the msgpack bytes at a large batch size."""
+    return column if column and any(column) else []
+
+
 class RustServer:
     """Owns the embedded multi-threaded Rust server (``sglang_server.Server``).
 
@@ -579,7 +588,8 @@ class RustServer:
             scalar columns (``rids, finish_reasons, prompt_tokens, tok_lens``) plus
             the shape metadata for the optional families (``*_lens`` element counts
             for the flat logprob columns, ``*_reqlens``/``*_poslens`` for the ragged
-            and hidden ones).
+            and hidden ones), then the per-request ``cached_tokens`` /
+            ``reasoning_tokens`` counters.
           - ``data``: the raw little-endian numeric buffer — every column is a
             4-byte element (``f32`` values, ``i32`` indices), concatenated in the
             order the Rust ``for_each_chunk`` reads them.
@@ -589,6 +599,11 @@ class RustServer:
         token-ids) flatten a per-position ``list[list]`` into flat ``val``/``idx``
         buffers plus a per-position ``lens`` vector (0 = null position). Hidden
         states flatten to rows of floats (one row per output position).
+
+        The header is POSITIONAL and ``rmp_serde`` rejects an array longer than the
+        decoder's struct, so a new column can only ever be APPENDED, and every
+        column before it must hold its slot even when nothing asked for it — hence
+        the always-emitted (empty when inactive) family columns below.
         """
         output_ids = payload.output_ids or []
         prompt_tokens = payload.prompt_tokens or []
@@ -619,59 +634,62 @@ class RustServer:
 
         # Column order here MUST match BatchHeader (header_cols) and
         # for_each_chunk's read order (data_cols); the extras contribution
-        # is ordered by the `extras` tuple below.
+        # is ordered by the `extras` tuple below, the counters come last.
         header_cols = [rids, finish_reasons, prompt_tokens, tok_lens]
         data_cols = [flat_ids.tobytes()]
 
-        if has_extra:
-            # The `extras` tuple is the SINGLE source of the extras column
-            # order — it must match the Rust ``BatchHeader`` fields and
-            # ``for_each_chunk``'s read order.
-            #
-            # TODO(perf): the per-request flatten assumes the logprob/hidden
-            # columns are ragged, non-contiguous nested Python lists — which is
-            # only an assumption. The scheduler moves these off the GPU with
-            # `tensor.tolist()`, so revisit whether the upstream values are
-            # still contiguous tensors; if so, ship raw bytes + a shape
-            # descriptor and skip the flatten entirely.
-            batch_size = len(rids)
-            extras = (
-                FlatPairColumns(
-                    "output_token_logprobs",
-                    payload.output_token_logprobs_val or [],
-                    payload.output_token_logprobs_idx or [],
-                ),
-                FlatPairColumns(
-                    "input_token_logprobs",
-                    payload.input_token_logprobs_val or [],
-                    payload.input_token_logprobs_idx or [],
-                    first_none_to_nan=True,
-                ),
-                RaggedPairColumns(
-                    "output_top_logprobs",
-                    payload.output_top_logprobs_val or [],
-                    payload.output_top_logprobs_idx or [],
-                ),
-                RaggedPairColumns(
-                    "input_top_logprobs",
-                    payload.input_top_logprobs_val or [],
-                    payload.input_top_logprobs_idx or [],
-                ),
-                RaggedPairColumns(
-                    "output_token_ids_logprobs",
-                    payload.output_token_ids_logprobs_val or [],
-                    payload.output_token_ids_logprobs_idx or [],
-                ),
-                RaggedPairColumns(
-                    "input_token_ids_logprobs",
-                    payload.input_token_ids_logprobs_val or [],
-                    payload.input_token_ids_logprobs_idx or [],
-                ),
-                NestedRowColumns(
-                    "output_hidden_states", payload.output_hidden_states or []
-                ),
-            )
+        # The `extras` tuple is the SINGLE source of the extras column order — it
+        # must match the Rust ``BatchHeader`` fields and ``for_each_chunk``'s read
+        # order. Building the seven families is cheap (no data touched until
+        # ``accept``), so they exist even on a frame nobody asked for logprobs on:
+        # their empty columns are what pins the positions of the counters appended
+        # after them.
+        #
+        # TODO(perf): the per-request flatten assumes the logprob/hidden
+        # columns are ragged, non-contiguous nested Python lists — which is
+        # only an assumption. The scheduler moves these off the GPU with
+        # `tensor.tolist()`, so revisit whether the upstream values are
+        # still contiguous tensors; if so, ship raw bytes + a shape
+        # descriptor and skip the flatten entirely.
+        batch_size = len(rids)
+        extras = (
+            FlatPairColumns(
+                "output_token_logprobs",
+                payload.output_token_logprobs_val or [],
+                payload.output_token_logprobs_idx or [],
+            ),
+            FlatPairColumns(
+                "input_token_logprobs",
+                payload.input_token_logprobs_val or [],
+                payload.input_token_logprobs_idx or [],
+                first_none_to_nan=True,
+            ),
+            RaggedPairColumns(
+                "output_top_logprobs",
+                payload.output_top_logprobs_val or [],
+                payload.output_top_logprobs_idx or [],
+            ),
+            RaggedPairColumns(
+                "input_top_logprobs",
+                payload.input_top_logprobs_val or [],
+                payload.input_top_logprobs_idx or [],
+            ),
+            RaggedPairColumns(
+                "output_token_ids_logprobs",
+                payload.output_token_ids_logprobs_val or [],
+                payload.output_token_ids_logprobs_idx or [],
+            ),
+            RaggedPairColumns(
+                "input_token_ids_logprobs",
+                payload.input_token_ids_logprobs_val or [],
+                payload.input_token_ids_logprobs_idx or [],
+            ),
+            NestedRowColumns(
+                "output_hidden_states", payload.output_hidden_states or []
+            ),
+        )
 
+        if has_extra:
             # Every column is all-or-nothing per payload — which is also what makes
             # a family's emptiness a reliable "nobody asked for this" signal.
             active = []
@@ -704,9 +722,17 @@ class RustServer:
                 for i in range(batch_size):
                     accept(i)
 
-            for extra in extras:
-                header_cols += extra.header_cols()
-                data_cols += extra.data_cols()
+        for extra in extras:
+            header_cols += extra.header_cols()
+            data_cols += extra.data_cols()
+
+        # Per-request prefix-cache and reasoning counts, appended LAST (see the
+        # docstring). An all-zero batch ships an empty column: the decoder reads a
+        # missing entry as 0, so this trades one msgpack array header for one
+        # integer per request on the (common) batch with no cache hit and no
+        # reasoning tokens.
+        header_cols.append(_nonzero_counts(payload.cached_tokens))
+        header_cols.append(_nonzero_counts(payload.reasoning_tokens))
 
         header = msgspec.msgpack.encode(header_cols)
         # Pass the raw column list; the Rust side concatenates it into the frame
@@ -816,6 +842,10 @@ class RustServer:
             ),
             allow_auto_truncate=sa.allow_auto_truncate,
             enable_return_hidden_states=sa.enable_return_hidden_states,
+            # `--enable-cache-report`: Python reports `usage.prompt_tokens_details.
+            # cached_tokens` only when it is set (`UsageProcessor`), so the Rust
+            # usage emitters need the same answer or the two servers bill alike.
+            enable_cache_report=sa.enable_cache_report,
             # Not a `server_args` field: `TokenizerManager` derives it, and the
             # rust ingress needs the same number for its total-token check.
             num_reserved_tokens=compute_num_reserved_tokens(),

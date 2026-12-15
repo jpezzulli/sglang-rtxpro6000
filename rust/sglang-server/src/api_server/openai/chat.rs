@@ -38,8 +38,8 @@ use super::tools::{
     parse_chat_tool_calls,
 };
 use super::{
-    AppState, ChatFormatter, collect_output, contains_media, error_payload, indexed_decode_stream,
-    openai_error, submit_generation, unix_seconds_u32,
+    AppState, ChatFormatter, add_sglang_usage_reasoning, collect_output, contains_media,
+    error_payload, indexed_decode_stream, openai_error, submit_generation, unix_seconds_u32,
 };
 use crate::message::config::{DefaultSamplingParams, ServerArgs};
 use crate::message::ids::Rid;
@@ -283,6 +283,11 @@ async fn chat_completions(
         .stream_options
         .is_some_and(|options| options.include_usage)
         || state.server_args.stream_response_default_include_usage;
+    // Python's `should_include_usage`: continuous snapshots are the request's own
+    // choice, never a consequence of `include_usage`.
+    let continuous_usage = request
+        .stream_options
+        .is_some_and(|options| options.continuous_usage_stats);
     let mut guard = AbortGuard::new_empty(state.senders.clone());
     let mut submitted = Vec::with_capacity(n);
 
@@ -330,6 +335,7 @@ async fn chat_completions(
             created,
             want_logprobs,
             include_usage,
+            continuous_usage,
             parser,
             reasoning_parser,
             tools,
@@ -338,6 +344,7 @@ async fn chat_completions(
             parallel_tool_calls,
             service_tier,
             None,
+            state.server_args.enable_cache_report,
         )
         .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
         Sse::new(event_stream).into_response()
@@ -354,6 +361,7 @@ async fn chat_completions(
             tools,
             parallel_tool_calls,
             service_tier,
+            state.server_args.enable_cache_report,
         )
         .await
     }
@@ -1262,10 +1270,18 @@ pub(in crate::api_server) async fn unary_chat(
     tools: Option<Vec<ToolDefinition>>,
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
+    // Whether `usage` may expose the prompt-cache hit: chat asks the operator
+    // (`--enable-cache-report`), `/v1/responses` always reports it (see the call
+    // site in `responses.rs` and `enable_prompt_tokens_details` in `http_server.py`).
+    report_prompt_cache: bool,
 ) -> Response {
     let mut choices = Vec::with_capacity(submitted.len());
-    let mut prompt_tokens = 0;
     let mut completion_tokens = 0u64;
+    // A prompt's cache hit is reported once, for the lowest-numbered choice of that
+    // prompt — Python folds every `n_choices`-th per-index snapshot. The reasoning
+    // split belongs to each choice, so it sums over all of them.
+    let mut canonical = (usize::MAX, 0u32, 0u32); // (choice, prompt_tokens, cached_tokens)
+    let mut reasoning_tokens = 0u32;
 
     for (index, rid, rx) in submitted {
         let output = match collect_output(rx, &mut guard, &rid).await {
@@ -1275,10 +1291,11 @@ pub(in crate::api_server) async fn unary_chat(
             }
         };
 
-        if prompt_tokens == 0 {
-            prompt_tokens = output.prompt_tokens;
+        if index < canonical.0 {
+            canonical = (index, output.prompt_tokens, output.cached_tokens);
         }
         completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
+        reasoning_tokens = reasoning_tokens.saturating_add(output.reasoning_tokens);
         let logprobs = want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
         let finish_reason = chat_finish_reason(&output);
         // Split reasoning markers out of the content first (Python splits
@@ -1317,7 +1334,8 @@ pub(in crate::api_server) async fn unary_chat(
         });
     }
 
-    Json(CreateChatCompletionResponse {
+    let (_, prompt_tokens, cached_tokens) = canonical;
+    let mut response = serde_json::to_value(CreateChatCompletionResponse {
         id: response_id,
         choices,
         created,
@@ -1328,9 +1346,14 @@ pub(in crate::api_server) async fn unary_chat(
         usage: Some(completion_usage(
             prompt_tokens,
             u32::try_from(completion_tokens).unwrap_or(u32::MAX),
+            cached_tokens,
+            reasoning_tokens,
+            report_prompt_cache,
         )),
     })
-    .into_response()
+    .expect("OpenAI response must serialize");
+    add_sglang_usage_reasoning(&mut response);
+    Json(response).into_response()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1342,6 +1365,10 @@ pub(in crate::api_server) fn chat_event_stream(
     created: u32,
     want_logprobs: bool,
     include_usage: bool,
+    // `stream_options.continuous_usage_stats`: a cumulative snapshot on every
+    // content frame, which Python sends whether or not the terminal usage frame was
+    // asked for (`_generate_stream_content`).
+    continuous_usage: bool,
     parser: Option<String>,
     reasoning_parser: Option<String>,
     tools: Option<Vec<ToolDefinition>>,
@@ -1354,14 +1381,34 @@ pub(in crate::api_server) fn chat_event_stream(
     // status vocabulary of its own (`/v1/responses`). Chat passes `None` and its
     // output is unchanged.
     mut termination: Option<oneshot::Sender<String>>,
+    // Whether `usage` may expose the prompt-cache hit; see `unary_chat`.
+    report_prompt_cache: bool,
 ) -> impl futures::Stream<Item = String> {
     let count = submitted.len();
     let raw = async_stream::stream! {
         let count = submitted.len();
         let mut rids = Vec::with_capacity(count);
         let mut streams = Vec::with_capacity(count);
-        let mut prompt_tokens = 0u32;
         let mut completion_tokens = 0u64;
+        // One LATEST snapshot per choice, exactly as Python's per-index usage dicts
+        // (`prompt_tokens[index]`, `cached_tokens[index]`, …) are folded when the
+        // stream ends: the last frame of a choice wins however the choices
+        // interleaved, and a count a request repeats across frames is never summed.
+        // `completion_*` is the exception — those really are per-step deltas.
+        let mut latest_by_choice = vec![(0u32, 0u32); count]; // (prompt, cached)
+        let mut completion_by_choice = vec![0u64; count];
+        let mut reasoning_by_choice = vec![0u32; count];
+        // Whether the producer ever received an OUTPUT (a Frame or a Done) — one that
+        // carries counters, whatever their values. A stream ended by a transport error
+        // or a closed channel before any output has no measurement at all, and an
+        // all-zero aggregate invented from initialized state would read as a bill of
+        // zero rather than as nothing said.
+        let mut observed_output = false;
+        // The choice that speaks for the prompt in the final usage: the lowest index
+        // submitted, i.e. choice 0 of this turn's single prompt (Python sums every
+        // `n_choices`-th choice). Decided up front, so a choice that merely streamed
+        // first cannot set the prompt's numbers.
+        let canonical = submitted.iter().map(|(index, ..)| *index).min().unwrap_or(0);
         // One stateful reasoning splitter per choice (Python keeps a
         // `reasoning_parser_dict` per index).
         let mut reasoning_splitters: Vec<ReasoningStreamSplitter> =
@@ -1403,6 +1450,10 @@ pub(in crate::api_server) fn chat_event_stream(
         let mut events = futures::stream::select_all(streams);
         while let Some((index, item)) = events.next().await {
             let Some(item) = item else {
+                // A channel that closed without a terminal output is terminal for the
+                // whole turn, like the status abort below: the error stands, nothing
+                // later is billed or emitted, and a sibling that has yet to speak is
+                // left to the guard rather than waited on.
                 yield Annotated {
                     data: None,
                     id: None,
@@ -1410,7 +1461,7 @@ pub(in crate::api_server) fn chat_event_stream(
                     comment: None,
                     error: Some(error_payload(StatusCode::INTERNAL_SERVER_ERROR, "response truncated before completion").to_string()),
                 };
-                continue;
+                break;
             };
             let output = match item {
                 ResponseItem::Frame(output) => output,
@@ -1429,6 +1480,9 @@ pub(in crate::api_server) fn chat_event_stream(
                     output
                 }
                 ResponseItem::Error(error) => {
+                    // Terminal for the turn, not for this choice alone: the first error
+                    // is unchanged and no sibling output follows it, whether the sibling
+                    // already queued one or is still generating (the guard aborts it).
                     guard.disarm(&rids[index]);
                     yield Annotated {
                         data: None,
@@ -1437,15 +1491,34 @@ pub(in crate::api_server) fn chat_event_stream(
                         comment: None,
                         error: Some(error_payload(StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), error.to_string()).to_string()),
                     };
-                    continue;
+                    break;
                 }
                 ResponseItem::Control(_) | ResponseItem::Data(_) => continue,
             };
+            // The counters fold BEFORE the abort is examined: an aborted step still
+            // billed what it produced, and Python updates its per-index usage dicts at
+            // the head of the loop, before the abort branch (`serving_chat.py`
+            // `_handle_streaming_response`, `serving_completions.py` likewise). The
+            // error frame below is unchanged — only the usage numbers see this chunk.
+            observed_output = true;
+            latest_by_choice[index] = (output.prompt_tokens, output.cached_tokens);
+            reasoning_by_choice[index] = output.reasoning_tokens;
+            completion_by_choice[index] = completion_by_choice[index]
+                .saturating_add(output.completion_tokens);
+            completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
+            // A scheduler abort that carries a status code is a system error, and it
+            // ENDS the turn: Python yields the error and breaks out of its loop
+            // (`serving_chat.py`), so no sibling output and no sibling billing follows
+            // and a sibling that never finishes is not waited on. Disarm this rid (it
+            // is terminal) and let the guard drop abort whatever is still generating.
+            // The requested terminal usage frame and `[DONE]` still follow below.
+            // A graceful abort (no status) is a normal finish and falls through.
             if let Some((code, message)) = output
                 .finish_reason
                 .as_ref()
                 .and_then(|reason| reason.abort_status())
             {
+                guard.disarm(&rids[index]);
                 yield Annotated {
                     data: None,
                     id: None,
@@ -1453,13 +1526,9 @@ pub(in crate::api_server) fn chat_event_stream(
                     comment: None,
                     error: Some(error_payload(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), message).to_string()),
                 };
-                continue;
+                break;
             }
 
-            if prompt_tokens == 0 {
-                prompt_tokens = output.prompt_tokens;
-            }
-            completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
             let finish_reason = chat_finish_reason(&output);
             // Split the step's text into (reasoning, normal) deltas when
             // `--reasoning-parser` is set. Mirrors Python's per-step emission:
@@ -1486,6 +1555,26 @@ pub(in crate::api_server) fn chat_event_stream(
                         finish_reason: None,
                         logprobs: remaining_logprobs,
                     });
+                } else {
+                    // Nothing took the logprobs this step — the parser still holds the
+                    // text (or the step had no text at all). The positions are real,
+                    // so they ride their own frame rather than being dropped; a step
+                    // with NO new positions keeps producing nothing at all, which is
+                    // what Python's end-of-step flush amounts to (`serving_chat.py`).
+                    let unattached = remaining_logprobs
+                        .filter(|logprobs| {
+                            logprobs
+                                .content
+                                .as_ref()
+                                .is_some_and(|tokens| !tokens.is_empty())
+                        })
+                        .map(|logprobs| ChatChoiceStream {
+                            index: u32::try_from(index).unwrap_or(u32::MAX),
+                            delta: chat_delta(None, None, None, None),
+                            finish_reason: None,
+                            logprobs: Some(logprobs),
+                        });
+                    emitted.extend(unattached);
                 }
             } else {
                 emitted.push(ChatChoiceStream {
@@ -1535,7 +1624,34 @@ pub(in crate::api_server) fn chat_event_stream(
                     logprobs: None,
                 }),
             }
+            // A `continuous_usage_stats` snapshot rides the frames carrying this
+            // step's payload — Python attaches it to the reasoning chunk, the content
+            // chunk, tool-argument fragments and any logprob flush, but NOT to a bare
+            // finish-reason frame (`_generate_stream_content` sends a chunk with no
+            // delta and no usage when the text had already been streamed).
+            let snapshot = continuous_usage.then(|| {
+                let (choice_prompt, choice_cached) = latest_by_choice[index];
+                completion_usage(
+                    choice_prompt,
+                    u32::try_from(completion_by_choice[index]).unwrap_or(u32::MAX),
+                    choice_cached,
+                    reasoning_by_choice[index],
+                    report_prompt_cache,
+                )
+            });
             for choice in emitted {
+                // A frame with nothing in it — no text, no trace, no call fragment,
+                // and a logprobs object with no new positions — is not content, and
+                // Python sends no snapshot on it.
+                let carries_payload = choice.delta.content.is_some()
+                    || choice.delta.reasoning_content.is_some()
+                    || choice.delta.tool_calls.is_some()
+                    || choice.logprobs.as_ref().is_some_and(|logprobs| {
+                        logprobs
+                            .content
+                            .as_ref()
+                            .is_some_and(|tokens| !tokens.is_empty())
+                    });
                 yield Annotated {
                     data: Some(CreateChatCompletionStreamResponse {
                         id: response_id.clone(),
@@ -1545,7 +1661,7 @@ pub(in crate::api_server) fn chat_event_stream(
                         service_tier: service_tier.clone(),
                         system_fingerprint: None,
                         object: "chat.completion.chunk".into(),
-                        usage: None,
+                        usage: snapshot.clone().filter(|_| carries_payload),
                     }),
                     id: None,
                     event: None,
@@ -1555,7 +1671,10 @@ pub(in crate::api_server) fn chat_event_stream(
             }
         }
 
-        if include_usage {
+        // Only report usage for a turn that produced output: an early error or a cut
+        // channel has no counters to state, and zeros here would be a claim, not a gap.
+        if include_usage && observed_output {
+            let (prompt_tokens, cached_tokens) = latest_by_choice[canonical];
             yield Annotated {
                 data: Some(CreateChatCompletionStreamResponse {
                     id: response_id,
@@ -1568,6 +1687,13 @@ pub(in crate::api_server) fn chat_event_stream(
                     usage: Some(completion_usage(
                         prompt_tokens,
                         u32::try_from(completion_tokens).unwrap_or(u32::MAX),
+                        cached_tokens,
+                        // Summed over the choices (each reported its own trace),
+                        // never over the frames each choice streamed.
+                        reasoning_by_choice
+                            .into_iter()
+                            .fold(0u32, u32::saturating_add),
+                        report_prompt_cache,
                     )),
                 }),
                 id: None,
@@ -1594,8 +1720,23 @@ pub(in crate::api_server) fn chat_event_stream(
 
     async_stream::stream! {
         let mut tool_calls_seen = vec![false; count];
+        // After the terminal error the turn's CLIENT CONTENT is over. The parser
+        // wrapper can still hand out a synthesised choice, or flush a buffered opener
+        // fragment at end of stream, and none of that may reach a client that was just
+        // told the request failed. Termination is owned by the real stream boundary, not
+        // by counting trailing frames: the producer has already left its event loop, so
+        // draining what it queued waits on nothing — and only the choice-less frame
+        // carrying the requested usage passes, once, after the single original error.
+        let mut failed = false;
         futures::pin_mut!(parsed);
         while let Some(mut item) = parsed.next().await {
+            let carries_usage = item
+                .data
+                .as_ref()
+                .is_some_and(|response| response.usage.is_some() && response.choices.is_empty());
+            if failed && !carries_usage {
+                continue;
+            }
             if let Some(response) = item.data.as_mut() {
                 if !parallel_tool_calls {
                     for choice in &mut response.choices {
@@ -1619,6 +1760,7 @@ pub(in crate::api_server) fn chat_event_stream(
                 }
                 yield serialize_chat_stream_response(response.clone());
             } else if let Some(error) = item.error {
+                failed = true;
                 yield error;
             }
         }
@@ -1626,6 +1768,8 @@ pub(in crate::api_server) fn chat_event_stream(
     }
 }
 
+/// The chat wire's own shaping of a streamed frame; the usage compatibility field is
+/// added by `add_sglang_usage_reasoning`.
 fn serialize_chat_stream_response(response: CreateChatCompletionStreamResponse) -> String {
     let mut response = serde_json::to_value(response).expect("OpenAI response must serialize");
     if let Some(delta) = response
@@ -1636,6 +1780,7 @@ fn serialize_chat_stream_response(response: CreateChatCompletionStreamResponse) 
             .entry("reasoning_content")
             .or_insert(serde_json::Value::Null);
     }
+    add_sglang_usage_reasoning(&mut response);
     response.to_string()
 }
 
@@ -1719,7 +1864,7 @@ mod tests {
     use super::super::AppState;
     use super::super::template::ChatFormatter;
     use super::super::test_utils::{
-        body_json, chat_submitted, chunk, post_json, senders, server_args,
+        body_json, chat_submitted, chunk, chunk_counted, post_json, senders, server_args,
     };
     use super::{
         SamplingDefaults, apply_reasoning_overrides, chat_event_stream, chat_image_data,
@@ -1730,6 +1875,8 @@ mod tests {
     use crate::message::config::{ModelConfig, ServerArgs};
     use crate::message::request::RequestKind;
     use crate::message::request::{HeapBytes, MAX_BROADCAST_CLONE_BYTES, check_broadcast_budget};
+    use crate::message::response::{ChunkEvent, ResponseItem};
+    use crate::utils::error::Error;
 
     /// Exactly what the route does with the packed payload before submitting.
     fn chat_over_budget(per_choice: usize, choices: usize) -> Option<String> {
@@ -1741,7 +1888,7 @@ mod tests {
     use crate::api_server::guard::AbortGuard;
     use crate::message::config::DefaultSamplingParams;
     use crate::message::response::ChunkExtras;
-    use crate::tokenizer_manager::wiring::{Senders, TmEvent};
+    use crate::tokenizer_manager::wiring::{AbortSource, Senders, TmEvent};
     use axum::http::StatusCode;
     use dynamo_protocols::types::{CreateChatCompletionRequest, Stop};
     use futures::StreamExt;
@@ -2321,8 +2468,14 @@ mod tests {
     async fn unary_chat_fans_in_choices_and_usage() {
         let (choice0, tx0) = chat_submitted(0, "r0");
         let (choice1, tx1) = chat_submitted(1, "r1");
-        tx0.send(chunk("r0", "Paris", true)).await.unwrap();
-        tx1.send(chunk("r1", "Paris", true)).await.unwrap();
+        // Two choices of ONE prompt, each with its own reasoning trace: the cache
+        // hit is the prompt's (reported once), the trace is the choice's (summed).
+        tx0.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
+        tx1.send(chunk_counted("r1", "Paris", true, 3, 1))
+            .await
+            .unwrap();
 
         let response = unary_chat(
             vec![choice0, choice1],
@@ -2336,6 +2489,7 @@ mod tests {
             None,
             true,
             None,
+            true,
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2348,6 +2502,61 @@ mod tests {
         assert_eq!(value["choices"][1]["index"], 1);
         assert_eq!(value["usage"]["prompt_tokens"], 5);
         assert_eq!(value["usage"]["completion_tokens"], 2);
+        assert_eq!(
+            value["usage"]["prompt_tokens_details"]["cached_tokens"], 3,
+            "one prompt's cache hit, not one per choice"
+        );
+        // SGLang's chat usage states the split twice: the OpenAI details object and
+        // the top-level field Python's `UsageInfo` always serializes.
+        assert_eq!(
+            value["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
+        assert_eq!(value["usage"]["reasoning_tokens"], 3);
+    }
+
+    /// Same request, launched without `--enable-cache-report`: the cache hit
+    /// disappears from `usage` while the reasoning split stays, which is Python's
+    /// split exactly (`_details_if_cached` is gated, `reasoning_tokens` is not).
+    #[tokio::test]
+    async fn unary_usage_without_cache_report_withholds_only_the_cache_hit() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
+
+        let response = unary_chat(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            None,
+            None,
+            None,
+            true,
+            None,
+            false,
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["usage"]["prompt_tokens_details"].is_null());
+        assert_eq!(
+            value["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(
+            value["usage"]["reasoning_tokens"], 2,
+            "gated away is not unstated"
+        );
+        assert_eq!(
+            value["usage"]["total_tokens"], 6,
+            "the bill itself never changes"
+        );
     }
 
     #[tokio::test]
@@ -2373,6 +2582,7 @@ mod tests {
             None,
             true,
             None,
+            false,
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2407,6 +2617,7 @@ mod tests {
             1,
             false,
             true,
+            false,
             None,
             Some("deepseek-r1".into()),
             None,
@@ -2415,6 +2626,7 @@ mod tests {
             true,
             None,
             None,
+            false,
         );
         futures::pin_mut!(stream);
         let frames: Vec<String> = stream.collect().await;
@@ -2443,8 +2655,16 @@ mod tests {
     #[tokio::test]
     async fn streaming_chat_emits_role_deltas_usage_and_done() {
         let (choice, tx) = chat_submitted(0, "r0");
-        tx.send(chunk("r0", "Par", false)).await.unwrap();
-        tx.send(chunk("r0", "is", true)).await.unwrap();
+        // The counters ride BOTH frames and are cumulative for the request, so a
+        // reader that added them per frame would report 3 cached / 4 reasoning here
+        // instead of 3 / 3. The hit only appears on the terminal frame, so a reader
+        // that latched the first value it saw reports no details at all.
+        tx.send(chunk_counted("r0", "Par", false, 0, 1))
+            .await
+            .unwrap();
+        tx.send(chunk_counted("r0", "is", true, 3, 3))
+            .await
+            .unwrap();
 
         let stream = chat_event_stream(
             vec![choice],
@@ -2454,6 +2674,7 @@ mod tests {
             1,
             false,
             true,
+            false,
             None,
             None,
             None,
@@ -2462,6 +2683,7 @@ mod tests {
             true,
             None,
             None,
+            true,
         );
         futures::pin_mut!(stream);
         let frames: Vec<String> = stream.collect().await;
@@ -2478,7 +2700,573 @@ mod tests {
         assert!(terminal["choices"][0]["delta"]["reasoning_content"].is_null());
         assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
         assert_eq!(usage["usage"]["completion_tokens"], 2);
+        // The usage chunk is terminal-only: no frame before it carried any usage.
+        assert!(role["usage"].is_null() && delta["usage"].is_null() && terminal["usage"].is_null());
+        assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"], 3,
+            "the terminal frame's cumulative count, not 1 + 3"
+        );
+        assert_eq!(usage["usage"]["reasoning_tokens"], 3);
         assert_eq!(frames[4], "[DONE]");
+    }
+
+    /// `n=2`, and the SECOND choice streams first with a different cache hit: the
+    /// prompt is still reported from choice 0 — the canonical choice is fixed before
+    /// the first frame arrives — while each choice's own trace counts once.
+    #[tokio::test]
+    async fn streaming_usage_reports_the_canonical_choice_whatever_the_arrival_order() {
+        let (choice0, tx0) = chat_submitted(0, "r0");
+        let (choice1, tx1) = chat_submitted(1, "r1");
+
+        let stream = chat_event_stream(
+            vec![choice0, choice1],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        // The two role frames, then choice 1's content is sent AND consumed while
+        // choice 0 has nothing queued at all: the reversal is real arrival order, not
+        // two messages sitting in a channel up front.
+        for _ in 0..2 {
+            assert!(stream.next().await.is_some(), "one role frame per choice");
+        }
+        tx1.send(chunk_counted("r1", "Berlin", true, 8, 2))
+            .await
+            .unwrap();
+        let early = stream.next().await.expect("choice 1 streams first");
+        assert!(early.contains("Berlin"), "{early}");
+        tx0.send(chunk_counted("r0", "Paris", true, 3, 1))
+            .await
+            .unwrap();
+        let frames: Vec<String> = stream.collect().await;
+
+        let usage: serde_json::Value = serde_json::from_str(&frames[frames.len() - 2]).unwrap();
+        assert_eq!(
+            usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3,
+            "choice 0 speaks for the prompt although choice 1 (hit 8) finished first"
+        );
+        assert_eq!(usage["usage"]["completion_tokens"], 2);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
+    }
+
+    /// An abort that carries a status code ends the turn with an error frame, but the
+    /// step it reported still billed what it produced: the counters fold before the
+    /// abort branch, so the requested final usage is the terminal one (2 deltas, cache
+    /// hit 3, trace 2), not the values of the last normal frame.
+    #[tokio::test]
+    async fn streaming_usage_counts_an_aborted_final_step() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk_counted("r0", "Par", false, 1, 1))
+            .await
+            .unwrap();
+        tx.send(ResponseItem::Done(ChunkEvent {
+            rid: "r0".into(),
+            text: "is".into(),
+            token_ids: vec![1],
+            prompt_tokens: 5,
+            completion_tokens: 1,
+            cached_tokens: 3,
+            reasoning_tokens: 2,
+            finish_reason: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "abort",
+                    "status_code": 504,
+                    "message": "timed out",
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+        let stream = chat_event_stream(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        let error: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
+        let usage: serde_json::Value = serde_json::from_str(&frames[3]).unwrap();
+        // The error frame stands, and it carries no content of its own.
+        assert_eq!(error["error"]["code"], 504, "{error}");
+        assert!(error.get("choices").is_none());
+        assert_eq!(usage["usage"]["completion_tokens"], 2, "both steps counted");
+        assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(usage["usage"]["reasoning_tokens"], 2);
+        assert_eq!(frames[4], "[DONE]");
+    }
+
+    /// `continuous_usage_stats` is the request's own choice and does not depend on a
+    /// terminal usage frame: the content deltas carry that choice's cumulative
+    /// snapshot, the role delta carries none — and neither does a bare finish frame,
+    /// whose delta holds no text, reasoning, call fragment or logprobs at all.
+    #[tokio::test]
+    async fn streaming_continuous_usage_snapshots_deltas_without_a_final_frame() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk_counted("r0", "Par", false, 3, 1))
+            .await
+            .unwrap();
+        tx.send(chunk_counted("r0", "is", false, 3, 3))
+            .await
+            .unwrap();
+        // Terminal, empty: the text is already out, so this step ships a finish only.
+        tx.send(chunk_counted("r0", "", true, 3, 3)).await.unwrap();
+
+        let stream = chat_event_stream(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            false, // no terminal usage frame
+            true,  // …but continuous snapshots were asked for
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        assert_eq!(frames.len(), 5, "{frames:?}"); // role, two deltas, finish, [DONE]
+        let role: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        let first: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
+        let finish: serde_json::Value = serde_json::from_str(&frames[3]).unwrap();
+        assert_eq!(role["choices"][0]["delta"]["role"], "assistant");
+        assert!(role["usage"].is_null(), "the role frame precedes any usage");
+        assert_eq!(first["usage"]["completion_tokens"], 1);
+        assert_eq!(first["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert_eq!(
+            first["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            1
+        );
+        assert_eq!(first["usage"]["reasoning_tokens"], 1);
+        // Cumulative per choice, not per frame: the trace grew to 3, it did not add up.
+        assert_eq!(second["usage"]["completion_tokens"], 2);
+        assert_eq!(
+            second["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
+        assert_eq!(second["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        // A finish-only frame has no payload, so Python sends no snapshot on it.
+        assert_eq!(finish["choices"][0]["finish_reason"], "stop");
+        assert!(finish["choices"][0]["delta"]["content"].is_null());
+        assert!(finish["usage"].is_null(), "no usage on a bare finish frame");
+        assert_eq!(frames[4], "[DONE]");
+    }
+
+    /// A 503 abort on choice 0 ends the whole turn: the sibling that starts
+    /// producing only AFTER the error is neither emitted nor billed, the stream does
+    /// not wait for it, the requested usage frame and `[DONE]` still arrive, and the
+    /// unfinished sibling is cancelled through the guard.
+    #[tokio::test]
+    async fn streaming_abort_ends_the_turn_without_billing_a_sibling() {
+        let (abort_tx, abort_rx) = flume::unbounded();
+        let senders = Senders {
+            tok_manager_tx: flume::unbounded().0,
+            abort_tx,
+            tokenizer_tx: flume::unbounded().0,
+            detokenizer_tx: vec![],
+        };
+        // As the handler does: every submitted rid is armed, and stays armed until it
+        // reaches a terminal frame.
+        let mut guard = AbortGuard::new(senders, "r0".into());
+        guard.arm("r1".into());
+        let (choice0, tx0) = chat_submitted(0, "r0");
+        let (choice1, tx1) = chat_submitted(1, "r1");
+        tx0.send(ResponseItem::Done(ChunkEvent {
+            rid: "r0".into(),
+            text: "Par".into(),
+            token_ids: vec![1],
+            prompt_tokens: 5,
+            completion_tokens: 1,
+            cached_tokens: 3,
+            reasoning_tokens: 2,
+            finish_reason: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "abort",
+                    "status_code": 503,
+                    "message": "timed out",
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+        let stream = chat_event_stream(
+            vec![choice0, choice1],
+            guard,
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        for _ in 0..2 {
+            assert!(stream.next().await.is_some(), "one role frame per choice");
+        }
+        let error: serde_json::Value =
+            serde_json::from_str(&stream.next().await.expect("the error frame")).unwrap();
+        assert_eq!(error["error"]["code"], 503, "{error}");
+        // The sibling starts only now, with the turn already over.
+        tx1.send(chunk_counted("r1", "Berlin", true, 8, 4))
+            .await
+            .unwrap();
+
+        let rest: Vec<String> = stream.collect().await;
+        assert_eq!(
+            rest.len(),
+            2,
+            "usage then DONE, never the sibling: {rest:?}"
+        );
+        let usage: serde_json::Value = serde_json::from_str(&rest[0]).unwrap();
+        assert_eq!(
+            usage["usage"]["completion_tokens"], 1,
+            "the sibling is not billed"
+        );
+        assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(rest[1], "[DONE]");
+        let abort = abort_rx.try_recv();
+        assert!(
+            matches!(&abort, Ok(AbortSource::Guard(rid)) if rid.as_str() == "r1"),
+            "the unfinished sibling must be cancelled, not left generating: {abort:?}"
+        );
+        assert!(
+            abort_rx.try_recv().is_err(),
+            "exactly one abort: the finished choice was disarmed"
+        );
+    }
+
+    /// A stream the producer aborts BEFORE any output reports no usage at all: the
+    /// aggregate would otherwise be an assertion of zeros built from state that never
+    /// saw a request, which `/v1/responses` would then fold in as measured counts. And
+    /// an error ENDS the turn: measured counts survive once, no sibling is waited on
+    /// or billed, and no content reaches a client that was just told it failed.
+    #[tokio::test]
+    async fn streaming_error_before_any_output_reports_no_usage() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        drop(tx);
+
+        let stream = chat_event_stream(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        // role, the closed-channel error, DONE — and no usage frame claiming anything.
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        let truncated: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
+        assert_eq!(
+            truncated["error"]["message"],
+            "response truncated before completion"
+        );
+
+        // The same for an error item, and a sibling that speaks up afterwards: its
+        // counters fold (what the turn really did is kept) while its text is not sent
+        // to a client that has already been told the request failed.
+        let (choice0, tx0) = chat_submitted(0, "r0");
+        let (choice1, tx1) = chat_submitted(1, "r1");
+        tx0.send(chunk_counted("r0", "Par", false, 3, 2))
+            .await
+            .unwrap();
+        tx0.send(ResponseItem::Error(Error::Internal("backend died".into())))
+            .await
+            .unwrap();
+        let stream = chat_event_stream(
+            vec![choice0, choice1],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        for _ in 0..2 {
+            assert!(stream.next().await.is_some(), "one role frame per choice");
+        }
+        // The failed choice's own content reached the client BEFORE the failure.
+        let before: serde_json::Value =
+            serde_json::from_str(&stream.next().await.expect("content frame")).unwrap();
+        assert!(
+            serde_json::to_string(&before).unwrap().contains("Par"),
+            "pre-failure content still streams: {before}"
+        );
+        let error: serde_json::Value =
+            serde_json::from_str(&stream.next().await.expect("the error frame")).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("backend died")),
+            "the reported error is passed through: {error}"
+        );
+        // The sibling reports only now, after the turn has already failed, and stays
+        // alive with a queued frame: the stream must still end at once, and that work
+        // must not be billed. (With the sibling silent instead of queued the same
+        // holds — the guidance stays at the ONE completion the failed choice produced.)
+        tx1.send(chunk_counted("r1", "late", true, 8, 9))
+            .await
+            .unwrap();
+        let rest = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.collect::<Vec<String>>(),
+        )
+        .await
+        .expect("the error ends the stream without waiting for the pending sibling");
+        assert_eq!(rest.len(), 2, "usage then DONE: {rest:?}");
+        assert!(
+            !rest[0].contains("late"),
+            "no content after the error: {}",
+            rest[0]
+        );
+        let usage: serde_json::Value = serde_json::from_str(&rest[0]).unwrap();
+        // The measured counts survive, once: the failed choice's own step, prompt and
+        // hit, exactly as it reported them before the error.
+        assert_eq!(usage["usage"]["completion_tokens"], 1, "one measured step");
+        assert_eq!(usage["usage"]["prompt_tokens"], 5);
+        assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(rest[1], "[DONE]");
+    }
+
+    /// A tokenless finish whose only payload is an EMPTY logprobs object is still not
+    /// content, so no snapshot rides it; the real logprob flush before it does carry
+    /// one.
+    #[tokio::test]
+    async fn streaming_continuous_usage_ignores_an_empty_logprobs_object() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(ResponseItem::Frame(ChunkEvent {
+            rid: "r0".into(),
+            text: "a".into(),
+            token_ids: vec![1],
+            prompt_tokens: 5,
+            completion_tokens: 1,
+            cached_tokens: 3,
+            reasoning_tokens: 1,
+            extras: Some(Box::new(ChunkExtras {
+                out_lp_val: vec![-0.5],
+                out_lp_idx: vec![7],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        // Terminal, tokenless, and no new logprob positions at all.
+        tx.send(chunk_counted("r0", "", true, 3, 1)).await.unwrap();
+
+        let stream = chat_event_stream(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            true, // logprobs requested, so every frame carries a logprobs object
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        let content: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
+        let finish: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
+        assert_eq!(
+            content["choices"][0]["logprobs"]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            content["usage"]["completion_tokens"], 1,
+            "a real flush snapshots"
+        );
+        assert_eq!(
+            finish["choices"][0]["logprobs"]["content"],
+            serde_json::json!([])
+        );
+        assert_eq!(finish["choices"][0]["finish_reason"], "stop");
+        assert!(
+            finish["usage"].is_null(),
+            "an empty logprobs object is not payload"
+        );
+    }
+
+    /// With a reasoning parser active, a step whose text the parser did not release
+    /// still has REAL logprob positions, and they must not be dropped: they ride their
+    /// own frame (here the terminal one, so it carries the finish reason too). Python
+    /// flushes unattached positions at the end of the step for the same reason.
+    #[tokio::test]
+    async fn streaming_reasoning_parser_keeps_unattached_logprob_positions() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        let step = |text: &str, token: i32, done: bool| {
+            let output = ChunkEvent {
+                rid: "r0".into(),
+                text: text.into(),
+                token_ids: vec![token],
+                prompt_tokens: 5,
+                completion_tokens: 1,
+                cached_tokens: 3,
+                reasoning_tokens: 2,
+                extras: Some(Box::new(ChunkExtras {
+                    out_lp_val: vec![-0.5],
+                    out_lp_idx: vec![token],
+                    ..Default::default()
+                })),
+                finish_reason: done.then(|| {
+                    serde_json::from_value(serde_json::json!({"type": "stop", "matched": "x"}))
+                        .unwrap()
+                }),
+                ..Default::default()
+            };
+            if done {
+                ResponseItem::Done(output)
+            } else {
+                ResponseItem::Frame(output)
+            }
+        };
+        tx.send(step("a", 7, false)).await.unwrap();
+        // Terminal step: one token, one logprob, and no text the parser would release.
+        tx.send(step("", 8, true)).await.unwrap();
+
+        let stream = chat_event_stream(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            true, // logprobs requested
+            false,
+            false,
+            None,
+            Some("deepseek-r1".into()),
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        let positions: Vec<usize> = frames
+            .iter()
+            .filter_map(|frame| serde_json::from_str::<serde_json::Value>(frame).ok())
+            .filter_map(|frame| {
+                frame["choices"][0]["logprobs"]["content"]
+                    .as_array()
+                    .map(|tokens| tokens.len())
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            vec![1, 1],
+            "both steps reported, none swallowed: {frames:?}"
+        );
+        let terminal: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
+        assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            terminal["choices"][0]["logprobs"]["content"][0]["token_id"],
+            8
+        );
     }
 
     // ------------------------------------------------------------------

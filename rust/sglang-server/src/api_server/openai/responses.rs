@@ -293,6 +293,7 @@ async fn create(state: Arc<AppState>, plan: Plan, stream: bool) -> Response {
             // The terminal event always carries usage, so the chat stream is
             // asked for it; the Responses reply has no usage-less form.
             true,
+            false,
             parser,
             reasoning_parser,
             tools,
@@ -301,6 +302,12 @@ async fn create(state: Arc<AppState>, plan: Plan, stream: bool) -> Response {
             parallel_tool_calls,
             None,
             Some(termination_tx),
+            // Responses reports the prompt-cache hit whatever the launcher asked:
+            // Python mounts this route with `enable_prompt_tokens_details=True`
+            // (`http_server.py`), a separate decision from chat's
+            // `--enable-cache-report`. `continuous_usage_stats` is a chat request
+            // option this route never forwards.
+            true,
         );
         let events = response_events(plan, chunks, Some(termination_rx)).map(|(kind, payload)| {
             Ok::<_, Infallible>(Event::default().event(kind).data(payload.to_string()))
@@ -1250,6 +1257,10 @@ async fn unary_response(
     let usage = usage_value(
         u64::from(output.prompt_tokens),
         u64::from(output.completion_tokens),
+        // Ungated, as `enable_prompt_tokens_details=True` mounts this route — see
+        // the streaming path's `report_prompt_cache` above.
+        u64::from(output.cached_tokens),
+        u64::from(output.reasoning_tokens),
     );
     Json(plan.response(items, status, Some(&usage), error)).into_response()
 }
@@ -1272,19 +1283,37 @@ fn text_of(content: &Value) -> Option<String> {
 /// Chat usage → Responses usage.
 fn chat_usage(usage: &Value) -> Value {
     let read = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-    usage_value(read("prompt_tokens"), read("completion_tokens"))
+    // The counters the chat route put in its own detail objects — always present
+    // for this route, which asks for them (`report_prompt_cache`) independently of
+    // `--enable-cache-report`. An absent detail is a zero, as Python's serializer
+    // leaves it when `prompt_tokens_details` is null.
+    let detail = |parent: &str, key: &str| {
+        usage
+            .get(parent)
+            .and_then(|details| details.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    usage_value(
+        read("prompt_tokens"),
+        read("completion_tokens"),
+        detail("prompt_tokens_details", "cached_tokens"),
+        detail("completion_tokens_details", "reasoning_tokens"),
+    )
 }
 
-/// Responses usage.
+/// Responses usage, with the scheduler's real cache-hit and reasoning counts.
 ///
-/// ponytail: `reasoning_tokens` stays 0 — the pipeline reports no trace / answer
-/// token split, so it cannot be stated honestly until it does.
-fn usage_value(prompt: u64, completion: u64) -> Value {
+/// Both arrive UNGATED here: this route is mounted with
+/// `enable_prompt_tokens_details=True`, so `--enable-cache-report` decides what
+/// CHAT reports and nothing else. The fields themselves are required by the SDK's
+/// `InputTokensDetails` / `OutputTokensDetails`, so a zero is spelled, not omitted.
+fn usage_value(prompt: u64, completion: u64, cached: u64, reasoning: u64) -> Value {
     json!({
         "input_tokens": prompt,
-        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": 0},
         "output_tokens": completion,
-        "output_tokens_details": {"reasoning_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": reasoning},
         "total_tokens": prompt.saturating_add(completion),
     })
 }
@@ -1414,6 +1443,26 @@ fn response_events(
                     .to_owned();
                 for event in state.close_broken() {
                     yield event;
+                }
+                // A scheduler abort is terminal for the chat stream, but the route
+                // still reports what the turn billed in the ONE frame right after the
+                // error — the producer suppresses everything else once it has failed,
+                // so a single look-ahead is enough and it cannot wait on a trailing
+                // frame: `[DONE]` or the end of the stream ends the search, and a turn
+                // that produced no output sends no usage frame at all, so nothing is
+                // invented here. A later content frame is dropped, never re-emitted.
+                if let Some(frame) = chunks.next().await {
+                    if frame != "[DONE]" {
+                        if let Ok(frame) = serde_json::from_str::<Value>(&frame) {
+                            let empty_choices = frame
+                                .get("choices")
+                                .and_then(Value::as_array)
+                                .is_none_or(|choices| choices.is_empty());
+                            if let Some(usage) = frame.get("usage").filter(|_| empty_choices) {
+                                state.usage = Some(chat_usage(usage));
+                            }
+                        }
+                    }
                 }
                 let usage = state.usage.take();
                 yield state.lifecycle(
