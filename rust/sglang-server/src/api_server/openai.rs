@@ -95,6 +95,23 @@ pub(super) fn unix_seconds_u32() -> u32 {
     u32::try_from(unix_seconds()).unwrap_or(u32::MAX)
 }
 
+/// SGLang's `UsageInfo` carries the reasoning split on `usage.reasoning_tokens` as
+/// well as in the OpenAI details object, and pydantic writes the field even when it is
+/// 0. The Dynamo / `async-openai` response types the OpenAI routes are built on have
+/// no such field, so both usage serializers add it here — one compatibility fix, no
+/// new surface: chat (unary and streamed) and the legacy completions wire alike.
+pub(super) fn add_sglang_usage_reasoning(value: &mut serde_json::Value) {
+    let Some(usage) = value.get_mut("usage").and_then(serde_json::Value::as_object_mut) else {
+        return;
+    };
+    let reasoning = usage
+        .get("completion_tokens_details")
+        .and_then(|details| details.get("reasoning_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    usage.insert("reasoning_tokens".into(), serde_json::json!(reasoning));
+}
+
 /// The OpenAI error payload.
 pub(super) fn error_payload(code: StatusCode, message: impl Into<String>) -> serde_json::Value {
     let message = message.into();

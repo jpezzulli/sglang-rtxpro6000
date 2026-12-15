@@ -42,11 +42,13 @@ use super::{
 };
 use super::tools::{declared_tools, replayed_identities};
 use crate::api_server::openai::test_utils::{
-    app_state, body_json, chatml_formatter, chunk, chunk_finishing, mock_scheduler, post_json,
-    senders, senders_closed, take_generate,
+    app_state, body_json, chatml_formatter, chunk, chunk_counted, chunk_finishing, mock_scheduler,
+    post_json, senders, senders_closed, take_generate,
 };
 use crate::message::config::ServerArgs;
+use crate::message::response::ResponseItem;
 use crate::tokenizer_manager::wiring::{AbortSource, Senders};
+use crate::utils::error::Error;
 
 /// The route's own failure carries no `Debug`, so unwrap through its message.
 fn messages(request: Value) -> Vec<Value> {
@@ -271,6 +273,208 @@ async fn unary_turn_round_trips_through_the_mock_scheduler() {
     assert_eq!(value["usage"]["input_tokens"], 5);
     assert_eq!(value["usage"]["output_tokens"], 1);
     assert_eq!(value["usage"]["total_tokens"], 6);
+}
+
+/// The router again, launched with `--enable-cache-report` — the flag that decides
+/// whether a prompt-cache hit is a billing fact for CHAT (Responses ignores it, see
+/// `unary_turn_reports_the_real_cached_and_reasoning_counts`).
+fn cache_reporting_app(senders: Senders) -> Router<()> {
+    let state = Arc::new(AppState {
+        senders,
+        response_buf: 8,
+        server_args: Arc::new(ServerArgs {
+            served_model_name: "model".into(),
+            tool_call_parser: None,
+            enable_cache_report: true,
+            ..Default::default()
+        }),
+        chat_formatter: Some(chatml_formatter()),
+        response_activity: Default::default(),
+    });
+    routes().with_state(state)
+}
+
+/// The stateless Responses reply reports the scheduler's counters: the cache hit and
+/// the reasoning split that were both hardcoded zeros until the egress carried them.
+/// In BOTH launcher modes — this route is mounted with
+/// `enable_prompt_tokens_details=True`, so `--enable-cache-report` (a chat decision)
+/// cannot hide the hit here. Two frames of one turn repeat the same cumulative
+/// cached count, so the 2 below is stated once for the prompt however many frames
+/// carry it.
+#[tokio::test]
+async fn unary_turn_reports_the_real_cached_and_reasoning_counts() {
+    for with_chat_cache_report in [false, true] {
+        let (senders, mock) = mock_scheduler();
+        let router = if with_chat_cache_report {
+            cache_reporting_app(senders)
+        } else {
+            app(senders, None)
+        };
+        let served = post(router, json!({"input": "capital of France?"})).await;
+        let (rid, sink, _) = take_generate(&mock).await;
+        sink.try_send(chunk_counted(rid.as_str(), "Par", false, 2, 1))
+            .unwrap();
+        sink.try_send(chunk_counted(rid.as_str(), "is", true, 2, 5))
+            .unwrap();
+
+        let value = body_json(served.await.unwrap()).await;
+        assert_eq!(value["usage"]["input_tokens"], 5, "{with_chat_cache_report}");
+        assert_eq!(value["usage"]["output_tokens"], 2);
+        assert_eq!(
+            value["usage"]["input_tokens_details"]["cached_tokens"], 2,
+            "the Responses route reports the hit whichever way chat was launched"
+        );
+        assert_eq!(value["usage"]["input_tokens_details"]["cache_write_tokens"], 0);
+        assert_eq!(value["usage"]["output_tokens_details"]["reasoning_tokens"], 5);
+        assert_eq!(value["usage"]["total_tokens"], 7);
+    }
+}
+
+/// The streamed reply maps the chat usage chunk onto the Responses shape, so the
+/// counters ride `prompt_tokens_details` / `completion_tokens_details` there too —
+/// and a turn with no counters stated reports zeros rather than dropping the
+/// detail objects the SDK requires. The route asks the chat stream for the details
+/// (`report_prompt_cache`), so a null detail here means the scheduler stated no hit,
+/// not that the launcher withheld it.
+#[tokio::test]
+async fn streamed_usage_maps_both_detail_objects() {
+    for (key, expected) in [
+        (
+            json!({"cached_tokens": 2, "audio_tokens": null}),
+            json!({"cached_tokens": 2, "cache_write_tokens": 0}),
+        ),
+        (Value::Null, json!({"cached_tokens": 0, "cache_write_tokens": 0})),
+    ] {
+        let turn = plan(&app_state(senders()), &json!({"input": "hi"}))
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        let (termination, receiver) = oneshot::channel();
+        termination.send("stop".to_owned()).unwrap();
+        let usage = json!({
+            "prompt_tokens": 5,
+            "completion_tokens": 3,
+            "total_tokens": 8,
+            "prompt_tokens_details": key,
+            "completion_tokens_details": {"reasoning_tokens": 4},
+        });
+        let chunks = futures::stream::iter([
+            json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "choices": [
+                {"index": 0, "delta": {"content": "Paris"}, "finish_reason": "stop"}
+            ]})
+            .to_string(),
+            json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "choices": [],
+                   "usage": usage})
+            .to_string(),
+            "[DONE]".to_owned(),
+        ]);
+        let seen: Vec<(String, Value)> =
+            super::response_events(turn, chunks, Some(receiver)).collect().await;
+        let terminal = &seen.last().unwrap().1["response"];
+        assert_eq!(terminal["status"], "completed");
+        let reported = &terminal["usage"];
+        assert_eq!(reported["input_tokens_details"], expected, "{key}");
+        assert_eq!(reported["output_tokens_details"]["reasoning_tokens"], 4);
+        assert_eq!(reported["total_tokens"], 8);
+    }
+}
+
+/// The same counters on a STREAMED turn, end to end through the route (not a
+/// hand-written chat frame): the chat stream the Responses route consumes is asked
+/// for the details whatever `--enable-cache-report` says, and the terminal event
+/// reports them once.
+#[tokio::test]
+async fn streamed_turn_reports_the_real_cached_and_reasoning_counts() {
+    let (senders, mock) = mock_scheduler();
+    let served = post(app(senders, None), json!({"input": "hi", "stream": true})).await;
+    let (rid, sink, _) = take_generate(&mock).await;
+    sink.try_send(chunk_counted(rid.as_str(), "Par", false, 2, 1)).unwrap();
+    sink.try_send(chunk_counted(rid.as_str(), "is", true, 2, 5)).unwrap();
+
+    let seen = events(&read_all(served.await.unwrap()).await);
+    let terminal = &seen.last().unwrap().1["response"];
+    assert_eq!(terminal["status"], "completed");
+    assert_eq!(terminal["usage"]["input_tokens_details"]["cached_tokens"], 2);
+    assert_eq!(terminal["usage"]["output_tokens_details"]["reasoning_tokens"], 5);
+    assert_eq!(terminal["usage"]["output_tokens"], 2);
+    assert_eq!(terminal["usage"]["input_tokens"], 5);
+}
+
+/// A scheduler abort's terminal usage survives into the ONE `response.failed`
+/// event: the usage frame that follows the error is folded in (cache hit and
+/// reasoning included), a later content frame is dropped rather than emitted, and a
+/// stream that never states a snapshot invents nothing.
+#[tokio::test]
+async fn a_failed_stream_keeps_the_final_usage() {
+    let content = json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "choices": [
+        {"index": 0, "delta": {"content": "Par"}, "finish_reason": null}
+    ]});
+    let error = json!({"error": {
+        "message": "timed out", "type": "InternalServerError", "code": 504
+    }});
+    let usage = json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "choices": [],
+           "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6,
+                     "prompt_tokens_details": {"cached_tokens": 3, "audio_tokens": null},
+                     "completion_tokens_details": {"reasoning_tokens": 2}}});
+    for (tail, expected_cached) in [
+        (vec![usage.to_string()], json!(3)),
+        // The turn is over, so the frame after the error is dropped — and it is not
+        // mistaken for a usage snapshot.
+        (vec![content.to_string(), usage.to_string()], Value::Null),
+        (vec![], Value::Null),
+    ] {
+        let turn = plan(&app_state(senders()), &json!({"input": "hi"}))
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        let (termination, receiver) = oneshot::channel();
+        drop(termination);
+        let head = vec![content.to_string(), error.to_string()];
+        let chunks = futures::stream::iter(head.into_iter().chain(tail));
+        let seen: Vec<(String, Value)> =
+            super::response_events(turn, chunks, Some(receiver)).collect().await;
+
+        let deltas = seen
+            .iter()
+            .filter(|(kind, _)| kind == "response.output_text.delta")
+            .count();
+        assert_eq!(deltas, 1, "the streamed content once, a dropped frame never: {seen:?}");
+        let (kind, payload) = seen.last().unwrap();
+        assert_eq!(kind, "response.failed");
+        let response = &payload["response"];
+        assert_eq!(response["status"], "failed", "still one failed terminal");
+        assert_eq!(response["error"]["message"], "timed out", "original error kept");
+        assert_eq!(response["usage"]["input_tokens_details"]["cached_tokens"], expected_cached);
+        let expected_reasoning = if expected_cached.is_null() { Value::Null } else { json!(2) };
+        assert_eq!(
+            response["usage"]["output_tokens_details"]["reasoning_tokens"],
+            expected_reasoning,
+            "the split rides the cache hit, or neither is stated"
+        );
+    }
+}
+
+/// And through the real route: a scheduler error with no output at all fails the
+/// response with the error it reported and NO usage object — the all-zero aggregate the
+/// chat producer used to hand over looked exactly like a measured zero.
+#[tokio::test]
+async fn a_failed_stream_without_any_output_invents_no_usage() {
+    let (senders, mock) = mock_scheduler();
+    let served = post(app(senders, None), json!({"input": "hi", "stream": true})).await;
+    let (_, sink, _) = take_generate(&mock).await;
+    sink
+        .try_send(ResponseItem::Error(Error::Internal("backend died".into())))
+        .unwrap();
+
+    let seen = events(&read_all(served.await.unwrap()).await);
+    let (kind, payload) = seen.last().unwrap();
+    assert_eq!(kind, "response.failed");
+    let response = &payload["response"];
+    assert_eq!(response["status"], "failed");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("backend died")),
+        "the reported error is passed through: {response}"
+    );
+    assert_eq!(response["output"], json!([]), "nothing was produced");
+    assert!(response["usage"].is_null(), "no usage claim: {response}");
 }
 
 /// A bare scheduler abort — no status code, so chat reads it as a plain stop —
