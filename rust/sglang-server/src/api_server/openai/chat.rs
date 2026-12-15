@@ -25,6 +25,7 @@ use dynamo_protocols::types::{
 };
 use futures::StreamExt;
 use tokio::sync::mpsc;
+use sglang_mm::driver::MAX_ITEMS_PER_REQUEST;
 
 use super::super::guard::AbortGuard;
 use super::completions::completion_usage;
@@ -39,7 +40,7 @@ use super::{
 };
 use crate::message::config::{DefaultSamplingParams, ServerArgs};
 use crate::message::ids::Rid;
-use crate::message::request::GenerateRequest;
+use crate::message::request::{GenerateRequest, HeapBytes, MmData, check_broadcast_budget};
 use crate::message::response::{ChunkExtras, ResponseItem};
 use crate::message::sampling::SamplingParams;
 use crate::message::types::OneOrMany;
@@ -68,10 +69,39 @@ async fn chat_completions(
     if request.messages.is_empty() {
         return openai_error(StatusCode::BAD_REQUEST, "messages cannot be empty", false);
     }
-    if serde_json::to_value(&request.messages).is_ok_and(|messages| contains_media(&messages)) {
+    // Media parts become the ordered image sources of the native MM pipeline
+    // below. Anything this route cannot hand to that pipeline — video, audio,
+    // file, a URL that would need a fetch, media outside a user turn — is a 400
+    // here, so the chat path never issues an I/O request.
+    let messages = match serde_json::to_value(&request.messages) {
+        Ok(messages) => messages,
+        Err(error) => {
+            return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false);
+        }
+    };
+    let images = match chat_image_data(&messages) {
+        Ok(images) => images,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, false),
+    };
+    // The pipeline's own per-request item budget: the same borrowed constant the
+    // native prefetch layer charges (`api_server::prefetch`), applied here so an
+    // over-budget request is a 400 before the render, before any choice is
+    // submitted and before the stream opens — not an MM worker error holding 65
+    // decoded images.
+    if images.len() > MAX_ITEMS_PER_REQUEST {
         return openai_error(
             StatusCode::BAD_REQUEST,
-            "image, audio, video, and file message content is not supported",
+            format!("multimodal request exceeds {MAX_ITEMS_PER_REQUEST} media items"),
+            false,
+        );
+    }
+    // The MM Encoding branch runs only for a multimodal model
+    // (`to_scheduler`'s `mm.enabled`), which would otherwise ignore `image_data`
+    // and answer from a prompt still holding its placeholders: reject here.
+    if !images.is_empty() && !state.server_args.model_is_multimodal() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "image content requires a multimodal model",
             false,
         );
     }
@@ -163,6 +193,15 @@ async fn chat_completions(
 
     let stream = request.stream.unwrap_or(false);
     let n = request.n.unwrap_or(1) as usize;
+    // Every choice carries its own copy of the media, so this is a broadcast and
+    // pays the native path's clone budget — `n == 1` is not a broadcast and is
+    // never charged. Checked once, before the first submission.
+    let image_data = chat_image_payload(&images);
+    if let Some(image_data) = image_data.as_ref()
+        && let Err(error) = check_broadcast_budget(image_data.heap_bytes(), n, "image_data")
+    {
+        return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false);
+    }
     let want_logprobs = request.logprobs.unwrap_or(false);
     let parallel_tool_calls = request.parallel_tool_calls.unwrap_or(true);
     let stream_tool_choice = request.tool_choice.clone();
@@ -195,6 +234,9 @@ async fn chat_completions(
             // Rendered templates own their special tokens — the pool must not
             // add another BOS/EOS (Python's `add_special_tokens=False`).
             skip_special_tokens: true,
+            // The same `image_data` a native `/generate` call would carry, so the
+            // request enters the pipeline through the one door that exists.
+            mm: image_data.as_ref().map(chat_mm),
             sampling_params: sampling.clone(),
             stream,
             return_logprob: want_logprobs,
@@ -245,6 +287,128 @@ async fn chat_completions(
         )
         .await
     }
+}
+
+/// Ordered in-memory image sources of an OpenAI chat request, ready for
+/// `GenerateRequest::mm.image_data` (the native `/generate` MM pipeline takes
+/// `data:` URLs as plain strings).
+///
+/// Takes the serialized `messages` so the walk is the same one
+/// [`super::contains_media`] already performs, and so a caller can pass either
+/// the parsed request or raw JSON. Only `image_url` parts of `user` messages are
+/// accepted, and only as inline `data:` URLs of PNG/JPEG bytes: every other
+/// media kind, every other role and every URL scheme that would need a fetch is
+/// an explicit error, so nothing here ever touches the network or the disk.
+/// The route checks only the declared content type; the worker decodes the
+/// actual bytes and applies its own format policy.
+///
+/// The order of the returned sources is the order the chat template emits its
+/// image placeholders (message order, then part order), which is
+/// what the MM worker's placeholder expansion requires.
+pub(super) fn chat_image_data(
+    messages: &serde_json::Value,
+) -> Result<Vec<String>, String> {
+    let mut images = Vec::new();
+    // Text-only turns — every request this endpoint served before images — take
+    // the same cheap walk `contains_media` already performed.
+    if !contains_media(messages) {
+        return Ok(images);
+    }
+    for message in messages.as_array().into_iter().flatten() {
+        let parts = match message.get("content") {
+            Some(serde_json::Value::Array(parts)) => parts.as_slice(),
+            // A string (or absent) content carries no media.
+            _ => continue,
+        };
+        // Media outside a user turn has no place in the rendered prompt for the
+        // vision encoder to bind to (the Froggeric template raises for system
+        // images outright), so it stays rejected.
+        let user = message.get("role").and_then(serde_json::Value::as_str) == Some("user");
+        for part in parts {
+            let Some(part) = part.as_object() else {
+                continue;
+            };
+            // The `type` tag is the discriminator (`#[serde(tag = "type")]`);
+            // a bare payload key is the fallback the template itself sniffs.
+            let kind = part
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .filter(|kind| *kind != "text")
+                .or_else(|| {
+                    ["image_url", "image"]
+                        .into_iter()
+                        .find(|key| part.contains_key(*key))
+                })
+                .unwrap_or("text");
+            if kind == "text" {
+                continue;
+            }
+            if kind != "image_url" && kind != "image" {
+                // `video_url` / `input_audio` / `audio_url` / `file` and any
+                // other part all land here: this pipeline has one media kind.
+                return Err(format!("{kind} message content is not supported"));
+            }
+            if !user {
+                return Err("images are only supported in user messages".to_string());
+            }
+            let url = part
+                .get("image_url")
+                .and_then(|image| image.get("url"))
+                .or_else(|| part.get("image"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "image message content must carry a data: URL".to_string())?;
+            if !is_inline_image_data_url(url) {
+                return Err(
+                    "unsupported image source: only inline data:image/png and data:image/jpeg \
+                     base64 URLs are supported; remote and file URLs are never fetched"
+                        .to_string(),
+                );
+            }
+            images.push(url.to_owned());
+        }
+    }
+    Ok(images)
+}
+
+/// An in-memory PNG/JPEG `data:` URL — the only image source this endpoint
+/// resolves, because it needs no I/O (the MM worker decodes the base64 inline).
+pub(super) fn is_inline_image_data_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("data:image/") else {
+        return false;
+    };
+    let Some(mime) = rest.split([';', ',']).next() else {
+        return false;
+    };
+    matches!(mime, "png" | "jpeg" | "jpg")
+        && rest[mime.len()..]
+            .strip_prefix(";base64,")
+            .is_some_and(|base64| !base64.is_empty())
+}
+
+/// The ordered image sources in the shape a native `/generate` body's
+/// `image_data` takes — an `rmpv` array of the source strings, `None` for the
+/// text-only case — so the chat route feeds the existing MM worker pool instead
+/// of a text-only stand-in and the request reaches the scheduler with its media
+/// attached. Packed once per request; each choice takes its own copy, exactly as
+/// `into_requests` broadcasts one scalar `image_data` across a batch.
+fn chat_image_payload(images: &[String]) -> Option<rmpv::Value> {
+    (!images.is_empty()).then(|| {
+        rmpv::Value::Array(
+            images
+                .iter()
+                .map(|url| rmpv::Value::from(url.as_str()))
+                .collect(),
+        )
+    })
+}
+
+/// One choice's copy of the packed sources — a text request's `mm` stays `None`,
+/// exactly as it was before images.
+fn chat_mm(image_data: &rmpv::Value) -> Box<MmData> {
+    Box::new(MmData {
+        image_data: Some(image_data.clone()),
+        ..Default::default()
+    })
 }
 
 /// Render the chat template for an OpenAI request, mapping a missing
@@ -850,11 +1014,28 @@ pub(super) fn chat_logprobs(extras: Option<&ChunkExtras>) -> ChatChoiceLogprobs 
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_utils::{chat_submitted, chunk, senders};
-    use super::{
-        SamplingDefaults, chat_event_stream, chat_logprobs, chat_sampling_params,
-        merge_template_stops, unary_chat,
+    use super::super::AppState;
+    use super::super::template::ChatFormatter;
+    use super::super::test_utils::{
+        body_json, chat_submitted, chunk, post_json, senders, server_args,
     };
+    use super::{
+        SamplingDefaults, chat_event_stream, chat_image_data, chat_image_payload, chat_logprobs,
+        chat_sampling_params, merge_template_stops, routes, unary_chat,
+    };
+    use crate::message::config::{ModelConfig, ServerArgs};
+    use crate::message::request::RequestKind;
+    use crate::message::request::{MAX_BROADCAST_CLONE_BYTES, HeapBytes, check_broadcast_budget};
+
+    /// Exactly what the route does with the packed payload before submitting.
+    fn chat_over_budget(per_choice: usize, choices: usize) -> Option<String> {
+        check_broadcast_budget(per_choice, choices, "image_data")
+            .err()
+            .map(|error| error.to_string())
+    }
+    use crate::tokenizer_manager::wiring::{Senders, TmEvent};
+    use std::sync::Arc;
+    use sglang_mm::driver::MAX_ITEMS_PER_REQUEST;
     use crate::api_server::guard::AbortGuard;
     use crate::message::config::DefaultSamplingParams;
     use crate::message::response::ChunkExtras;
@@ -1005,6 +1186,383 @@ mod tests {
                 .unwrap()
                 .max_new_tokens,
             None
+        );
+    }
+
+    /// Two ordered images with interleaved text, straight off the OpenAI wire
+    /// shape: the sources come back in placeholder order, text parts ignored.
+    #[test]
+    fn chat_image_data_keeps_interleaved_order() {
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        let jpeg = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+        let messages = serde_json::json!([{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "before"},
+                {"type": "image_url", "image_url": {"url": jpeg}},
+                {"type": "text", "text": "between"},
+                {"type": "image_url", "image_url": {"url": png, "detail": "high"}},
+                {"type": "text", "text": "after"}
+            ]
+        }]);
+        assert_eq!(chat_image_data(&messages).unwrap(), vec![jpeg, png]);
+
+        // A plain string turn and an image-free multi-turn conversation (tool
+        // turns included) carry no images and stay an error-free no-op.
+        let text_only = serde_json::json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "content": "42", "tool_call_id": "c1"}
+        ]);
+        assert!(chat_image_data(&text_only).unwrap().is_empty());
+    }
+
+    /// Anything the pipeline would have to fetch, decode as another media type,
+    /// or hang on another mime is rejected at the route, before a token is spent.
+    #[test]
+    fn chat_image_data_rejects_http_and_other_media() {
+        let with = |part: serde_json::Value| {
+            serde_json::json!([{"role": "user", "content": [part]}])
+        };
+        let err = chat_image_data(&with(serde_json::json!(
+            {"type": "image_url", "image_url": {"url": "https://x.example/y.png"}}
+        )))
+        .err()
+        .unwrap();
+        assert!(err.contains("unsupported image source"), "{err}");
+
+        // Other schemes and mimes are the same rejection; only inline PNG/JPEG
+        // survives.
+        for url in [
+            "http://x/y.png",
+            "file:///tmp/y.png",
+            "data:image/gif;base64,R0lGOD",
+            "data:image/png;charset=utf8,R0lGOD",
+            "data:image/png;base64,",
+            "iVBORw0KGgo",
+        ] {
+            let err = chat_image_data(&with(serde_json::json!(
+                {"type": "image_url", "image_url": {"url": url}}
+            )))
+            .err()
+            .unwrap();
+            assert!(err.contains("unsupported image source"), "{url}: {err}");
+        }
+
+        // Non-image media and non-user turns keep the blanket rejection.
+        for kind in ["video_url", "input_audio", "audio_url", "file"] {
+            let err = chat_image_data(&with(serde_json::json!({"type": kind, kind: {}})))
+                .err()
+                .unwrap();
+            assert!(err.contains("not supported"), "{kind}: {err}");
+        }
+        let system_image = serde_json::json!([{
+            "role": "system",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+        }]);
+        let err = chat_image_data(&system_image).err().unwrap();
+        assert!(err.contains("user messages"), "{err}");
+    }
+
+    /// The Froggeric profile the Qwen3.8 Flash-Next configs select, loaded
+    /// through the same `--chat-template` file path the server uses, so the
+    /// placeholders the route must preserve are the model's real ones rather
+    /// than a fixture's approximation of them.
+    const FROGGERIC: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../configs/pennyroyal/templates/froggeric-v22.5.jinja"
+    );
+
+    fn vision_formatter() -> ChatFormatter {
+        // `--chat-template <file>.jinja` still reads a tokenizer config first,
+        // so the test supplies the empty one a bare model path would provide.
+        let config = std::env::temp_dir()
+            .join(format!("sglang-chat-image-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&config, "{}").unwrap();
+        let formatter = super::super::template::load_chat_formatter(
+            Some(config.to_str().unwrap()),
+            None,
+            Some(FROGGERIC),
+        )
+        .unwrap();
+        std::fs::remove_file(&config).ok();
+        formatter
+    }
+
+    /// The image placeholder of that template, read back out of its own source:
+    /// the single-quoted literal of the image branch that is not the `Picture N`
+    /// label. Hardcoding the token here would only ever restate the template.
+    fn vision_placeholder() -> String {
+        let source = std::fs::read_to_string(FROGGERIC).unwrap();
+        let image_branch = source
+            .split("item.type == 'image'")
+            .nth(1)
+            .and_then(|rest| rest.split("item.type == 'video'").next())
+            .expect("the template's image branch");
+        image_branch
+            .split("{{- '")
+            .skip(1)
+            .filter_map(|rest| rest.split('\'').next())
+            .find(|literal| literal.starts_with('<'))
+            .expect("the image placeholder literal")
+            .to_string()
+    }
+
+    /// The served model must be multimodal or the route rejects images: the
+    /// scheduler's own config slice is what the route reads.
+    fn mm_server_args() -> Arc<ServerArgs> {
+        Arc::new(ServerArgs {
+            served_model_name: "model".into(),
+            model_config: ModelConfig {
+                is_multimodal: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    /// A real 1x1 PNG, so the payload the route forwards is one a decoder accepts.
+    const PNG_1X1: &str = concat!(
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8",
+        "z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    );
+
+    /// How long a route test waits for the submission before calling a hang.
+    const RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// The route lowering of a real typed Chat request: the rendered prompt
+    /// keeps the template's image placeholders — interleaved with the text
+    /// parts, in order, one per image — and the scheduler payload carries the
+    /// same sources in `image_data`, exactly as a native `/generate` body would
+    /// (not a text-only stand-in), with the earlier tool turn intact.
+    #[tokio::test]
+    async fn chat_route_submits_images_through_the_native_mm_path() {
+        let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
+        let jpeg = concat!(
+            "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQN",
+            "DAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEB",
+            "AREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAv/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
+        );
+        let png = PNG_1X1;
+        let state = Arc::new(AppState {
+            senders: Senders {
+                tok_manager_tx: tm_tx,
+                abort_tx: flume::unbounded().0,
+                tokenizer_tx: flume::unbounded().0,
+                detokenizer_tx: vec![],
+            },
+            response_buf: 8,
+            server_args: mm_server_args(),
+            chat_formatter: Some(vision_formatter()),
+            response_activity: Default::default(),
+        });
+        let body = serde_json::json!({
+            "model": "model",
+            "messages": [
+                {"role": "tool", "tool_call_id": "c1", "content": "weather-tool said sunny"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "first: "},
+                    {"type": "image_url", "image_url": {"url": jpeg}},
+                    {"type": "text", "text": " then: "},
+                    {"type": "image_url", "image_url": {"url": png, "detail": "high"}}
+                ]}
+            ]
+        });
+        let task = tokio::spawn(post_json(
+            routes().with_state(state),
+            "/v1/chat/completions",
+            body,
+        ));
+
+        let intake = tokio::time::timeout(RECV_TIMEOUT, tm_rx.recv_async())
+            .await
+            .expect("the route submits or the test hangs")
+            .expect("the tm inbox stays open");
+        let TmEvent::Intake(request) = intake else {
+            panic!("chat must submit a request");
+        };
+        let RequestKind::Generate(generated) = request.kind else {
+            panic!("chat must submit a generate request");
+        };
+        // Nothing answers the choice, so stop the handler now that the payload
+        // is in hand.
+        task.abort();
+
+        let prompt = generated.text.expect("a rendered prompt");
+        assert!(prompt.contains("weather-tool said sunny"), "{prompt}");
+        let markers: Vec<usize> = prompt
+            .match_indices(vision_placeholder().as_str())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(markers.len(), 2, "one placeholder per image: {prompt}");
+        assert!(
+            markers[0] > prompt.find("first: ").unwrap()
+                && markers[0] < prompt.find(" then: ").unwrap()
+                && markers[1] > prompt.find(" then: ").unwrap(),
+            "placeholders stay where the parts were: {prompt}"
+        );
+
+        let mm = generated.mm.expect("images ride the mm path");
+        assert!(mm.video_data.is_none() && mm.audio_data.is_none());
+        let image_data = mm.image_data.expect("image_data");
+        let urls: Vec<&str> = image_data
+            .as_array()
+            .expect("a list of sources")
+            .iter()
+            .map(|url| url.as_str().expect("a string source"))
+            .collect();
+        assert_eq!(urls, vec![jpeg, png], "ordered, unmodified data URLs");
+        assert!(generated.skip_special_tokens, "the template owns specials");
+    }
+
+    /// A text model gets a 400, not a silent downgrade: the scheduler ignores
+    /// `image_data` when the served model is not multimodal, so the only
+    /// honest answer is a rejection, and it must happen before submission.
+    #[tokio::test]
+    async fn chat_route_rejects_images_for_a_text_model() {
+        let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
+        let state = Arc::new(AppState {
+            senders: Senders {
+                tok_manager_tx: tm_tx,
+                abort_tx: flume::unbounded().0,
+                tokenizer_tx: flume::unbounded().0,
+                detokenizer_tx: vec![],
+            },
+            response_buf: 8,
+            server_args: server_args(),
+            chat_formatter: Some(vision_formatter()),
+            response_activity: Default::default(),
+        });
+        let response = post_json(
+            routes().with_state(state),
+            "/v1/chat/completions",
+            serde_json::json!({"model": "model", "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": PNG_1X1}}
+            ]}]}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value = body_json(response).await;
+        assert_eq!(
+            value["error"]["message"],
+            "image content requires a multimodal model"
+        );
+        assert!(
+            tm_rx.try_recv().is_err(),
+            "a rejected request never reaches the scheduler"
+        );
+    }
+
+    /// A normal text request is unaffected: prompt rendered, no mm payload.
+    #[tokio::test]
+    async fn chat_route_leaves_a_text_request_mm_free() {
+        let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
+        let state = Arc::new(AppState {
+            senders: Senders {
+                tok_manager_tx: tm_tx,
+                abort_tx: flume::unbounded().0,
+                tokenizer_tx: flume::unbounded().0,
+                detokenizer_tx: vec![],
+            },
+            response_buf: 8,
+            server_args: mm_server_args(),
+            chat_formatter: Some(vision_formatter()),
+            response_activity: Default::default(),
+        });
+        let task = tokio::spawn(post_json(
+            routes().with_state(state),
+            "/v1/chat/completions",
+            serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}]}),
+        ));
+        let intake = tokio::time::timeout(RECV_TIMEOUT, tm_rx.recv_async())
+            .await
+            .expect("the route submits or the test hangs")
+            .expect("the tm inbox stays open");
+        let TmEvent::Intake(request) = intake else {
+            panic!("chat must submit a request");
+        };
+        task.abort();
+        let RequestKind::Generate(generated) = request.kind else {
+            panic!("chat must submit a generate request");
+        };
+        assert!(generated.text.as_deref().unwrap().contains("hi"));
+        assert!(generated.mm.is_none(), "a text turn gets no mm payload");
+    }
+
+    /// Parallel choices broadcast the packed media, so they pay the native
+    /// broadcast budget — the same ceiling, the same heap walk, no new knob.
+    /// Bounded on purpose: a small payload times enough choices trips it, so the
+    /// test never has to allocate the 64 MiB itself.
+    #[test]
+    fn image_choices_pay_the_native_broadcast_budget() {
+        let images = vec!["u".repeat(1 << 12), "v".repeat(1 << 12)];
+        let payload = chat_image_payload(&images).expect("both sources pack");
+        let per_choice = payload.heap_bytes();
+        // The shared walk, not a route-side estimate.
+        assert!(per_choice >= 1 << 13);
+
+        // One choice is not a broadcast, so it is never charged at all.
+        assert!(chat_over_budget(per_choice, 1).is_none());
+        // The largest number of copies that still fits, and one more past it:
+        // the ceiling is the native "MAX_BROADCAST_CLONE_BYTES", quoted not re-derived.
+        let fits = MAX_BROADCAST_CLONE_BYTES / per_choice;
+        assert!(chat_over_budget(per_choice, fits).is_none());
+        let message = chat_over_budget(per_choice, fits + 2).expect("extra copies overflow");
+        assert!(message.contains("image_data"), "{message}");
+        assert!(message.contains("broadcast"), "{message}");
+    }
+
+    /// The item budget is admission, not a worker error: one request carrying a
+    /// source past the pipeline constant is a 400 with nothing submitted, so no
+    /// render, no decode, no stream. Sized off the constant, so the payload the
+    /// test builds stays tiny.
+    #[tokio::test]
+    async fn chat_route_rejects_too_many_images_before_submitting() {
+        let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
+        let state = Arc::new(AppState {
+            senders: Senders {
+                tok_manager_tx: tm_tx,
+                abort_tx: flume::unbounded().0,
+                tokenizer_tx: flume::unbounded().0,
+                detokenizer_tx: vec![],
+            },
+            response_buf: 8,
+            server_args: mm_server_args(),
+            chat_formatter: Some(vision_formatter()),
+            response_activity: Default::default(),
+        });
+        let images: Vec<serde_json::Value> = (0..=MAX_ITEMS_PER_REQUEST)
+            .map(|index| {
+                serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:image/png;base64,AA{index}=")}
+                })
+            })
+            .collect();
+        // Bounded, and asked for the two shapes that would make an accidental
+        // admission hang rather than fail: a stream this test never drains, and
+        // two choices, so a missed cap would park on a responder that does not
+        // exist instead of returning 200.
+        let response = tokio::time::timeout(
+            RECV_TIMEOUT,
+            post_json(
+                routes().with_state(state),
+                "/v1/chat/completions",
+                serde_json::json!({"model": "model", "stream": true, "n": 2,
+                                  "messages": [{"role": "user", "content": images}]}),
+            ),
+        )
+        .await
+        .expect("bounded admission");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value = body_json(response).await;
+        assert_eq!(
+            value["error"]["message"],
+            format!("multimodal request exceeds {MAX_ITEMS_PER_REQUEST} media items")
+        );
+        assert!(
+            tm_rx.try_recv().is_err(),
+            "an over-budget request never reaches the scheduler"
         );
     }
 

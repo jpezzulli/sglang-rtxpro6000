@@ -32,7 +32,7 @@ static MAX_BATCH_REQS_PER_HTTP_REQ: LazyLock<usize> =
 
 /// Hard cap on the total bytes a broadcast value may clone into the batch (see
 /// the `One` arms of the fan-out).
-const MAX_BROADCAST_CLONE_BYTES: usize = 64 << 20;
+pub(crate) const MAX_BROADCAST_CLONE_BYTES: usize = 64 << 20;
 
 /// Live heap per byte of serialized JSON. Measured across shapes at 1.0–7.0×
 /// (`serde_json::Value` pays for enum tags, `String` headers and map nodes that
@@ -734,8 +734,9 @@ impl GenerateRequest {
 /// Fan one scalar-or-list option out to `n` per-item values: absent → `None`
 /// each, a scalar broadcasts, a list must match the batch size.
 /// Bytes a broadcast value costs per clone. Only the heap matters — the inline
-/// part is bounded by the type.
-trait HeapBytes {
+/// part is bounded by the type. `pub(crate)` for the same reason as
+/// [`check_broadcast_budget`]: the chat route charges its payload with this walk.
+pub(crate) trait HeapBytes {
     fn heap_bytes(&self) -> usize;
 }
 impl HeapBytes for bool {
@@ -789,7 +790,13 @@ fn flatten_column<T>(column: Vec<Option<Option<T>>>) -> Vec<Option<T>> {
 }
 
 /// Reject a broadcast whose clones would exceed [`MAX_BROADCAST_CLONE_BYTES`].
-fn check_broadcast_budget(per_clone: usize, n: usize, name: &str) -> Result<(), Error> {
+/// `pub(crate)` because the OpenAI chat route broadcasts its own packed
+/// `image_data` across choices and must charge the same budget, not a new one.
+pub(crate) fn check_broadcast_budget(
+    per_clone: usize,
+    n: usize,
+    name: &str,
+) -> Result<(), Error> {
     // `n == 1` is not a broadcast — there is one value and one prompt, so nothing
     // is duplicated. Charging it here rejected ordinary single requests with a
     // message about a batch they never sent.
