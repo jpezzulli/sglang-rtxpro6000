@@ -13,7 +13,7 @@
 //! An Anthropic turn becomes the OpenAI chat request this same server would
 //! answer, and then runs the chat route's own pieces — nothing is a second copy:
 //! [`prepare_chat_request_with_kwargs`] renders it (template, stops, reasoning
-//! kwargs, tool declarations), [`reasoning_parser_for_prompt`] picks the parser
+//! kwargs, tool declarations), [`reasoning_for_prompt`] picks the parser
 //! the *rendered* prompt asks for, [`chat_sampling`] resolves sampling including
 //! the tool-choice constraint, one [`submit_generation`] carries the
 //! [`AbortGuard`] so a dropped client aborts like a dropped chat stream,
@@ -100,7 +100,7 @@ use super::app::AppState;
 use super::guard::AbortGuard;
 use super::openai::{
     SamplingDefaults, chat_event_stream, chat_sampling, chat_tools, dynamo_tool_choice,
-    prepare_chat_request_with_kwargs, reasoning_parser_for_prompt, submit_generation,
+    prepare_chat_request_with_kwargs, reasoning_for_prompt, submit_generation,
     unix_seconds_u32, unary_chat,
 };
 use crate::message::ids::Rid;
@@ -980,8 +980,8 @@ async fn run(
     };
     // Read after the render: the template layer decides which reasoning parser a
     // composed prompt asks for (the chat route's own rule).
-    let reasoning_parser =
-        reasoning_parser_for_prompt(state.server_args.reasoning_parser.as_deref(), &prompt);
+    let (reasoning_parser, require_reasoning) =
+        reasoning_for_prompt(state.server_args.reasoning_parser.as_deref(), &prompt);
     let tools = chat_tools(&chat);
     let tool_choice = dynamo_tool_choice(&chat.tool_choice);
     let tools_enabled = tools.is_some() && tool_choice != DynamoToolChoice::None;
@@ -1013,6 +1013,7 @@ async fn run(
         text: Some(prompt),
         // The rendered template owns its special tokens (the chat rule).
         skip_special_tokens: true,
+        require_reasoning,
         sampling_params: sampling,
         stream,
         ..Default::default()

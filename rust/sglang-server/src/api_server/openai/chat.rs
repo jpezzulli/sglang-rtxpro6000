@@ -32,7 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::super::guard::AbortGuard;
 use super::completions::completion_usage;
-use super::reasoning::{ReasoningStreamSplitter, split_reasoning_unary};
+use super::reasoning::{QWEN3_PROMPT_OPENED, ReasoningStreamSplitter, split_reasoning_unary};
 use super::tools::{
     apply_tool_constraint, chat_delta, chat_finish_reason, dynamo_parser_name, dynamo_tool_choice,
     parse_chat_tool_calls,
@@ -231,10 +231,9 @@ async fn chat_completions(
     // Python gates the split on `request.separate_reasoning` (default true);
     // the Dynamo request type has no such field, so it is always on when the
     // server was launched with `--reasoning-parser`. The choice is made AFTER
-    // rendering, where the generation suffix is known (see
-    // `reasoning_parser_for_prompt`).
-    let reasoning_parser =
-        reasoning_parser_for_prompt(state.server_args.reasoning_parser.as_deref(), &prompt);
+    // rendering, where the generation suffix is known.
+    let (reasoning_parser, require_reasoning) =
+        reasoning_for_prompt(state.server_args.reasoning_parser.as_deref(), &prompt);
 
     let sampling = match chat_sampling(
         &request,
@@ -305,6 +304,7 @@ async fn chat_completions(
             mm: image_data.as_ref().map(chat_mm),
             sampling_params: sampling.clone(),
             stream,
+            require_reasoning,
             return_logprob: want_logprobs,
             logprob_start_len: -1,
             top_logprobs_num: request.top_logprobs.unwrap_or(0) as i64,
@@ -1813,23 +1813,19 @@ pub(super) fn chat_logprobs(extras: Option<&ChunkExtras>) -> ChatChoiceLogprobs 
     }
 }
 
-/// The configured `--reasoning-parser` for one rendered prompt. Only
-/// `qwen3` can be rewritten: a generation suffix left open — the template
-/// already emitted the thinking opener — makes the plain qwen3 detector
-/// misclassify the leading reasoning, so the internal
-/// `QWEN3_PROMPT_OPENED` selector is chosen for that prompt (the forced
-/// `qwen3-thinking` R1 fallback would swallow a tool envelope that arrives
-/// without a reasoning close). Closed, off, and plain prompts keep `qwen3`;
-/// every other parser name, and no parser, pass through untouched.
-pub(in crate::api_server) fn reasoning_parser_for_prompt(name: Option<&str>, prompt: &str) -> Option<String> {
+/// The output parser and scheduler reasoning requirement for a rendered prompt.
+/// An open `qwen3` suffix means generation starts inside reasoning. The
+/// scheduler uses that disposition for token accounting and to defer any
+/// structured-output grammar until the reasoning close.
+pub(in crate::api_server) fn reasoning_for_prompt(name: Option<&str>, prompt: &str) -> (Option<String>, bool) {
     match name {
         Some("qwen3") if prompt.trim_end().ends_with("\x3cthink\x3e") => {
             // Internal selector (see `reasoning::QWEN3_PROMPT_OPENED`): the
             // forced R1 fallback would swallow a genuine tool envelope that
             // arrives without a reasoning close.
-            Some("qwen3-prompt-opened".to_owned())
+            (Some(QWEN3_PROMPT_OPENED.to_owned()), true)
         }
-        _ => name.map(str::to_owned),
+        _ => (name.map(str::to_owned), false),
     }
 }
 
@@ -1838,7 +1834,8 @@ mod tests {
     use super::super::AppState;
     use super::super::template::ChatFormatter;
     use super::super::test_utils::{
-        body_json, chat_submitted, chunk, chunk_counted, post_json, senders, server_args,
+        body_json, chat_submitted, chunk, chunk_counted, mock_scheduler, post_json, senders, server_args,
+        take_generate,
     };
     use super::{
         SamplingDefaults, chat_event_stream, chat_image_data, chat_image_payload, chat_logprobs,
@@ -2183,6 +2180,106 @@ mod tests {
 
     /// How long a route test waits for the submission before calling a hang.
     const RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    async fn assert_reasoning_header(
+        path: &'static str,
+        body: Value,
+        parser: Option<&str>,
+        generation_suffix: &str,
+        require_reasoning: bool,
+    ) {
+        let (senders, mock) = mock_scheduler();
+        let state = Arc::new(AppState {
+            senders,
+            response_buf: 8,
+            server_args: Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                chat_template: Some(FROGGERIC.into()),
+                reasoning_parser: parser.map(str::to_owned),
+                default_chat_template_kwargs: Some(
+                    crate::message::config::DefaultChatTemplateKwargs(penny_defaults()),
+                ),
+                ..Default::default()
+            }),
+            chat_formatter: Some(vision_formatter()),
+            response_activity: Default::default(),
+        });
+        let task = tokio::spawn(async move {
+            post_json(super::super::routes().with_state(state), path, body).await
+        });
+        let (_, _, request) = tokio::time::timeout(RECV_TIMEOUT, take_generate(&mock))
+            .await
+            .expect("the route must submit a generation request");
+        task.abort();
+
+        let prompt = request.text.as_deref().expect("a rendered prompt");
+        assert!(prompt.ends_with(generation_suffix), "{prompt}");
+        assert_eq!(
+            request.sampling_params.json_schema.as_deref(),
+            Some(r#"{"type":"object"}"#),
+        );
+        let bytes = request.encode_header().unwrap();
+        let header = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+        let fields = header.as_array().unwrap();
+        assert_eq!(fields[3].as_str(), Some(prompt));
+        assert_eq!(fields.len(), 34);
+        assert!(fields[32].is_nil(), "routing_key must precede require_reasoning");
+        assert_eq!(fields[33].as_bool(), Some(require_reasoning));
+    }
+
+    #[tokio::test]
+    async fn chat_reasoning_ingress_uses_the_rendered_generation_suffix() {
+        let opened = "<|im_start|>assistant\n<think>\n";
+        let closed = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        for (content, effort, parser, suffix, required) in [
+            ("hello", Value::Null, Some("qwen3"), opened, true),
+            ("literal <think>", "none".into(), Some("qwen3"), closed, false),
+            ("<|think_off|>", "high".into(), Some("qwen3"), closed, false),
+            ("<|think_on|>", "none".into(), Some("qwen3"), opened, true),
+            ("hello", Value::Null, Some("qwen3-thinking"), opened, false),
+            ("hello", Value::Null, None, opened, false),
+        ] {
+            assert_reasoning_header(
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "model",
+                    "messages": [{"role": "user", "content": content}],
+                    "reasoning_effort": effort,
+                    "response_format": {"type": "json_object"},
+                }),
+                parser,
+                suffix,
+                required,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_reasoning_ingress_uses_the_rendered_generation_suffix() {
+        let opened = "<|im_start|>assistant\n<think>\n";
+        let closed = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        for (content, effort, suffix, required) in [
+            ("hello", "high", opened, true),
+            ("literal <think>", "none", closed, false),
+            ("<|think_off|>", "high", closed, false),
+            ("<|think_on|>", "none", opened, true),
+        ] {
+            assert_reasoning_header(
+                "/v1/responses",
+                serde_json::json!({
+                    "model": "model",
+                    "input": content,
+                    "reasoning": {"effort": effort},
+                    "text": {"format": {"type": "json_object"}},
+                }),
+                Some("qwen3"),
+                suffix,
+                required,
+            )
+            .await;
+        }
+    }
 
     /// The route lowering of a real typed Chat request: the rendered prompt
     /// keeps the template's image placeholders — interleaved with the text

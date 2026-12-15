@@ -408,6 +408,7 @@ impl GenerateBody {
                 sampling_params,
                 stream,
                 // Python `GenerateReqInput` defaults.
+                require_reasoning: false,
                 return_logprob: return_logprob.unwrap_or(false),
                 logprob_start_len: logprob_start_len.unwrap_or(-1),
                 top_logprobs_num: top_logprobs_num.unwrap_or(0),
@@ -622,6 +623,8 @@ pub struct GenerateRequest {
     pub sampling_params: SamplingParams,
     /// Whether the client asked for SSE streaming.
     pub stream: bool,
+    /// Whether generation starts inside the template's reasoning block.
+    pub require_reasoning: bool,
     /// Logprob / hidden-state options. This path bypasses the Python
     /// `TokenizerManager`, so `into_requests` replicates its scalar
     /// normalization. Resolved to concrete values THERE rather than at the wire
