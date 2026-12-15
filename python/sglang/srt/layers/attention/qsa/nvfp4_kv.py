@@ -7,7 +7,7 @@ The NVFP4 recipe stores each full-attention layer as packed E2M1 pairs
 block scale per 16 elements ``[slots, heads, dim/16]``; a value is
 ``e2m1 * block_scale * global_scale`` (flashinfer ``nvfp4_kv_quantize``).
 
-QSA never reads the pool directly: decode/verify/draft gather the selected
+In the default path, decode/verify/draft gather the selected
 top-k rows into a scratch, and prefix chunk-prefill gathers the whole context
 into a packed tensor.  These kernels do the same gathers but dequantize on the
 way, so the scratch keeps its FP8 (or BF16) dtype and every downstream kernel
