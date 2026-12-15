@@ -93,6 +93,13 @@ class TestNativeFP4(unittest.TestCase):
         graph.replay()
         self.check_output(args, result)
 
+    def test_resume_after_empty_tiles(self):
+        # The final three positions revisit split zero after two empty tiles.
+        args = case(1, 2051)
+        args[2].fill_(-1)
+        args[2][0, -3:] = torch.arange(33, 36, device="cuda")
+        self.check_output(args, native_attention(*args))
+
     def test_unsupported_heads_fall_back(self):
         q, *args = case(1, 32)
         self.assertIsNone(native_attention(q[:, :16], *args))

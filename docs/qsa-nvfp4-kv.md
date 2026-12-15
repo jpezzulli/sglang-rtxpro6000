@@ -40,6 +40,9 @@ and [Quasar](https://github.com/Lesilva/quasar/tree/d4aeb2b0737c0a09a96cd03eb586
 QK uses two NVFP4 terms per query with FP32 accumulation. V is unpacked
 on chip for FP16 PV. Unlike ZenQSA's tile union, each warp walks one row
 and one 12-head group; shared positions may be reread across queries.
+While the current K/V tile is in flight, each lane resolves the physical
+slot for the next tile in its split, following Quasar's `resolve_tile`.
+This uses the existing packed buffers and preserves the reduction order.
 Split-K targets four blocks per SM across both KV heads, capped at 32
 splits and one split per 32-position tile. The captured query shape fixes
 the split count during graph replay. Different batch or padding sizes can
