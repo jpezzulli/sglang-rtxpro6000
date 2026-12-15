@@ -22,7 +22,7 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 
 ## What's new in 3.2.1
 
-- **17.75% more GPU KV cache.** Single-GPU FR-Spec now packs FP8 expert scales losslessly using four-bit offsets. A modified FlashInfer kernel reads the packed scales directly. On our RTX PRO 6000 this made room for **201,408 more cached tokens**. Compared with 3.2.0, mean decode throughput was **3.5% lower with one request** and **2.3% lower with six**. [Measurements](RESULTS.md#packed-expert-scales) · [Compression paper on Zenodo](https://doi.org/10.5281/zenodo.25015814)
+- **17.75% more GPU KV cache.** Single-GPU FR-Spec now packs FP8 expert scales losslessly using four-bit offsets. A modified FlashInfer kernel reads the packed scales directly. On our RTX PRO 6000 this made room for **201,408 more cached tokens**. Compared with 3.2.0, mean decode throughput was **3.5% lower with one request** and **2.3% lower with six**. [Measurements](RESULTS.md#packed-expert-scales) · [Paper on arXiv](https://arxiv.org/abs/2612.19178)
 - **Parallel tokenization for long chats.** The FR-Spec recipe enables the verified fast-tokenizer path by default. Set `TOKENIZERS_PARALLELISM=false` for serial encoding.
 - **Two-GPU FR-Spec.** The recipe uses FlashInfer SM12x with the model’s default scales, wider verification and the 0.94 static memory fraction from the community TP2 test image. Thanks to @thatcori and @paulorsjr for their field tests. [3.2.1 notes](RELEASE_NOTES_3.2.1.md) · [TP2 reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
 
@@ -190,6 +190,12 @@ started from. Feedback, contributions, and real workload reports are welcome.
 <p align="center">
   <img src="assets/brand/penny-royal/artwork/penny-royal-crystal-transparent.png" alt="Penny Royal crystal artwork" width="240">
 </p>
+
+## Research
+
+John Pezzulli, [Lossless Compression of NVFP4 Expert Scales for Long-Context MoE Serving](https://arxiv.org/abs/2612.19178), arXiv:2612.19178 [cs.AR], December 2026.
+
+The paper explains how FlashInfer reads packed FP8 scales directly and how that changes [KV cache capacity and decode speed](RESULTS.md#packed-expert-scales).
 
 ## License
 

@@ -35,7 +35,7 @@ When available memory is low the loader can use direct reads.
 ## Flash-Next GPU allocation
 
 Penny sizes the GPU pool after loading the model. On one GPU, FR-Spec uses
-losslessly packed expert scales. The kernel reconstructs the original FP8
+losslessly [packed expert scales](https://arxiv.org/abs/2612.19178). The kernel reconstructs the original FP8
 scale bytes during inference. Penny releases the packing scratch space before
 sizing KV. Selecting the model’s default scales leaves less space for KV.
 
