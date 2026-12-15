@@ -277,6 +277,9 @@ pub fn start(cfg: RuntimeConfig) -> Result<Runtime, String> {
         let senders = senders.clone();
         let response_activity = response_activity.clone();
         let shutdown_rx = shutdown_rx.clone();
+        // The API routes share the pool's tokenizer (`count_tokens` encodes
+        // without generating); it stays alive with the api runtime either way.
+        let tokenizer = text_tokenizer.clone();
         // Bind synchronously so an unavailable port (EADDRINUSE) is a hard
         // startup error. The `?` drops `shutdown_tx`/`senders`, which stops the
         // launcher process.
@@ -305,6 +308,7 @@ pub fn start(cfg: RuntimeConfig) -> Result<Runtime, String> {
                     senders,
                     cfg.rust_server_args.channel_cap,
                     cfg.server_args.clone(),
+                    tokenizer,
                     // Response heartbeat watched by `/health_generate`.
                     response_activity,
                     shutdown_rx,
