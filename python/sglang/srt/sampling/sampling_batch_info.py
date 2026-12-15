@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
@@ -134,11 +135,7 @@ class SamplingBatchInfo:
 
         logit_bias = None
         if any(r.sampling_params.logit_bias is not None for r in reqs):
-            logit_bias = torch.zeros(len(reqs), vocab_size, device=device)
-            for i, r in enumerate(reqs):
-                if r.sampling_params.logit_bias is not None:
-                    for key, value in r.sampling_params.logit_bias.items():
-                        logit_bias[i, int(key)] = value
+            logit_bias = _logit_bias_from_reqs(reqs, vocab_size, device, _pin)
 
         # Check if any request has custom logit processor
         has_custom_logit_processor = (
@@ -476,6 +473,74 @@ class SamplingBatchInfo:
         # Accumulate the penalty into a pre-allocated buffer to get rid of the dependency of `penalizer_orchestrator` later
         self.update_penalties()
         return dataclasses.replace(self, penalizer_orchestrator=None)
+
+
+def _logit_bias_from_reqs(reqs, vocab_size: int, device: str, pin_memory: bool):
+    """Dense [len(reqs), vocab] additive bias, applied with one indexed write.
+
+    The obvious `logit_bias[i, int(key)] = value` loop is one host->device write
+    per entry, so a request carrying 100k+ entries kept the scheduler off the
+    GPU for that long (Discussion #216). Every entry is instead staged on the
+    host -- row ids then token ids in one int64 tensor, values in another -- and
+    applied in a single `index_put_`, so the transfers per step stay constant.
+
+    `int(key)` is deduped per row so "1" and "01" still resolve last-write-wins:
+    repeated (row, token) pairs would make the `index_put_` nondeterministic on
+    CUDA, where the loop it replaces was ordered. Normalization and the range
+    check stay per entry on the host, because `torch.tensor` turns a value that
+    cannot be represented into +-inf while the scalar assignment raised.
+    """
+    logit_bias = torch.zeros(len(reqs), vocab_size, device=device)
+    dtype = logit_bias.dtype
+    limit = torch.finfo(dtype).max
+    # What the scalar assignment refused, and only where it refused: a Python int
+    # outside int64 (torch could not unpack it, for any row dtype), or -- for
+    # float32 rows, the dtype it converted through -- a finite float outside
+    # +-float32 max. Narrower rows saturated to +-inf there and still do.
+    check_overflow = dtype == torch.float32
+    rows, token_ids, values = [], [], []
+    for i, r in enumerate(reqs):
+        bias = r.sampling_params.logit_bias
+        if bias is None:
+            continue
+        row_bias = {}  # dedup on the normalized id; last write wins, as before
+        for key, value in bias.items():
+            token_id = int(key)
+            if isinstance(value, int):
+                if not -(1 << 63) <= value < 1 << 63:
+                    raise ValueError(
+                        f"logit_bias value for token {token_id} overflows int64 "
+                        f"({value.bit_length()} bits)"
+                    )
+                if abs(value) > (1 << 53):
+                    # Round once from the exact integer. torch.tensor feeds Python
+                    # ints through float64, so 2**53+2**29+1 and 2**53+2**29 both
+                    # land on 2**53 instead of splitting across the float32 step.
+                    value = torch.tensor(value, dtype=torch.int64).to(dtype).item()
+            if check_overflow and limit < abs(float(value)) < math.inf:
+                raise RuntimeError(
+                    f"logit_bias value {value!r} for token {token_id} cannot be "
+                    f"converted to type {dtype} without overflow"
+                )
+            row_bias[token_id] = value
+        for token_id, value in row_bias.items():
+            rows.append(i)
+            token_ids.append(token_id)
+            values.append(value)
+
+    if values:
+        indices = (
+            torch.tensor(rows + token_ids, dtype=torch.int64, pin_memory=pin_memory)
+            .view(2, -1)
+            .to(device, non_blocking=True)
+        )
+        logit_bias.index_put_(
+            indices.unbind(0),
+            torch.tensor(values, dtype=dtype, pin_memory=pin_memory).to(
+                device, non_blocking=True
+            ),
+        )
+    return logit_bias
 
 
 def merge_bias_tensor(
