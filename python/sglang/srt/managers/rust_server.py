@@ -125,6 +125,7 @@ NATIVE_MM_FAMILIES: Tuple[NativeMmFamily, ...] = (
                 "qwen3_vl_moe",
                 "qwen3_5",
                 "qwen3_5_moe",
+                "qwen4_exp",
             )
         ),
         image_processors={
