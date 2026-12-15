@@ -132,7 +132,7 @@ impl ReasoningStreamSplitter {
 /// Internal selector for the prompt-prefilled Qwen3 path: the generation
 /// suffix already emitted the reasoning opener, so reasoning starts ON, and
 /// a genuine tool envelope may interrupt it without an explicit reasoning
-/// close. Chosen by the chat route's `reasoning_parser_for_prompt`; the
+/// close. Chosen by the chat route's `reasoning_for_prompt`; the
 /// existing named parsers and this module's public behavior are unchanged.
 pub(super) const QWEN3_PROMPT_OPENED: &str = "qwen3-prompt-opened";
 

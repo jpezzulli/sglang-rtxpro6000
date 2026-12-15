@@ -76,6 +76,7 @@ use self::tools::{
 };
 use super::chat::{
     SamplingDefaults, chat_event_stream, chat_sampling, chat_tools, prepare_chat_request,
+    reasoning_for_prompt,
 };
 use super::reasoning::split_reasoning_unary;
 use super::tools::{dynamo_tool_choice, parse_chat_tool_calls};
@@ -228,12 +229,8 @@ async fn create(state: Arc<AppState>, plan: Plan, stream: bool) -> Response {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
-    // Read after the render, so the template layer stays the seam for which
-    // reasoning parser a composed prompt asks for.
-    let reasoning_parser = super::chat::reasoning_parser_for_prompt(
-        state.server_args.reasoning_parser.as_deref(),
-        &prompt,
-    );
+    let (reasoning_parser, require_reasoning) =
+        reasoning_for_prompt(state.server_args.reasoning_parser.as_deref(), &prompt);
     let sampling = match chat_sampling(
         &chat,
         SamplingDefaults::RESPONSES,
@@ -263,6 +260,7 @@ async fn create(state: Arc<AppState>, plan: Plan, stream: bool) -> Response {
         skip_special_tokens: true,
         sampling_params: sampling,
         stream,
+        require_reasoning,
         ..Default::default()
     };
     let mut guard = AbortGuard::new_empty(state.senders.clone());

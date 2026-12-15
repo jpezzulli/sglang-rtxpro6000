@@ -22,7 +22,7 @@ pub(super) use template::ChatFormatter;
 // to `api_server`, and `chat`/`tools` themselves stay module-private.
 pub(super) use chat::{
     SamplingDefaults, chat_event_stream, chat_sampling, chat_tools,
-    prepare_chat_request_with_kwargs, reasoning_parser_for_prompt, unary_chat,
+    prepare_chat_request_with_kwargs, reasoning_for_prompt, unary_chat,
 };
 pub(super) use tools::dynamo_tool_choice;
 
