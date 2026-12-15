@@ -70,6 +70,8 @@ The December 8 packed-kernel run (`97cfa361d02`) replayed the December 3 workloa
 
 The subsequent capacity test at `e62c1305904` used the same packed kernels and released the 212.6 MiB startup buffer before sizing the KV pool. The 48 expert layers used **3.87 GiB** for packed scales (7.03 GiB with default scales). At six request slots and 36 Mamba slots, the GPU KV pool held **1,134,720 → 1,336,128 → 1,134,720 tokens** when booted first with default scales, then with packed scales, then with default scales again. Packing added **201,408 tokens (+17.75%)**.
 
+John Pezzulli, [Lossless Compression of NVFP4 Expert Scales for Long-Context MoE Serving](https://arxiv.org/abs/2612.19178), arXiv:2612.19178 [cs.AR], December 2026. [Measurements (JSON)](https://arxiv.org/src/2612.19178v1/anc/measurements.json) · [Figure script](https://arxiv.org/src/2612.19178v1/anc/figures.py). <!-- codespell:ignore anc -->
+
 ## Penny Royal 3.2 (December 3, 2026)
 
 Measured on the accepted 3.2 qualification source `8e3106c31d12` (run

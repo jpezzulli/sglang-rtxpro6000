@@ -27,6 +27,8 @@ Cold retrieval with warm kernels returned `READY` on 63,906 tokens (5.16 s to fi
 
 On one RTX PRO 6000, matched launches with the model’s default scales and with packed scales held 1,134,720 and 1,336,128 GPU KV tokens at C6/36. Packed scales are lossless and are the single-GPU FR-Spec default in 3.2.1. TP2 FR-Spec uses SM12x with the model’s default scales. The local and hosted packed images each held 1,387,072 tokens at four request slots. FR-Spec enables parallel tokenization and accepts `TOKENIZERS_PARALLELISM=false`. [3.2.1 notes](RELEASE_NOTES_3.2.1.md) · [December 8 results](RESULTS.md#penny-royal-321)
 
+John Pezzulli, [Lossless Compression of NVFP4 Expert Scales for Long-Context MoE Serving](https://arxiv.org/abs/2612.19178), arXiv:2612.19178, December 2026.
+
 ## December 3 qualification
 
 One RTX PRO 6000, native NEXTN with FR-Spec, adaptive width, xhigh, C6/36 and 32 GB HiCache. Native mean / sampled peak in tokens per second: C1 217.58 / 356.23, full C4 aggregate 561.76 / 721.03, full C6 aggregate 676.31 / 824.89. A 25-turn Pi coding session measured 264.99 / 566.02. The GPU KV pool held 1,134,720 tokens.
