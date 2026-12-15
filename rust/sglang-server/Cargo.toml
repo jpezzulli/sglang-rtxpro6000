@@ -48,6 +48,11 @@ dynamo-renderer = "5.0.0"
 flume = "0.12.0"
 hf-hub = { version = "0.4", default-features = false }
 itertools = "0.14"
+# The chat renderer's request trait (`OAIChatLikeRequest`) speaks
+# `minijinja::Value`; implementing it for the kwargs wrapper needs the type
+# nameable. Not an upgrade: this is the crate version `dynamo-renderer`
+# already pulls into the tree (see Cargo.lock).
+minijinja = "2"
 # POSIX shm for the MM feature fan-out (`mm::ShmSegment`).
 libc = "0.2"
 # Same major as the workspace pyo3: the zero-copy MM drain (`take_mm`) moves

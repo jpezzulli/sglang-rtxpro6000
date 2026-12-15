@@ -110,6 +110,12 @@ pub struct ServerArgs {
     /// When set, chat completions strip the model's reasoning markers out of
     /// `content` into `reasoning_content` — both unary and streaming.
     pub reasoning_parser: Option<String>,
+    /// `--default-chat-template-kwargs`, verbatim: launch-resolved template
+    /// variables every chat render receives unless the request's own
+    /// `chat_template_kwargs` override them (request wins; the Python
+    /// `OpenAIServingChat` precedence, mirrored in
+    /// `api_server::openai::chat::resolve_chat_template_kwargs`).
+    pub default_chat_template_kwargs: Option<DefaultChatTemplateKwargs>,
     /// Python's global default for whether an SSE stream ends with a usage chunk.
     pub stream_response_default_include_usage: bool,
     /// Pinned tokenizer threads / detok shards (Python asserts both ≥ 1).
@@ -164,6 +170,7 @@ impl ServerArgs {
         chat_template,
         tool_call_parser,
         reasoning_parser,
+        default_chat_template_kwargs,
         stream_response_default_include_usage,
         tokenizer_worker_num,
         detokenizer_worker_num,
@@ -194,6 +201,7 @@ impl ServerArgs {
         chat_template: Option<String>,
         tool_call_parser: Option<String>,
         reasoning_parser: Option<String>,
+        default_chat_template_kwargs: Option<DefaultChatTemplateKwargs>,
         stream_response_default_include_usage: bool,
         tokenizer_worker_num: usize,
         detokenizer_worker_num: usize,
@@ -222,6 +230,7 @@ impl ServerArgs {
             chat_template,
             tool_call_parser,
             reasoning_parser,
+            default_chat_template_kwargs,
             stream_response_default_include_usage,
             tokenizer_worker_num,
             detokenizer_worker_num,
@@ -258,6 +267,7 @@ impl Default for ServerArgs {
             chat_template: None,
             tool_call_parser: None,
             reasoning_parser: None,
+            default_chat_template_kwargs: None,
             stream_response_default_include_usage: false,
             tokenizer_worker_num: 1,
             detokenizer_worker_num: 1,
@@ -292,6 +302,34 @@ impl<'py> pyo3::FromPyObject<'_, 'py> for PreferredSamplingParams {
                 "preferred_sampling_params is not valid JSON: {e}"
             ))
         })
+    }
+}
+
+/// `--default-chat-template-kwargs`, carried verbatim as a JSON object. Same
+/// carriage as [`PreferredSamplingParams`] (text across the boundary, parsed
+/// once at boot): the keys are template-specific, so there is no fixed field
+/// list to model, and a non-object is a boot error rather than a silently
+/// ignored knob. `RustServer._build_server_args` dumps the resolved
+/// `server_args.default_chat_template_kwargs` dict; the chat renderer merges
+/// it under each request's own `chat_template_kwargs`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+pub struct DefaultChatTemplateKwargs(pub serde_json::Map<String, serde_json::Value>);
+
+impl<'py> pyo3::FromPyObject<'_, 'py> for DefaultChatTemplateKwargs {
+    type Error = pyo3::PyErr;
+
+    fn extract(obj: pyo3::Borrowed<'_, 'py, pyo3::PyAny>) -> pyo3::PyResult<Self> {
+        let text = obj.extract::<String>()?;
+        match serde_json::from_str(&text) {
+            Ok(serde_json::Value::Object(kwargs)) => Ok(Self(kwargs)),
+            Ok(_) => Err(pyo3::exceptions::PyValueError::new_err(
+                "default_chat_template_kwargs must decode to a JSON object",
+            )),
+            Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "default_chat_template_kwargs is not valid JSON: {e}"
+            ))),
+        }
     }
 }
 

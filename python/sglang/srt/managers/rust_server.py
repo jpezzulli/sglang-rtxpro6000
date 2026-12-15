@@ -779,6 +779,15 @@ class RustServer:
             chat_template=sa.chat_template,
             tool_call_parser=sa.tool_call_parser,
             reasoning_parser=sa.reasoning_parser,
+            # `--default-chat-template-kwargs`: the resolved template variables
+            # the Rust chat renderer merges under each request's own
+            # `chat_template_kwargs` (request wins; JSON text follows the
+            # `preferred_sampling_params` carriage, `None` when unset).
+            default_chat_template_kwargs=(
+                json.dumps(sa.default_chat_template_kwargs)
+                if sa.default_chat_template_kwargs is not None
+                else None
+            ),
             stream_response_default_include_usage=sa.stream_response_default_include_usage,
             tokenizer_worker_num=sa.tokenizer_worker_num,
             detokenizer_worker_num=sa.detokenizer_worker_num,
