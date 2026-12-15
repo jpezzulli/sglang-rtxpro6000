@@ -60,6 +60,36 @@ pub trait TreeComponent<K: ChildKeyType> {
     /// The component this driver serves.
     fn component_type(&self) -> ComponentType;
 
+    /// Return the node's lock-segment uuid for the given tier, minting and
+    /// storing one when absent. Full uses it for its host segment (the device
+    /// arm locks a path, not a bounded segment); SWA uses it for both arms.
+    fn get_or_fill_uuid(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+        host: bool,
+    ) -> i64 {
+        let existing = match (self.component_type(), host) {
+            (FULL, true) => tree_core.arena.node(node_id).full_host_uuid,
+            (SWA, true) => tree_core.arena.node(node_id).swa_host_uuid,
+            (SWA, false) => tree_core.arena.node(node_id).swa_uuid,
+            (FULL, false) => panic!("get_or_fill_uuid is unsupported for Full device locks"),
+            (MAMBA, _) => panic!("get_or_fill_uuid is unsupported for Mamba"),
+        };
+        if let Some(uuid) = existing {
+            return uuid;
+        }
+        let uuid = tree_core.next_component_uuid_();
+        let node = tree_core.arena.node_mut(node_id);
+        match (self.component_type(), host) {
+            (FULL, true) => node.full_host_uuid = Some(uuid),
+            (SWA, true) => node.swa_host_uuid = Some(uuid),
+            (SWA, false) => node.swa_uuid = Some(uuid),
+            (FULL, false) | (MAMBA, _) => unreachable!(),
+        }
+        uuid
+    }
+
     /// Whether this component has device data that still needs a host backup.
     fn needs_incremental_backup(
         &self,

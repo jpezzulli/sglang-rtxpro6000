@@ -232,6 +232,7 @@ fn pool_name_str(name: PoolName) -> &'static str {
         PoolName::Kv => "kv",
         PoolName::Mamba => "mamba",
         PoolName::Swa => "swa",
+        PoolName::QsaCompressed => "qsa_compressed",
         PoolName::Indexer => "indexer",
         PoolName::DeepseekV4C4 => "deepseek_v4_c4",
         PoolName::DeepseekV4C4Indexer => "deepseek_v4_c4_indexer",
@@ -251,6 +252,7 @@ fn parse_pool_name(name: &str) -> PyResult<PoolName> {
         "kv" => Ok(PoolName::Kv),
         "mamba" => Ok(PoolName::Mamba),
         "swa" => Ok(PoolName::Swa),
+        "qsa_compressed" => Ok(PoolName::QsaCompressed),
         "indexer" => Ok(PoolName::Indexer),
         "deepseek_v4_c4" => Ok(PoolName::DeepseekV4C4),
         "deepseek_v4_c4_indexer" => Ok(PoolName::DeepseekV4C4Indexer),
@@ -644,21 +646,24 @@ impl InsertResultBinding {
 pub struct DecLockRefParamsBinding {
     pub swa_uuid_for_lock: Option<i64>,
     pub swa_uuid_for_host_lock: Option<i64>,
+    pub full_uuid_for_host_lock: Option<i64>,
     pub skip_lock_node_ids: HashMap<u8, HashSet<NodeId>>,
 }
 
 #[pymethods]
 impl DecLockRefParamsBinding {
     #[new]
-    #[pyo3(signature = (swa_uuid_for_lock = None, swa_uuid_for_host_lock = None, skip_lock_node_ids = None))]
+    #[pyo3(signature = (swa_uuid_for_lock = None, swa_uuid_for_host_lock = None, full_uuid_for_host_lock = None, skip_lock_node_ids = None))]
     fn new(
         swa_uuid_for_lock: Option<i64>,
         swa_uuid_for_host_lock: Option<i64>,
+        full_uuid_for_host_lock: Option<i64>,
         skip_lock_node_ids: Option<HashMap<u8, HashSet<NodeId>>>,
     ) -> Self {
         DecLockRefParamsBinding {
             swa_uuid_for_lock,
             swa_uuid_for_host_lock,
+            full_uuid_for_host_lock,
             skip_lock_node_ids: skip_lock_node_ids.unwrap_or_default(),
         }
     }
@@ -670,6 +675,7 @@ impl DecLockRefParamsBinding {
         Ok(DecLockRefParams {
             swa_uuid_for_lock: self.swa_uuid_for_lock,
             swa_uuid_for_host_lock: self.swa_uuid_for_host_lock,
+            full_uuid_for_host_lock: self.full_uuid_for_host_lock,
             skip_lock_node_ids: self
                 .skip_lock_node_ids
                 .iter()
@@ -688,6 +694,7 @@ pub struct IncLockRefResultBinding {
     delta: Option<usize>,
     swa_uuid_for_lock: Option<i64>,
     swa_uuid_for_host_lock: Option<i64>,
+    full_uuid_for_host_lock: Option<i64>,
     skip_lock_node_ids: HashMap<u8, HashSet<NodeId>>,
 }
 
@@ -697,6 +704,7 @@ impl IncLockRefResultBinding {
             delta: result.delta,
             swa_uuid_for_lock: result.swa_uuid_for_lock,
             swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
+            full_uuid_for_host_lock: result.full_uuid_for_host_lock,
             skip_lock_node_ids: result
                 .skip_lock_node_ids
                 .into_iter()
@@ -1485,6 +1493,17 @@ impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<K> {
             .map_err(tree_core_runtime_error)
     }
 
+    /// The node's in-flight write-through backup id, or None when nothing is
+    /// pending (the python Controller's write-through dedupe read).
+    fn write_through_pending_id(
+        &self,
+        py: Python<'_>,
+        node_id: NodeId,
+    ) -> PyResult<Option<usize>> {
+        py.allow_threads(|| self.core().try_write_through_pending_id(node_id))
+            .map_err(tree_core_runtime_error)
+    }
+
     /// Whether the node is a (default or named) root.
     fn is_root(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
         py.allow_threads(|| self.core().try_is_root(node_id))
@@ -1697,16 +1716,7 @@ impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<K> {
     /// Bump the reference count on a node's host-side component locks.
     fn inc_host_lock_ref(&self, py: Python<'_>, node_id: NodeId) -> IncLockRefResultBinding {
         let result = py.allow_threads(|| self.core().inc_host_lock_ref(node_id));
-        IncLockRefResultBinding {
-            delta: result.delta,
-            swa_uuid_for_lock: result.swa_uuid_for_lock,
-            swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
-            skip_lock_node_ids: result
-                .skip_lock_node_ids
-                .into_iter()
-                .map(|(ct, node_ids)| (component_type_to_u8(ct), node_ids))
-                .collect(),
-        }
+        IncLockRefResultBinding::from_result(result)
     }
 
     /// Decrease the reference count on a node's host-side component locks.
@@ -2582,6 +2592,15 @@ macro_rules! tree_core_binding {
             /// Whether the node's Full KV is present on host.
             fn node_backuped(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
                 self.inner.node_backuped(py, node_id)
+            }
+
+            /// The node's in-flight write-through backup id, or None.
+            fn write_through_pending_id(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> PyResult<Option<usize>> {
+                self.inner.write_through_pending_id(py, node_id)
             }
 
             /// Whether the node is a (default or named) root.

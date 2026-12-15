@@ -2131,6 +2131,91 @@ fn insert_threshold_crossing_emits_the_backup_kv_action() {
     assert_eq!(backups, vec![vec![leaf]]);
 }
 
+fn hicache_core(write_through_threshold: i64) -> UnifiedTreeCore<Vec<i64>> {
+    let params = CacheInitParams {
+        write_through_threshold,
+        ..Default::default()
+    };
+    let mut tc: UnifiedTreeCore<Vec<i64>> = UnifiedTreeCore::new(params, vec![FULL]);
+    tc.set_hicache_enabled();
+    tc
+}
+
+fn backup_chains(result: &InsertResult) -> Vec<Vec<NodeId>> {
+    result
+        .cache_actions
+        .iter()
+        .filter_map(|action| match action {
+            CacheAction::BackupKV(backup) => Some(backup.node_ids.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn chunked_insert_under_write_through_backs_up_the_fresh_prefix() {
+    // Penny e47fc0c24f7: a chunked request must not count its own in-flight
+    // prefix as a hit, and under write_through that self-hit was the only thing
+    // between the fresh prefix and eviction — so the backup fires anyway.
+    let mut tc = hicache_core(1);
+    let result = tc.insert(&InsertParams {
+        chunked: true,
+        ..insert_params(&vec![1, 2, 3], &[10, 11, 12])
+    });
+    let leaf = tc
+        .match_prefix(&match_params(&vec![1, 2, 3]))
+        .best_match_node_id;
+    assert_eq!(backup_chains(&result), vec![vec![leaf]]);
+    assert_eq!(
+        tc.arena.node(tc.arena.resolve(leaf)).hit_count,
+        0,
+        "a chunked insert must not bank a self-hit"
+    );
+}
+
+#[test]
+fn chunked_insert_under_a_selective_threshold_backs_up_nothing() {
+    let mut tc = hicache_core(2);
+    let result = tc.insert(&InsertParams {
+        chunked: true,
+        ..insert_params(&vec![1, 2, 3], &[10, 11, 12])
+    });
+    assert_eq!(backup_chains(&result), Vec::<Vec<NodeId>>::new());
+    let leaf = tc
+        .match_prefix(&match_params(&vec![1, 2, 3]))
+        .best_match_node_id;
+    assert_eq!(tc.arena.node(tc.arena.resolve(leaf)).hit_count, 0);
+}
+
+#[test]
+fn chunked_insert_under_write_back_backs_up_nothing() {
+    let mut tc = hicache_core(1);
+    tc.is_write_back = true;
+    let result = tc.insert(&InsertParams {
+        chunked: true,
+        ..insert_params(&vec![1, 2, 3], &[10, 11, 12])
+    });
+    assert_eq!(backup_chains(&result), Vec::<Vec<NodeId>>::new());
+}
+
+#[test]
+fn chunked_backup_check_skips_backed_up_and_in_flight_nodes() {
+    let mut tc = hicache_core(1);
+    let a = tc
+        .insert(&insert_params(&vec![1, 2], &[10, 11]))
+        .last_device_node_id
+        .unwrap();
+    assert!(tc.inc_hit_count_and_check_(tc.arena.resolve(a), /* chunked = */ true));
+    // An in-flight write-through must not be scheduled twice.
+    tc.mark_write_through_pending(a);
+    assert!(!tc.inc_hit_count_and_check_(tc.arena.resolve(a), /* chunked = */ true));
+    tc.finish_write_through(vec![a], a);
+    // Neither must a node whose host copy already exists.
+    tc.arena
+        .set_host_value(tc.arena.resolve(a), FULL, Tensor::from_slice(&[10i64, 11]));
+    assert!(!tc.inc_hit_count_and_check_(tc.arena.resolve(a), /* chunked = */ true));
+}
+
 #[test]
 fn mark_write_through_pending_stamps_the_node_id_as_the_ack() {
     let mut tc = core();
@@ -2142,6 +2227,24 @@ fn mark_write_through_pending_stamps_the_node_id_as_the_ack() {
             .node(tc.arena.resolve(leaf))
             .write_through_pending_id,
         Some(leaf)
+    );
+}
+
+#[test]
+fn try_write_through_pending_id_answers_the_python_node_read() {
+    let mut tc = core();
+    tc.insert(&insert_params(&vec![1], &[10]));
+    let leaf = tc.match_prefix(&match_params(&vec![1])).best_match_node_id;
+    assert!(matches!(tc.try_write_through_pending_id(leaf), Ok(None)));
+    tc.mark_write_through_pending(leaf);
+    assert!(
+        matches!(tc.try_write_through_pending_id(leaf), Ok(Some(id)) if id == leaf),
+        "the stamp must read back as the node's own ack id"
+    );
+    // A dead handle must surface as an error, not as "nothing pending".
+    assert!(
+        tc.try_write_through_pending_id(leaf + 10_000).is_err(),
+        "unknown node handle should not read as no pending backup"
     );
 }
 
@@ -7563,6 +7666,7 @@ fn run_random_op_sequence(mut tc: UnifiedTreeCore<Vec<i64>>, page: usize, mamba:
                 let params = DecLockRefParams {
                     swa_uuid_for_lock: lock.swa_uuid_for_lock,
                     swa_uuid_for_host_lock: lock.swa_uuid_for_host_lock,
+                    full_uuid_for_host_lock: None,
                     skip_lock_node_ids: lock.skip_lock_node_ids,
                 };
                 tc.dec_lock_ref(anchor, Some(&params), /* skip_swa = */ false);
@@ -7583,6 +7687,7 @@ fn run_random_op_sequence(mut tc: UnifiedTreeCore<Vec<i64>>, page: usize, mamba:
                 let params = DecLockRefParams {
                     swa_uuid_for_lock: lock.swa_uuid_for_lock,
                     swa_uuid_for_host_lock: lock.swa_uuid_for_host_lock,
+                    full_uuid_for_host_lock: None,
                     skip_lock_node_ids: lock.skip_lock_node_ids,
                 };
                 tc.dec_lock_ref(anchor, Some(&params), /* skip_swa = */ false);

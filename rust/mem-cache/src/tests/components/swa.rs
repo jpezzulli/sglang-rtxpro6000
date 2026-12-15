@@ -1644,6 +1644,7 @@ fn inc_host_lock_ref_runs_full_and_swa_host_arms_together() {
     // The release replays the acquire's uuid and unwinds both arms.
     let params = DecLockRefParams {
         swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: result.full_uuid_for_host_lock,
         skip_lock_node_ids: result.skip_lock_node_ids,
         ..Default::default()
     };
@@ -1673,6 +1674,7 @@ fn dec_host_lock_ref_with_the_inner_uuid_leaves_an_outer_window_pinned() {
     // window's lock above the boundary survives.
     let params = DecLockRefParams {
         swa_uuid_for_host_lock: inner.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: inner.skip_lock_node_ids,
         ..Default::default()
     };
@@ -1978,6 +1980,7 @@ fn release_lock_returns_the_window_to_evictable() {
     let params = DecLockRefParams {
         swa_uuid_for_lock: result.swa_uuid_for_lock,
         swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: result.skip_lock_node_ids,
     };
     swa.release_component_lock(&mut tc, c, Some(&params), /* lock_host = */ false);
@@ -2011,6 +2014,7 @@ fn release_lock_keeps_sizes_while_other_locks_remain() {
     let params = DecLockRefParams {
         swa_uuid_for_lock: first.swa_uuid_for_lock,
         swa_uuid_for_host_lock: first.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: first.skip_lock_node_ids,
     };
     swa.release_component_lock(&mut tc, c, Some(&params), /* lock_host = */ false);
@@ -2038,6 +2042,7 @@ fn release_lock_replays_the_tombstone_skips() {
     let params = DecLockRefParams {
         swa_uuid_for_lock: result.swa_uuid_for_lock,
         swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: result.skip_lock_node_ids,
     };
     swa.release_component_lock(&mut tc, c, Some(&params), /* lock_host = */ false);
@@ -2069,6 +2074,7 @@ fn release_lock_stops_at_the_window_uuid() {
     let params = DecLockRefParams {
         swa_uuid_for_lock: result.swa_uuid_for_lock,
         swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: result.skip_lock_node_ids,
     };
     swa.release_component_lock(&mut tc, c, Some(&params), /* lock_host = */ false);
@@ -2102,6 +2108,7 @@ fn release_host_lock_stops_at_the_host_uuid_boundary() {
     let params = DecLockRefParams {
         swa_uuid_for_lock: result.swa_uuid_for_lock,
         swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: result.skip_lock_node_ids,
     };
     swa.release_component_lock(&mut tc, c, Some(&params), /* lock_host = */ true);
@@ -2160,6 +2167,7 @@ fn release_host_lock_reparks_tombstoned_host_nodes() {
     let params = DecLockRefParams {
         swa_uuid_for_lock: result.swa_uuid_for_lock,
         swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: result.skip_lock_node_ids,
     };
     swa.release_component_lock(&mut tc, c, Some(&params), /* lock_host = */ true);
@@ -2181,6 +2189,7 @@ fn inc_then_dec_lock_ref_roundtrips_with_dec_params() {
     let params = DecLockRefParams {
         swa_uuid_for_lock: result.swa_uuid_for_lock,
         swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: result.skip_lock_node_ids,
     };
     tc.dec_lock_ref(
@@ -2348,6 +2357,7 @@ fn release_lock_skip_set_leaves_a_relocked_tombstone_credited() {
     let params = DecLockRefParams {
         swa_uuid_for_lock: first.swa_uuid_for_lock,
         swa_uuid_for_host_lock: first.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: first.skip_lock_node_ids,
     };
     swa.release_component_lock(&mut tc, c, Some(&params), /* lock_host = */ false);
@@ -2529,6 +2539,7 @@ fn release_host_lock_does_not_repark_a_node_whose_host_value_was_taken() {
     let params = DecLockRefParams {
         swa_uuid_for_lock: result.swa_uuid_for_lock,
         swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: result.skip_lock_node_ids,
     };
     swa.release_component_lock(&mut tc, a, Some(&params), /* lock_host = */ true);
@@ -2555,6 +2566,7 @@ fn release_host_lock_skips_reparking_device_valued_nodes() {
     let params = DecLockRefParams {
         swa_uuid_for_lock: result.swa_uuid_for_lock,
         swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: result.skip_lock_node_ids,
     };
     swa.release_component_lock(&mut tc, c, Some(&params), /* lock_host = */ true);
@@ -2583,6 +2595,7 @@ fn release_host_lock_leaves_an_already_listed_node_listed() {
     let params = DecLockRefParams {
         swa_uuid_for_lock: result.swa_uuid_for_lock,
         swa_uuid_for_host_lock: result.swa_uuid_for_host_lock,
+        full_uuid_for_host_lock: None,
         skip_lock_node_ids: result.skip_lock_node_ids,
     };
     swa.release_component_lock(&mut tc, c, Some(&params), /* lock_host = */ true);
@@ -4795,6 +4808,7 @@ fn deep_swa_tree_survives_backup_evict_and_load_back_rounds() {
             let params = DecLockRefParams {
                 swa_uuid_for_lock: lock.swa_uuid_for_lock,
                 swa_uuid_for_host_lock: lock.swa_uuid_for_host_lock,
+                full_uuid_for_host_lock: None,
                 skip_lock_node_ids: lock.skip_lock_node_ids,
             };
             tc.dec_lock_ref(anchor, Some(&params), /* skip_swa = */ false);
