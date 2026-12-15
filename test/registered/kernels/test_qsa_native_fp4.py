@@ -100,6 +100,27 @@ class TestNativeFP4(unittest.TestCase):
         args[2][0, -3:] = torch.arange(33, 36, device="cuda")
         self.check_output(args, native_attention(*args))
 
+    def test_shared_mtp_tail_replay(self):
+        for width in (2055, 2059):
+            with self.subTest(width=width):
+                args = case(1, width)
+                idx = args[2]
+                idx.copy_(torch.arange(width, device="cuda"))
+                idx[:, 2051:] = -1
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    self.assertIsNotNone(native_attention(*args))
+                torch.cuda.current_stream().wait_stream(stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    result = native_attention(*args)
+                graph.replay()
+                self.check_output(args, result)
+                idx[:, 2051:] = torch.arange(2051, width, device="cuda")
+                graph.replay()
+                self.check_output(args, result)
+
     def test_unsupported_heads_fall_back(self):
         q, *args = case(1, 32)
         self.assertIsNone(native_attention(q[:, :16], *args))

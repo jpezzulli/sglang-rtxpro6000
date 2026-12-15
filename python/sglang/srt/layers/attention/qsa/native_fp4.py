@@ -30,6 +30,8 @@ def native_attention(q, pool, idx, mapping, req, lens, scale, cu=None):
         return None
     k, v, ks, vs, kg, vg = pool
     rows = len(q)
+    # Shared draft indices append up to W8 positions to the frozen 2048+3.
+    max_width = 2051 if cu is not None else 2051 + 8
     if (
         k.shape[1:] != (2, 128)
         or k.shape != v.shape
@@ -42,7 +44,7 @@ def native_attention(q, pool, idx, mapping, req, lens, scale, cu=None):
         or any(t.dtype != torch.float32 or t.shape != (1,) for t in (kg, vg))
         or idx.ndim != 2
         or len(idx) != rows
-        or not 0 < idx.shape[1] <= 2051
+        or not 0 < idx.shape[1] <= max_width
         or mapping.ndim != 2
         or mapping.dtype != torch.int32
         or not mapping.is_contiguous()

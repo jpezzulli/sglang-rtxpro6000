@@ -31,8 +31,10 @@ with representative prompts before changing the default KV precision.
 Set `SGLANG_QSA_NATIVE_FP4=decode` for decode and speculative paged rows,
 `prefill` for prefix chunks or `all` for both. Unset it for the gather path.
 The direct kernel requires BF16 queries, 24 query heads, 2 KV heads, D=256
-and at most 2,051 selected positions. Fresh prefill still uses the original
-K/V. The kernel maps logical positions to slots via `req_to_token`; it reads
+and up to 2,051 index columns for prefix chunks. Paged rows accept up to
+2,059 columns to include the W8 draft tail when MTP shares indices.
+Fresh prefill still uses the original K/V. The kernel maps logical
+positions to slots via `req_to_token`; it reads
 the global scales on the GPU, including during graph replay.
 
 Adapted from [ZenQSA](https://github.com/ZenCompute/ZenQSA/tree/bf89d02d8df398eba1b29309b5b0bba63527b74f)
