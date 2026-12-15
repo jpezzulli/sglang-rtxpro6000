@@ -43,6 +43,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_valid_counts_triton,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
+    sparse_gqa_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qsa.stall_diagnostics import QSAStallDiagnostics
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -1911,14 +1912,43 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             return self._pad_extend_output(output, num_output_rows)
 
-        # The validated chunk-prefill kernel consumes tightly packed full-context
-        # K/V. Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
         diagnostics = getattr(self, "qsa_stall_diagnostics", None)
         if diagnostics is not None:
             diagnostics.mark_before_kv_getters(layer.layer_id, pool)
         k_buffer = pool.get_key_buffer(layer.layer_id)
         v_buffer = pool.get_value_buffer(layer.layer_id)
+        # After the cache write, every selected token (including this chunk)
+        # can be read in place. Keep the packed path for other layouts.
+        if (
+            save_kv_cache
+            and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
+            and topk_indices.ndim == 2
+            and num_valid_rows > 0
+            and sum(extend_lens) == num_valid_rows
+            and len(extend_lens) == len(forward_batch.req_pool_indices)
+            and self.req_to_token_pool.req_to_token.stride(1) == 1
+            # Resolving a full top-k matrix costs more than packing short contexts.
+            and sum(sequence_lens) * k_buffer.shape[1] * k_buffer.shape[2]
+            > topk_indices.numel() * 4
+        ):
+            if diagnostics is not None:
+                diagnostics.set_phase(layer.layer_id, "before_sparse_attention")
+            output = sparse_gqa_paged_prefill_triton(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                forward_batch.req_pool_indices.contiguous(),
+                topk_indices,
+                cu_seqlens_q,
+                forward_batch.seq_lens.contiguous(),
+                layer.scaling,
+                max_q=max(extend_lens),
+            )
+            if diagnostics is not None:
+                diagnostics.set_phase(layer.layer_id, "sparse_attention_enqueued")
+            return self._pad_extend_output(output, num_output_rows)
         if diagnostics is not None:
             diagnostics.set_phase(layer.layer_id, "before_req_indices_to_list")
         req_to_token = self.req_to_token_pool.req_to_token
