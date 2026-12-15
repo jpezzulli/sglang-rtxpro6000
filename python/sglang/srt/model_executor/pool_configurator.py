@@ -469,6 +469,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     self.kv_cache_dtype_str == "nvfp4"
                     and profile is not None
                     and profile.variant == QSA_VARIANT_COMPRESSED
+                    and kvc.server_args._validate_nvfp4_qsa(model_config.hf_config)
                 ):
                     cell_size += n * k * 2 * kv_size
             elif self.kv_cache_dtype_str == "mxfp8":

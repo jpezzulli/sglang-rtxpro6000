@@ -2,8 +2,10 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
+
 from sglang.srt.layers.attention.qsa.nvfp4_kv import (
     nvfp4_gather_dequant,
     qwen_sparse_kv_extraction_compact_nvfp4_triton,
@@ -13,6 +15,48 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 )
 from sglang.srt.layers.quantization.kvfp4_tensor import NVFP4KVQuantizeUtil
 from sglang.srt.mem_cache.pool_host.mha import get_mha_host_pool_cls
+
+
+class TestPackedKVGuards(unittest.TestCase):
+    def test_runtime_storage_rejected_before_attachment(self):
+        from sglang.srt.mem_cache.pool_host.mha import NVFP4MHAHost
+        from sglang.srt.mem_cache.unified_cache.storage_attachment import (
+            StorageAttachment,
+        )
+
+        host = object.__new__(NVFP4MHAHost)
+        group = SimpleNamespace(entries=[SimpleNamespace(host_pool=host)])
+        controller = SimpleNamespace(mem_pool_host=group)
+        cache = SimpleNamespace(cache_controller=controller, enable_storage=False)
+        ok, msg = StorageAttachment(cache).attach("file")
+        self.assertFalse(ok)
+        self.assertIn("RAM", msg)
+
+    def test_qsa_launch_guards(self):
+        from sglang.srt.layers.attention.qsa import config
+
+        model = SimpleNamespace(
+            architectures=["Qwen4ExpForConditionalGeneration"],
+            indexer_n_heads=4,
+            indexer_kv_heads=1,
+            indexer_head_dim=128,
+            indexer_budget=2048,
+            indexer_compress_ratio=4,
+        )
+        args = dict(backend="flashinfer", supported_gpu=True, storage=None, draft=None)
+        with patch.dict("os.environ", SGLANG_QSA_NVFP4_KV="0"):
+            with self.assertRaisesRegex(ValueError, "SGLANG_QSA_NVFP4_KV"):
+                config.validate_nvfp4_qsa(model, **args)
+        with patch.dict("os.environ", SGLANG_QSA_NVFP4_KV="1"):
+            self.assertTrue(config.validate_nvfp4_qsa(model, **args))
+            for key, value, message in [
+                ("backend", "trtllm_mha", "flashinfer"),
+                ("supported_gpu", False, "SM120"),
+                ("storage", "file", "RAM"),
+                ("draft", "fp8_e4m3", "draft"),
+            ]:
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, message):
+                    config.validate_nvfp4_qsa(model, **{**args, key: value})
 
 
 def _pool(layers):
