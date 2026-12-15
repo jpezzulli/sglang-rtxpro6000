@@ -56,8 +56,11 @@ def native_attention(q, pool, idx, mapping, req, lens, scale, cu=None):
     q = q.contiguous()
     if q.data_ptr() % 16:
         return None
-    # Fixed split count for each mode so graph padding does not change the reduction order.
-    splits = 1 if cu is not None else min(32, (idx.shape[1] + 31) // 32)
+    # Two KV heads per row. Target about four one-warp blocks per SM, then
+    # stop splitting when the rows alone supply that parallelism. Use only
+    # static graph dimensions, never a device-side count of active requests.
+    sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    splits = min(32, (idx.shape[1] + 31) // 32, (2 * sms + rows - 1) // rows)
     work = q.new_empty(
         (0 if splits == 1 else rows * 24 * splits * 258,), dtype=torch.float32
     )
