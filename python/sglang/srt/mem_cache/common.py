@@ -200,6 +200,14 @@ def retraction_discard(req: Req, tree_cache: BasePrefixCache, backend: str) -> N
 
 
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, is_insert: bool = True):
+    # The penalty tables are the other per-request resource with this lifecycle. Every
+    # exit -- finish, abort, retraction, the terminal OOM release -- funnels through
+    # here, so the row goes back from one place instead of one hook per abort path
+    # (sglang.srt.sampling.penalties.retire_request). A retracted request re-enters on
+    # an extend admission, which replays the output_ids it kept.
+    from sglang.srt.sampling.penalties import retire_request
+
+    retire_request(req)
     # the two resources currently have the same lifecycle, thus simplify logic below
     assert (req.req_pool_idx is None) == (req.kv is None)
     # MambaRadixCache may alloc mamba state before alloc KV cache

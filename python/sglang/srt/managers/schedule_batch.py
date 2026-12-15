@@ -974,6 +974,14 @@ class Req(ReqDllmMixin):
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
 
+        # Row of the sampling-penalty tables that holds this request's output counts,
+        # or None when it has no penalties at all (sglang.srt.sampling.penalties). The
+        # penalty state of a penalized request lives there rather than in the batch,
+        # so filtering and merging a batch moves histories with their requests for
+        # free. Taken at an extend admission, given back with the KV cache -- a
+        # retraction included, since the next admission replays output_ids anyway.
+        self.penalty_index: Optional[int] = None
+
         # For multi-http worker
         self.http_worker_ipc = http_worker_ipc
 
@@ -3292,7 +3300,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             spec_prepare_for_decode(self)
             return
 
-        if self.sampling_info.penalizer_orchestrator.is_required:
+        if (
+            self.sampling_info.penalizer_orchestrator is not None
+            and self.sampling_info.penalizer_orchestrator.is_required
+        ):
+            # A batch owned by the penalty pool is not credited here: its tokens were
+            # counted on device when they were sampled (sglang.srt.sampling.penalties).
             self.cumulate_penalty_output_tokens()
 
         # input_ids is set at end of previous run_batch (placeholder for

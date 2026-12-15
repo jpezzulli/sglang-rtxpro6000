@@ -1980,6 +1980,14 @@ class ModelRunner:
                 observer_state,
                 next_token_ids,
             )
+        # getattr: the sampler is driven with stand-in sampling infos in tests.
+        step_penalties = getattr(forward_batch.sampling_info, "step_penalties", None)
+        if step_penalties is not None:
+            # These ids are committed output from here on. Counted on the sampling
+            # stream, at the point they exist, the next verify reads a history that
+            # already has them -- a host cursor would be one round behind, and under
+            # overlap the request has not even been given the token yet.
+            step_penalties.commit(next_token_ids)
         self.ngram_embedding_manager.update_after_decode(
             next_token_ids=next_token_ids,
             forward_batch=forward_batch,
