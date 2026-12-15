@@ -33,7 +33,7 @@ constexpr int kHD = 256;
 constexpr int kHKV = 2;
 constexpr int kGRP = 12;
 constexpr int kHQ = kHKV * kGRP;
-constexpr int kKVRow = 144;         // 128 B FP4 codes + 16 B UE4M3 scales (9 * 16 B -> 0-conflict ldmatrix)
+constexpr int kKVRow = 144;  // 128 B FP4 codes + 16 B UE4M3 scales (9 * 16 B -> 0-conflict ldmatrix)
 constexpr int kVTile = 64;
 constexpr int kVBStrideFP16 = kVTile + 8;  // 144 B, bank-skewed for ldmatrix.trans
 
@@ -124,8 +124,7 @@ __device__ __forceinline__ void e2m1x8_to_f16x8(uint32_t word, uint32_t (&h)[4])
       : "r"(word));
 }
 
-__device__ __forceinline__ void pack_q(
-    const __nv_bfloat16* __restrict__ q_ptr, uint8_t* __restrict__ smem, int lane) {
+__device__ __forceinline__ void pack_q(const __nv_bfloat16* __restrict__ q_ptr, uint8_t* __restrict__ smem, int lane) {
   uint8_t* qc_s = smem;
   uint8_t* qs_s = smem + 4096;
   float* qg_s = reinterpret_cast<float*>(smem + 4608);
@@ -271,8 +270,8 @@ __device__ __forceinline__ void qk_ldsm(
 // Invalid lanes zero-fill both codes and scales: the cache may contain NaNs
 // in unallocated slots, and a zero attention weight cannot mask a NaN V.
 __device__ __forceinline__ void stage(uint8_t* dst, const uint8_t* src, bool valid) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
-               "r"(smem_u32(dst)), "l"(src), "r"(valid ? 16 : 0) : "memory");
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_u32(dst)), "l"(src), "r"(valid ? 16 : 0)
+               : "memory");
 }
 
 constexpr int BN = 32, NT = kHD / 8;
@@ -309,15 +308,32 @@ __device__ __forceinline__ void unpack_v_tile(const uint8_t* raw_v, __half* vb, 
 }
 
 __global__ void attend(
-    const __nv_bfloat16* q, const uint8_t* kc, const uint8_t* vc, const uint8_t* ks, const uint8_t* vs,
-    const float* kg, const float* vg, const int* idx, const int* mapping, const int* req, const int* lens,
-    const int* cu, __nv_bfloat16* out, float* partial, int nreq, int width, int stride, int slots, double scale) {
+    const __nv_bfloat16* q,
+    const uint8_t* kc,
+    const uint8_t* vc,
+    const uint8_t* ks,
+    const uint8_t* vs,
+    const float* kg,
+    const float* vg,
+    const int* idx,
+    const int* mapping,
+    const int* req,
+    const int* lens,
+    const int* cu,
+    __nv_bfloat16* out,
+    float* partial,
+    int nreq,
+    int width,
+    int stride,
+    int slots,
+    double scale) {
   const int row = blockIdx.x, kvh = blockIdx.y, sp = blockIdx.z, splits = gridDim.z;
   const int lane = threadIdx.x, g = lane >> 2, tq = lane & 3;
   int b = row, trim = 0;
   if (nreq) {
     b = 0;
-    while (b + 1 < nreq && row >= cu[b + 1]) ++b;
+    while (b + 1 < nreq && row >= cu[b + 1])
+      ++b;
     trim = cu[b + 1] - row - 1;
   }
   const int length = min(lens[b] - trim, stride);
@@ -369,17 +385,7 @@ __global__ void attend(
 
     float s[4][4];
     float mxU = -1.0e30f, mxL = -1.0e30f;
-    qk_ldsm<4>(
-        qf,
-        qsc,
-        raw_k,
-        valid,
-        sU,
-        sL,
-        lane,
-        s,
-        mxU,
-        mxL);
+    qk_ldsm<4>(qf, qsc, raw_k, valid, sU, sL, lane, s, mxU, mxL);
     mxU = fmaxf(mxU, __shfl_xor_sync(0xffffffffu, mxU, 1));
     mxU = fmaxf(mxU, __shfl_xor_sync(0xffffffffu, mxU, 2));
     mxL = fmaxf(mxL, __shfl_xor_sync(0xffffffffu, mxL, 1));
@@ -474,7 +480,8 @@ __global__ void merge(const float* partial, const float* vg, __nv_bfloat16* out,
   const int d = threadIdx.x;
   const float* p = partial + h * splits * kPart;
   float m = -1.e30f, sum = 0.f, v = 0.f;
-  for (int s = 0; s < splits; ++s) m = fmaxf(m, p[s * kPart + kHD]);
+  for (int s = 0; s < splits; ++s)
+    m = fmaxf(m, p[s * kPart + kHD]);
   for (int s = 0; s < splits; ++s) {
     const float w = exp2f(p[s * kPart + kHD] - m);
     sum += w * p[s * kPart + kHD + 1];
@@ -484,25 +491,53 @@ __global__ void merge(const float* partial, const float* vg, __nv_bfloat16* out,
 }
 #ifndef __CUDACC_RTC__
 using tvm::ffi::TensorView;
-inline void run(TensorView q, TensorView kc, TensorView vc, TensorView ks, TensorView vs,
-                TensorView kg, TensorView vg, TensorView idx, TensorView mapping, TensorView req,
-                TensorView lens, TensorView cu, TensorView out, TensorView partial, int64_t splits, double scale) {
+inline void
+run(TensorView q,
+    TensorView kc,
+    TensorView vc,
+    TensorView ks,
+    TensorView vs,
+    TensorView kg,
+    TensorView vg,
+    TensorView idx,
+    TensorView mapping,
+    TensorView req,
+    TensorView lens,
+    TensorView cu,
+    TensorView out,
+    TensorView partial,
+    int64_t splits,
+    double scale) {
   using namespace host;
   auto stream = LaunchKernel::resolve_device(q.device());
   const int rows = q.size(0);
   const int nreq = cu.numel() ? req.numel() : 0;
-  RuntimeCheck(splits > 0 && splits <= 32 && (splits == 1 || partial.numel() >= rows * int64_t(kHQ) * splits * kPart),
-               "Invalid QSA split workspace");
+  RuntimeCheck(
+      splits > 0 && splits <= 32 && (splits == 1 || partial.numel() >= rows * int64_t(kHQ) * splits * kPart),
+      "Invalid QSA split workspace");
   auto* dst = static_cast<__nv_bfloat16*>(out.data_ptr());
   auto* scratch = static_cast<float*>(partial.data_ptr());
   auto* vscale = static_cast<const float*>(vg.data_ptr());
   attend<<<dim3(rows, kHKV, splits), 32, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(q.data_ptr()), static_cast<const uint8_t*>(kc.data_ptr()),
-      static_cast<const uint8_t*>(vc.data_ptr()), static_cast<const uint8_t*>(ks.data_ptr()),
-      static_cast<const uint8_t*>(vs.data_ptr()), static_cast<const float*>(kg.data_ptr()), vscale,
-      static_cast<const int*>(idx.data_ptr()), static_cast<const int*>(mapping.data_ptr()),
-      static_cast<const int*>(req.data_ptr()), static_cast<const int*>(lens.data_ptr()),
-      static_cast<const int*>(cu.data_ptr()), dst, scratch, nreq, idx.size(1), mapping.size(1), kc.size(0), scale);
+      static_cast<const __nv_bfloat16*>(q.data_ptr()),
+      static_cast<const uint8_t*>(kc.data_ptr()),
+      static_cast<const uint8_t*>(vc.data_ptr()),
+      static_cast<const uint8_t*>(ks.data_ptr()),
+      static_cast<const uint8_t*>(vs.data_ptr()),
+      static_cast<const float*>(kg.data_ptr()),
+      vscale,
+      static_cast<const int*>(idx.data_ptr()),
+      static_cast<const int*>(mapping.data_ptr()),
+      static_cast<const int*>(req.data_ptr()),
+      static_cast<const int*>(lens.data_ptr()),
+      static_cast<const int*>(cu.data_ptr()),
+      dst,
+      scratch,
+      nreq,
+      idx.size(1),
+      mapping.size(1),
+      kc.size(0),
+      scale);
   if (splits > 1) merge<<<rows * kHQ, kHD, 0, stream>>>(scratch, vscale, dst, splits);
   RuntimeCheck(cudaGetLastError() == cudaSuccess, "Native SM120 QSA launch failed");
 }
