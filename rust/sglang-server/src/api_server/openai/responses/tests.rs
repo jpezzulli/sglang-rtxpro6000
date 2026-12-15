@@ -289,6 +289,7 @@ fn cache_reporting_app(senders: Senders) -> Router<()> {
             ..Default::default()
         }),
         chat_formatter: Some(chatml_formatter()),
+        tokenizer: None,
         response_activity: Default::default(),
     });
     routes().with_state(state)

@@ -42,7 +42,7 @@ pub(crate) fn chunk(rid: &str, text: &str, done: bool) -> ResponseItem {
 /// [`chunk`] with the scheduler's per-request counters set, so a `usage` test can
 /// tell a count the pipeline stated from one it never reported. Both are
 /// cumulative for the request — every frame of it repeats them.
-pub(super) fn chunk_counted(
+pub(crate) fn chunk_counted(
     rid: &str,
     text: &str,
     done: bool,

@@ -2202,6 +2202,7 @@ mod tests {
                 ..Default::default()
             }),
             chat_formatter: Some(vision_formatter()),
+            tokenizer: None,
             response_activity: Default::default(),
         });
         let task = tokio::spawn(async move {

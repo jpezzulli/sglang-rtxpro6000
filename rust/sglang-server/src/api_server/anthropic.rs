@@ -49,14 +49,17 @@
 //!
 //! # Held back by the shared path
 //!
-//! Two facts of the stream and the unary fold are the shared Chat path's, not this
-//! adapter's, and are deliberately not worked around here (a second copy of either
-//! would be a second path). Prompt usage is not available when `message_start`
-//! goes out — the chat stream reports usage once, at the end — so an early
-//! `message_start` states zero output tokens and the `message_delta` carries the
-//! real counts. And the unary fold lets a parsed tool call hide a stop at the
-//! token cap, so a call that also ran out of room reports `tool_use` rather than
-//! the cap. Both are visible in the tests below rather than papered over.
+//! One fact of the unary fold is the shared Chat path's, not this adapter's, and
+//! is deliberately not worked around here (a second copy of it would be a second
+//! path): the fold lets a parsed tool call hide a stop at the token cap, so a call
+//! that also ran out of room reports `tool_use` rather than the cap. It is visible
+//! in the tests below rather than papered over.
+//!
+//! Prompt usage is not one of them. This route asks the shared stream for
+//! `continuous_usage_stats` the way Python's adapter does, so the usage snapshot
+//! rides the first content frame and `message_start` states the prompt the
+//! scheduler measured; the counts are never invented, because a frame the
+//! scheduler never measured carries no usage at all and answers as nothing said.
 //!
 //! # Count parity
 //!
@@ -65,9 +68,10 @@
 //! the tokenizer pool applies to a template-rendered prompt. Two gaps, stated
 //! rather than papered over: a multimodal prompt counts its placeholders and
 //! not the expanded vision tokens the scheduler runs (image content is refused
-//! in this slice anyway), and no usage column on this transport carries cached
-//! prompt tokens, so `cache_read_input_tokens` stays absent and `input_tokens`
-//! is the whole prompt.
+//! in this slice anyway), and the cached split of the prompt is the operator's
+//! `--enable-cache-report` decision, taken by the chat route and so by this one:
+//! without it `cache_read_input_tokens` stays absent and `input_tokens` is the
+//! whole prompt, with it the hit subtracts exactly as Python's adapter does.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -956,6 +960,11 @@ struct Turn {
     tool_choice: Option<ChatCompletionToolChoiceOption>,
     uses_tool_call_structural_tag: bool,
     parallel_tool_calls: bool,
+    /// Whether `usage` may name the prompt-cache hit. This is the chat route's own
+    /// policy (the operator's `--enable-cache-report`), read here rather than
+    /// restated, so a Messages reply splits its prompt exactly when a chat reply
+    /// from the same launch does.
+    report_prompt_cache: bool,
 }
 
 /// Render and submit the turn, exactly as the chat route does for `n = 1`.
@@ -1040,6 +1049,7 @@ async fn run(
         uses_tool_call_structural_tag,
         parallel_tool_calls,
         tools,
+        report_prompt_cache: state.server_args.enable_cache_report,
     })
 }
 
@@ -1059,6 +1069,7 @@ impl Turn {
             self.tools,
             self.parallel_tool_calls,
             None,
+            self.report_prompt_cache,
         )
         .await;
         if !response.status().is_success() {
@@ -1092,6 +1103,10 @@ impl Turn {
             // The terminal event always carries usage, so the chat stream is
             // asked for it: the reply has no usage-less form.
             true,
+            // Python's adapter sets `continuous_usage_stats` on the turn it builds
+            // (`serving.py`), so the snapshot rides every content frame and
+            // `message_start` can state the prompt the scheduler measured.
+            true,
             self.parser,
             self.reasoning_parser,
             self.tools,
@@ -1102,16 +1117,24 @@ impl Turn {
             // The chat wire's own finish reason is the source of the Anthropic
             // stop reason (as in Python), so no termination side channel.
             None,
+            self.report_prompt_cache,
         );
         anthropic_events(chunks, self.id, self.model)
     }
 }
 
-/// The chat usage payload → Anthropic usage. Python subtracts the cached prompt
-/// tokens from `input_tokens` and reports them as `cache_read_input_tokens`; no
-/// usage column on this transport carries them, so that split stays absent.
+/// The chat usage payload → Anthropic usage. A null (or absent) payload states
+/// nothing, and so answers as nothing said rather than as a bill of zero. Python
+/// subtracts the cached prompt tokens from `input_tokens` and reports them as
+/// `cache_read_input_tokens`. The chat route puts those tokens in
+/// `prompt_tokens_details` only under `--enable-cache-report` (see
+/// `completion_usage`), which is why this reads the split out of the payload
+/// rather than assuming it: with the flag off it is absent here too, and
+/// `input_tokens` stays the whole prompt.
 fn usage_from_chat(usage: Option<&Value>, force_zero_output: bool) -> AnthropicUsage {
-    let Some(usage) = usage else {
+    // A null column is the wire's way of saying nothing (`usage` is not skipped
+    // when absent), and nothing must not read as a measured zero.
+    let Some(usage) = usage.filter(|usage| !usage.is_null()) else {
         return AnthropicUsage::default();
     };
     let read = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -1327,9 +1350,10 @@ impl StreamState {
                 model: self.model.clone(),
                 stop_reason: None,
                 stop_sequence: None,
-                // The usage the chat stream reports arrives with its last chunk,
-                // so an early `message_start` can only state zero output; the
-                // `message_delta` carries the real counts.
+                // The usage on this frame is the snapshot the shared stream
+                // attaches to it, so the prompt count here is the scheduler's own;
+                // only the OUTPUT stays zero, because the turn is not over and the
+                // `message_delta` carries the real count.
                 usage: usage_from_chat(usage, true),
             },
         }
@@ -1436,7 +1460,10 @@ impl StreamState {
     /// shared path a copy of the wire rather than the source of it.
     fn chunk(&mut self, chunk: &Value) -> Vec<AnthropicStreamEvent> {
         let mut events = Vec::new();
-        let usage = chunk.get("usage");
+        // Not merely `get`: every chat frame carries the key, with null in it when
+        // the scheduler said nothing, and a null read as usage would both start
+        // `message_start` on the role-only opener and fix its prompt count at zero.
+        let usage = chunk.get("usage").filter(|usage| !usage.is_null());
         if usage.is_some() {
             self.final_usage = Some(usage_from_chat(usage, false));
         }

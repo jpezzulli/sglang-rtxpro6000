@@ -10,9 +10,11 @@
 //!
 //! Covered: the prompt a turn submits and the count of that same prompt (same
 //! preparation, same tokenizer, same strip), the `thinking` switch as it reaches
-//! that shared preparation, one two-turn call/result exchange, a call parsed out
-//! of the reply, streamed argument fragments and the event order around them, the
-//! terminal events, and the Anthropic error envelope.
+//! that shared preparation and as the scheduler's own `require_reasoning`, one
+//! two-turn call/result exchange, a call parsed out of the reply, streamed
+//! argument fragments and the event order around them, the terminal events, the
+//! usage a turn reports (its prompt, its cached split, where each is stated), and
+//! the Anthropic error envelope.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,7 +31,8 @@ use super::{decode, routes, translate, Translation};
 use crate::api_server::app::AppState;
 use crate::api_server::openai;
 use crate::api_server::openai::test_utils::{
-    MockScheduler, body_json, chunk, chunk_finishing, mock_scheduler, post_json, take_generate,
+    MockScheduler, body_json, chunk, chunk_counted, chunk_finishing, mock_scheduler, post_json,
+    take_generate,
 };
 use crate::message::config::ServerArgs;
 use crate::message::sampling::TOP_K_ALL;
@@ -735,6 +738,18 @@ fn state(
     parser: Option<&str>,
     reasoning: Option<&str>,
 ) -> Arc<AppState> {
+    state_with(senders, tokenizer, parser, reasoning, false)
+}
+
+/// [`state`] with `--enable-cache-report` decided: the one launch flag that makes a
+/// prompt-cache hit a billing fact, and this route follows chat's answer to it.
+fn state_with(
+    senders: Senders,
+    tokenizer: Option<Arc<dyn TextTokenizer>>,
+    parser: Option<&str>,
+    reasoning: Option<&str>,
+    cache_report: bool,
+) -> Arc<AppState> {
     let dir = std::env::temp_dir().join(format!(
         "sglang-anthropic-test-{}-{}",
         std::process::id(),
@@ -750,6 +765,7 @@ fn state(
         chat_template: Some(FROGGERIC.into()),
         tool_call_parser: parser.map(str::to_owned),
         reasoning_parser: reasoning.map(str::to_owned),
+        enable_cache_report: cache_report,
         ..Default::default()
     });
     let state = Arc::new(AppState {
@@ -928,6 +944,36 @@ async fn the_thinking_switch_changes_the_shared_render_and_the_count() {
     assert_ne!(on, off, "the thinking switch did not reach the render");
 }
 
+/// The thinking switch reaches the scheduler as the scheduler's own flag, decided
+/// from the rendered prompt rather than from the body: an opening suffix starts
+/// the turn inside reasoning, a closed one does not (the exact suffix the template
+/// renders is the chat route's test's subject, not this one's). This is
+/// `reasoning_for_prompt`, the rule the chat route applies to its own renders
+/// — the adapter reads it back off the prompt it submitted, so a body that asked
+/// for thinking but a render that closed it hands the scheduler `false`.
+#[tokio::test]
+async fn the_thinking_switch_reaches_the_scheduler_as_require_reasoning() {
+    for (thinking, required) in [
+        (json!({"type": "enabled"}), true),
+        (json!({"type": "adaptive"}), true),
+        (json!({"type": "disabled"}), false),
+    ] {
+        let (senders, mock) = mock_scheduler();
+        let served = post(
+            app(senders, None, None, Some("qwen3")),
+            turn(&[("thinking", thinking.clone())]),
+        )
+        .await;
+        let (rid, sink, generate) = take_generate(&mock).await;
+        assert_eq!(
+            generate.require_reasoning, required,
+            "{thinking} must reach the scheduler as the state the render asks for"
+        );
+        sink.try_send(chunk(rid.as_str(), "a", true)).unwrap();
+        body_json(served.await.unwrap()).await;
+    }
+}
+
 /// The `thinking` shape rules the Python protocol layer enforces, each answered
 /// in the Anthropic envelope before anything is submitted.
 #[tokio::test]
@@ -1052,6 +1098,89 @@ async fn a_tool_result_turn_renders_the_call_and_its_result() {
     assert_eq!(value["content"][0]["text"], "It is 3C in Paris.");
     assert_eq!(value["usage"]["input_tokens"], 5, "{value}");
     assert_eq!(value["usage"]["output_tokens"], 1, "{value}");
+}
+
+/// The cached split of a prompt is chat's decision and this route takes it: the
+/// hit the scheduler counted subtracts from `input_tokens` and rides as
+/// `cache_read_input_tokens` under `--enable-cache-report`, and is not named
+/// without it. Both answers are what Python's adapter gives, reading the same
+/// `prompt_tokens_details` the flag fills.
+#[tokio::test]
+async fn a_prompt_cache_hit_splits_the_usage_only_when_the_operator_reports_it() {
+    for report in [false, true] {
+        let (senders, mock) = mock_scheduler();
+        let served = post(
+            routes().with_state(state_with(senders, None, None, None, report)),
+            turn(&[]),
+        )
+        .await;
+        let (rid, sink, _) = take_generate(&mock).await;
+        // The scheduler's own counters: a five-token prompt, two of them a cache
+        // hit, one token of output.
+        sink.try_send(chunk_counted(rid.as_str(), "It is 3C.", true, 2, 0))
+            .unwrap();
+        let value = body_json(served.await.unwrap()).await;
+        assert_eq!(value["usage"]["output_tokens"], 1, "{value}");
+        assert_eq!(
+            value["usage"]["input_tokens"],
+            if report { 3 } else { 5 },
+            "{value}: a reported hit leaves the fresh prompt behind, an unreported one is no split at all"
+        );
+        assert_eq!(
+            value["usage"]["cache_read_input_tokens"].as_u64(),
+            report.then_some(2),
+            "{value}"
+        );
+    }
+}
+
+/// What a stream can state where it states it: the usage snapshot the shared
+/// stream rides on the first content frame gives `message_start` the prompt the
+/// scheduler measured (Python asks for the same snapshots, and the early event is
+/// what an Anthropic client reads for its input count), and the terminal frame
+/// gives `message_delta` the final counts. Output is not guessed at the open, and
+/// the sequence still ends once.
+#[tokio::test]
+async fn a_streamed_turn_states_its_prompt_usage_at_message_start() {
+    let (senders, mock) = mock_scheduler();
+    let served = post(
+        routes().with_state(state_with(senders, None, None, None, true)),
+        turn(&[("stream", json!(true))]),
+    )
+    .await;
+    let (rid, sink, _) = take_generate(&mock).await;
+    // Two frames of one turn, each repeating the turn's cumulative counters, as
+    // every real output frame does.
+    sink.try_send(chunk_counted(rid.as_str(), "It is 3C", false, 2, 0))
+        .unwrap();
+    sink.try_send(chunk_counted(rid.as_str(), " in Paris.", true, 2, 0))
+        .unwrap();
+
+    let events = events(&read_all(served.await.unwrap()).await);
+    let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(
+        kinds.first().copied(),
+        Some("message_start"),
+        "the sequence must open with message_start: {kinds:?}"
+    );
+    assert_eq!(kinds.last().copied(), Some("message_stop"), "{kinds:?}");
+    assert_eq!(
+        kinds.iter().filter(|kind| **kind == "message_stop").count(),
+        1,
+        "one stream is one terminal outcome: {kinds:?}"
+    );
+    let start = &events[0].1["message"]["usage"];
+    // Five prompt tokens, two of them a hit: three fresh, stated at the open.
+    assert_eq!(start["input_tokens"], 3, "{start}");
+    assert_eq!(start["cache_read_input_tokens"], 2, "{start}");
+    // The turn has not ended, so no output count is claimed for it yet.
+    assert_eq!(start["output_tokens"], 0, "{start}");
+    let index = kinds.iter().position(|kind| *kind == "message_delta").unwrap();
+    let delta = &events[index].1;
+    assert_eq!(delta["delta"]["stop_reason"], "end_turn", "{delta}");
+    assert_eq!(delta["usage"]["input_tokens"], 3, "{delta}");
+    // Two frames of one output token each, the chat stream's own accumulated count.
+    assert_eq!(delta["usage"]["output_tokens"], 2, "{delta}");
 }
 
 /// A call the chat route's own parser finds in the reply: one `tool_use` block,
