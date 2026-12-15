@@ -34,7 +34,8 @@ constexpr int kHKV = 2;
 constexpr int kGRP = 12;
 constexpr int kHQ = kHKV * kGRP;
 constexpr int kKVRow = 144;         // 128 B FP4 codes + 16 B UE4M3 scales (9 * 16 B -> 0-conflict ldmatrix)
-constexpr int kVBStrideFP16 = 264;  // 256 + 8 halves = 528 B (0-conflict ldmatrix.trans)
+constexpr int kVTile = 64;
+constexpr int kVBStrideFP16 = kVTile + 8;  // 144 B, bank-skewed for ldmatrix.trans
 
 // ---------------------------------------------------------------------------
 // Low-level SM120 PTX primitives
@@ -276,6 +277,37 @@ __device__ __forceinline__ void stage(uint8_t* dst, const uint8_t* src, bool val
 
 constexpr int BN = 32, NT = kHD / 8;
 constexpr int kPart = kHD + 2;
+
+// Expand only the 64 channels consumed by the next eight PV instructions
+// per 16 keys. Eight lanes cover eight tokens, four groups cover 16 channels each.
+__device__ __forceinline__ void unpack_v_tile(const uint8_t* raw_v, __half* vb, int tile, int lane) {
+  const int blk = lane >> 3;
+  const int b = tile * (kVTile / 16) + blk;
+#pragma unroll
+  for (int w = 0; w < BN / 8; ++w) {
+    const int i = w * 8 + (lane & 7);
+    const uint8_t* vr = raw_v + i * kKVRow;
+    __half* dst = vb + i * kVBStrideFP16 + blk * 16;
+    const uint8_t sb = vr[128 + b];
+    const uint32_t sc_pair = e4m3x2_to_f16x2(static_cast<uint16_t>(sb) * 257u);
+    const __half2 sc2 = *reinterpret_cast<const __half2*>(&sc_pair);
+    const uint2 wv = *reinterpret_cast<const uint2*>(vr + b * 8);
+    uint32_t h0[4], h1[4];
+    e2m1x8_to_f16x8(wv.x, h0);
+    e2m1x8_to_f16x8(wv.y, h1);
+    uint32_t o0[4], o1[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      __half2 r0 = __hmul2(*reinterpret_cast<__half2*>(&h0[j]), sc2);
+      __half2 r1 = __hmul2(*reinterpret_cast<__half2*>(&h1[j]), sc2);
+      o0[j] = *reinterpret_cast<uint32_t*>(&r0);
+      o1[j] = *reinterpret_cast<uint32_t*>(&r1);
+    }
+    *reinterpret_cast<uint4*>(dst) = make_uint4(o0[0], o0[1], o0[2], o0[3]);
+    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(o1[0], o1[1], o1[2], o1[3]);
+  }
+}
+
 __global__ void attend(
     const __nv_bfloat16* q, const uint8_t* kc, const uint8_t* vc, const uint8_t* ks, const uint8_t* vs,
     const float* kg, const float* vg, const int* idx, const int* mapping, const int* req, const int* lens,
@@ -324,35 +356,6 @@ __global__ void attend(
     cp_async_commit();
     cp_async_wait<0>();
     __syncwarp();
-#pragma unroll
-    for (int w = 0; w < 4; ++w) {
-      const int i = w * 8 + (lane & 7);
-      const int sub = (lane >> 3) & 1;
-      const int ch_h = lane >> 4;
-      const uint8_t* vr = raw_v + i * kKVRow;
-      __half* dst_base = vb + i * kVBStrideFP16 + ch_h * 128;
-#pragma unroll
-      for (int b_it = 0; b_it < 4; ++b_it) {
-        const int blk = 2 * b_it + sub;
-        const uint8_t sb = vr[128 + ch_h * 8 + blk];
-        const uint32_t sc_pair = e4m3x2_to_f16x2(static_cast<uint16_t>(sb) | (static_cast<uint16_t>(sb) << 8));
-        const __half2 sc2 = *reinterpret_cast<const __half2*>(&sc_pair);
-        const uint2 wv = *reinterpret_cast<const uint2*>(vr + ch_h * 64 + blk * 8);
-        uint32_t h0[4], h1[4];
-        e2m1x8_to_f16x8(wv.x, h0);
-        e2m1x8_to_f16x8(wv.y, h1);
-        uint32_t o0[4], o1[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          __half2 r0 = __hmul2(*reinterpret_cast<__half2*>(&h0[j]), sc2);
-          __half2 r1 = __hmul2(*reinterpret_cast<__half2*>(&h1[j]), sc2);
-          o0[j] = *reinterpret_cast<uint32_t*>(&r0);
-          o1[j] = *reinterpret_cast<uint32_t*>(&r1);
-        }
-        *reinterpret_cast<uint4*>(dst_base + blk * 16) = make_uint4(o0[0], o0[1], o0[2], o0[3]);
-        *reinterpret_cast<uint4*>(dst_base + blk * 16 + 8) = make_uint4(o1[0], o1[1], o1[2], o1[3]);
-      }
-    }
 
     float s[4][4];
     float mxU = -1.0e30f, mxL = -1.0e30f;
@@ -409,21 +412,23 @@ __global__ void attend(
       pa[kk][2] = pack_f16(s[2 * kk + 1][0], s[2 * kk + 1][1]);
       pa[kk][3] = pack_f16(s[2 * kk + 1][2], s[2 * kk + 1][3]);
     }
-    __syncthreads();  // S2
-
-    uint32_t vf0[4];
-    ldsm_x4_trans(smem_u32(vbase), vf0);
 #pragma unroll
-    for (int jp = 0; jp < NT / 2; ++jp) {
-      uint32_t vf1[4];
-      ldsm_x4_trans(smem_u32(vbase + 16 * kVBStrideFP16 + jp * 16), vf1);
-      mma_pv(pa[0], vf0[0], vf0[1], acc[2 * jp]);
-      mma_pv(pa[0], vf0[2], vf0[3], acc[2 * jp + 1]);
-      if (jp + 1 < NT / 2) ldsm_x4_trans(smem_u32(vbase + (jp + 1) * 16), vf0);
-      mma_pv(pa[1], vf1[0], vf1[1], acc[2 * jp]);
-      mma_pv(pa[1], vf1[2], vf1[3], acc[2 * jp + 1]);
+    for (int tile = 0; tile < kHD / kVTile; ++tile) {
+      unpack_v_tile(raw_v, vb, tile, lane);
+      __syncwarp();
+#pragma unroll
+      for (int jp = 0; jp < kVTile / 16; ++jp) {
+        const int j = tile * (kVTile / 8) + 2 * jp;
+        uint32_t vf0[4], vf1[4];
+        ldsm_x4_trans(smem_u32(vbase + jp * 16), vf0);
+        ldsm_x4_trans(smem_u32(vbase + 16 * kVBStrideFP16 + jp * 16), vf1);
+        mma_pv(pa[0], vf0[0], vf0[1], acc[j]);
+        mma_pv(pa[0], vf0[2], vf0[3], acc[j + 1]);
+        mma_pv(pa[1], vf1[0], vf1[1], acc[j]);
+        mma_pv(pa[1], vf1[2], vf1[3], acc[j + 1]);
+      }
+      __syncwarp();
     }
-    __syncthreads();  // S3
   }
 
   lU += __shfl_xor_sync(0xffffffffu, lU, 1);
