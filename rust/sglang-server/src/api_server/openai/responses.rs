@@ -40,12 +40,16 @@
 //! returns as the assistant turn's reasoning content), `instructions` and
 //! interleaved `developer` entries (coalesced into one leading system turn),
 //! `max_output_tokens`, `reasoning.effort` / `summary`, `text.format` (text,
-//! json_object, json_schema), function tools with `tool_choice` and
-//! `parallel_tool_calls`, unary and streaming text / reasoning / tool-call
-//! output with usage, and the scheduler's own termination as
+//! json_object, json_schema), and the callable tool inventory the chat path can
+//! actually run: `function`, `custom` and `namespace` tools (see the `tools`
+//! submodule), `tool_choice` naming a tool or a namespace member,
+//! `parallel_tool_calls`, replayed `function_call` / `custom_tool_call` and their
+//! outputs, and unary or streamed text / reasoning / function-call /
+//! custom-tool-input output with usage — with the scheduler's own termination as
 //! `completed` / `incomplete` / `failed`. Not implemented (all refused by name,
-//! never ignored): media content, `include`, logprobs, non-function tools, and
-//! multiple outputs.
+//! never ignored): media content, `include`, logprobs, hosted tools
+//! (`web_search`, …), an inline `additional_tools` inventory, and multiple
+//! outputs.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -66,6 +70,10 @@ use futures::{Stream, StreamExt};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use self::tools::{
+    ToolIdentities, declared_tools, decode_custom_tool_input, decode_custom_tool_input_prefix,
+    encode_custom_tool_input, replayed_identities,
+};
 use super::chat::{
     SamplingDefaults, chat_event_stream, chat_sampling, chat_tools, prepare_chat_request,
 };
@@ -77,6 +85,8 @@ use crate::api_server::guard::AbortGuard;
 use crate::message::ids::Rid;
 use crate::message::request::GenerateRequest;
 use crate::message::response::{ChunkEvent, ResponseItem};
+
+mod tools;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().route("/v1/responses", post(create_response))
@@ -139,7 +149,8 @@ impl Failure {
 
 /// The translated turn: the chat request to submit, and everything the
 /// response has to echo back on the response object (which every lifecycle
-/// event repeats, so it is kept whole).
+/// event repeats, so it is kept whole) along with the tool bindings that decide
+/// how a model-emitted name comes back to the client.
 #[derive(Clone)]
 struct Plan {
     chat: CreateChatCompletionRequest,
@@ -147,6 +158,7 @@ struct Plan {
     created: u32,
     reasoning_summary: bool,
     echo: Value,
+    identities: ToolIdentities,
 }
 
 impl Plan {
@@ -457,7 +469,13 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
         ));
     }
 
-    let messages = chat_messages(request)?;
+    // The tool table is built before the history is translated: a replayed call
+    // renders under the same bindings the model is shown, so prompt, named
+    // choice, parsed calls and history never disagree on a spelling (Python's
+    // `_tool_identities`).
+    let declarations = declared_tools(request.get("tools"))?;
+    let identities = ToolIdentities::new(&declarations, replayed_identities(request.get("input")));
+    let messages = chat_messages(request, &identities)?;
     let max_output_tokens = match request.get("max_output_tokens") {
         None | Some(Value::Null) => None,
         Some(Value::Number(limit)) => match limit.as_u64() {
@@ -598,26 +616,15 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
         text = json!({"format": format});
     }
 
-    let chat_tools = chat_tools_json(request.get("tools"))?;
+    let chat_tools = Value::Array(identities.chat_tools(&declarations));
     let mut tool_choice = json!("auto");
+    let mut echoed_tool_choice = json!("auto");
     if filled(request, "tool_choice") {
-        tool_choice = chat_tool_choice(&request["tool_choice"])?;
+        let (choice, echoed) = chat_tool_choice(&request["tool_choice"], &identities)?;
+        tool_choice = choice;
+        echoed_tool_choice = echoed;
         // Named before the shared validation sees it, so the refusal names the
         // parameter (`chat_sampling` checks this too, as the backstop).
-        if let Some(name) = tool_choice
-            .pointer("/function/name")
-            .and_then(Value::as_str)
-            && !chat_tools.as_array().is_some_and(|items| {
-                items.iter().any(|tool| {
-                    tool.pointer("/function/name").and_then(Value::as_str) == Some(name)
-                })
-            })
-        {
-            return Err(Failure::bad(
-                format!("tool named {name:?} in tool_choice is not present in tools"),
-                Some("tool_choice"),
-            ));
-        }
         chat.insert("tool_choice".into(), tool_choice.clone());
     }
     if filled(request, "tools") {
@@ -664,7 +671,10 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
         "user": request.get("user").cloned().unwrap_or(Value::Null),
         "metadata": request.get("metadata").cloned().unwrap_or(json!({})),
         "parallel_tool_calls": parallel_tool_calls,
-        "tool_choice": tool_choice,
+        // The Responses form of the choice the client sent (a named call keeps
+        // its wire name and namespace), not the flattened chat name the parser
+        // was constrained with.
+        "tool_choice": echoed_tool_choice,
         "tools": request.get("tools").cloned().unwrap_or_else(|| json!([])),
     });
     Ok(Plan {
@@ -673,6 +683,7 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
         created: unix_seconds_u32(),
         reasoning_summary,
         echo,
+        identities,
     })
 }
 
@@ -689,8 +700,9 @@ fn filled(request: &Value, key: &str) -> bool {
 /// Responses input items → chat messages, one turn at a time. Reasoning items
 /// are dropped (the trace is not an input to a chat template), a `developer`
 /// instruction becomes a system one, and consecutive assistant contributions
-/// merge into the single chat message the template expects.
-fn chat_messages(request: &Value) -> Result<Vec<Value>, Failure> {
+/// merge into the single chat message the template expects. A replayed call
+/// renders under `identities`, the same table the model's own inventory uses.
+fn chat_messages(request: &Value, identities: &ToolIdentities) -> Result<Vec<Value>, Failure> {
     let mut messages = Vec::new();
     match request.get("instructions") {
         None | Some(Value::Null) => {}
@@ -718,7 +730,7 @@ fn chat_messages(request: &Value) -> Result<Vec<Value>, Failure> {
         }
         Some(Value::Array(items)) => {
             for item in items {
-                messages.extend(input_item(item)?);
+                messages.extend(input_item(item, identities)?);
             }
         }
         Some(_) => {
@@ -766,7 +778,7 @@ fn coalesce_system_turns(messages: Vec<Value>) -> Vec<Value> {
     system
 }
 
-fn input_item(item: &Value) -> Result<Vec<Value>, Failure> {
+fn input_item(item: &Value, identities: &ToolIdentities) -> Result<Vec<Value>, Failure> {
     let Value::Object(item) = item else {
         return match item {
             Value::String(text) => Ok(vec![json!({"role": "user", "content": text})]),
@@ -809,45 +821,84 @@ fn input_item(item: &Value) -> Result<Vec<Value>, Failure> {
                 "reasoning_content": trace.join("\n"),
             })])
         }
-        Some("function_call") => {
+        // A replayed call of either kind is one assistant tool call: the names
+        // come back through the same table that advertised them, and a custom
+        // tool's freeform input rides as the shim's `input` argument (Python's
+        // `_normalize_response_message_for_chat`).
+        Some(kind @ ("function_call" | "custom_tool_call")) => {
             let name = item
                 .get("name")
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty())
-                .ok_or_else(|| Failure::bad("a function_call item needs a name", Some("input")))?;
+                .ok_or_else(|| {
+                    Failure::bad(
+                        format!("{kind} must include a non-empty string name."),
+                        Some("input"),
+                    )
+                })?;
+            let namespace = match item.get("namespace") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(namespace)) => Some(namespace.as_str()),
+                Some(_) => {
+                    return Err(Failure::bad(
+                        format!("{kind} namespace must be a string or null."),
+                        Some("input"),
+                    ));
+                }
+            };
+            // Python's `message.get("call_id") or message.get("id")`: a missing,
+            // null or empty `call_id` falls back to the item's own id, and a
+            // present one is kept as the call identity its output refers to.
             let call_id = item
                 .get("call_id")
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
+                .or_else(|| {
+                    item.get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                })
                 .ok_or_else(|| {
-                    Failure::bad("a function_call item needs a call_id", Some("input"))
+                    Failure::bad(format!("{kind} must include a call_id."), Some("input"))
                 })?;
-            let arguments = match item.get("arguments") {
-                Some(Value::String(arguments))
-                    if matches!(
-                        serde_json::from_str::<Value>(arguments),
-                        Ok(Value::Object(_))
-                    ) =>
-                {
-                    arguments.clone()
+            let arguments = if kind == "custom_tool_call" {
+                item.get("input")
+                    .and_then(Value::as_str)
+                    .map(encode_custom_tool_input)
+                    .ok_or_else(|| {
+                        Failure::bad(
+                            "custom_tool_call must include a string input.",
+                            Some("input"),
+                        )
+                    })?
+            } else {
+                match item.get("arguments") {
+                    Some(Value::String(arguments))
+                        if matches!(
+                            serde_json::from_str::<Value>(arguments),
+                            Ok(Value::Object(_))
+                        ) =>
+                    {
+                        arguments.clone()
+                    }
+                    Some(Value::Object(arguments)) => Value::Object(arguments.clone()).to_string(),
+                    _ => "{}".to_owned(),
                 }
-                Some(Value::Object(arguments)) => Value::Object(arguments.clone()).to_string(),
-                _ => "{}".to_owned(),
             };
             Ok(vec![json!({
                 "role": "assistant",
                 "tool_calls": [{"id": call_id, "type": "function", "function": {
-                    "name": name, "arguments": arguments,
+                    "name": identities.model_name(name, namespace), "arguments": arguments,
                 }}],
             })])
         }
-        Some("function_call_output") => {
+        Some("function_call_output") | Some("custom_tool_call_output") => {
             let call_id = item
                 .get("call_id")
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| {
-                    Failure::bad("a function_call_output item needs a call_id", Some("input"))
+                    Failure::bad("a tool call output item needs a call_id", Some("input"))
                 })?;
             let content = tool_output(item.get("output"))?;
             Ok(vec![json!({
@@ -1037,12 +1088,17 @@ fn join_content(existing: &Value, incoming: &Value) -> Value {
     Value::Array(joined)
 }
 
-/// Responses `tool_choice` → the chat one. A named call keeps its name;
-/// anything else (a hosted-tool choice) has no chat meaning here.
-fn chat_tool_choice(choice: &Value) -> Result<Value, Failure> {
+/// Responses `tool_choice` → the chat request's constraint and the Responses
+/// form to echo. A named function or namespace-member choice keeps the client's
+/// own identity outward and takes the flat spelling the parser is constrained
+/// with inward; any other object (a hosted-tool choice) has no chat meaning here.
+fn chat_tool_choice(
+    choice: &Value,
+    identities: &ToolIdentities,
+) -> Result<(Value, Value), Failure> {
     match choice {
         Value::String(choice) if ["auto", "required", "none"].contains(&choice.as_str()) => {
-            Ok(json!(choice))
+            Ok((json!(choice), json!(choice)))
         }
         Value::String(choice) => Err(Failure::bad(
             format!(
@@ -1050,10 +1106,20 @@ fn chat_tool_choice(choice: &Value) -> Result<Value, Failure> {
             ),
             Some("tool_choice"),
         )),
-        Value::Object(object) if object.get("type").and_then(Value::as_str) == Some("function") => {
+        Value::Object(object)
+            if matches!(
+                object.get("type").and_then(Value::as_str),
+                Some("function") | Some("custom")
+            ) =>
+        {
+            let kind = object["type"].as_str().unwrap_or("function");
             let name = object
                 .get("name")
-                .or_else(|| object.get("function").and_then(|f| f.get("name")))
+                .or_else(|| {
+                    object
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                })
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| {
@@ -1062,11 +1128,49 @@ fn chat_tool_choice(choice: &Value) -> Result<Value, Failure> {
                         Some("tool_choice"),
                     )
                 })?;
-            Ok(json!({"type": "function", "function": {"name": name}}))
+            let namespace = match object.get("namespace") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(namespace)) => Some(namespace.as_str()),
+                Some(_) => {
+                    return Err(Failure::bad(
+                        "a named tool_choice namespace must be a string or null",
+                        Some("tool_choice"),
+                    ));
+                }
+            };
+            // Replayed history can name a tool the request no longer declares, and
+            // forcing a call to one has nothing to constrain: refused here, rather
+            // than routed by an identity guessed out of the name.
+            if !identities.declares(name, namespace) {
+                return Err(Failure::bad(
+                    match namespace {
+                        Some(namespace) => format!(
+                            "tool {name:?} in namespace {namespace:?} in tool_choice is not a declared callable tool"
+                        ),
+                        None => {
+                            format!("tool {name:?} in tool_choice is not a declared callable tool")
+                        }
+                    },
+                    Some("tool_choice"),
+                ));
+            }
+            let mut echoed = Map::new();
+            echoed.insert("type".into(), json!(kind));
+            echoed.insert("name".into(), json!(name));
+            if let Some(namespace) = namespace {
+                echoed.insert("namespace".into(), json!(namespace));
+            }
+            Ok((
+                json!({
+                    "type": "function",
+                    "function": {"name": identities.model_name(name, namespace)},
+                }),
+                Value::Object(echoed),
+            ))
         }
         Value::Object(object) => Err(Failure::bad(
             format!(
-                "tool_choice of type {:?} is not supported; only function tools are",
+                "tool_choice of type {:?} is not supported; only function and custom tools are",
                 object.get("type").cloned().unwrap_or(Value::Null)
             ),
             Some("tool_choice"),
@@ -1076,58 +1180,6 @@ fn chat_tool_choice(choice: &Value) -> Result<Value, Failure> {
             Some("tool_choice"),
         )),
     }
-}
-
-/// Responses tools are flat (`{"type":"function","name",…}`); the chat core
-/// nests them under `function`.
-fn chat_tools_json(tools: Option<&Value>) -> Result<Value, Failure> {
-    // Absent or null reads as "no tools"; anything else that is not a list is a
-    // request this layer cannot honour, not an empty inventory by accident.
-    let Some(tools) = tools.filter(|tools| !tools.is_null()) else {
-        return Ok(json!([]));
-    };
-    let Value::Array(tools) = tools else {
-        return Err(Failure::bad(
-            "tools must be an array of tool objects",
-            Some("tools"),
-        ));
-    };
-    let mut converted = Vec::with_capacity(tools.len());
-    for tool in tools {
-        let kind = tool
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("function");
-        if kind != "function" {
-            return Err(Failure::bad(
-                format!("tools of type {kind:?} are not supported; only function tools are"),
-                Some("tools"),
-            ));
-        }
-        let name = tool
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| Failure::bad("a function tool needs a name", Some("tools")))?;
-        let mut function = Map::new();
-        function.insert("name".into(), json!(name));
-        for key in ["description", "strict"] {
-            if let Some(value) = tool.get(key).cloned().filter(|v| !v.is_null()) {
-                function.insert(key.into(), value);
-            }
-        }
-        // Python defaults an omitted `parameters` to an empty object schema so
-        // the parser still has something to constrain.
-        function.insert(
-            "parameters".into(),
-            tool.get("parameters")
-                .cloned()
-                .filter(|v| !v.is_null())
-                .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-        );
-        converted.push(json!({"type": "function", "function": Value::Object(function)}));
-    }
-    Ok(Value::Array(converted))
 }
 
 /// The unary reply: the scheduler's finished output becomes Responses output
@@ -1165,10 +1217,12 @@ async fn unary_response(
     }
     for call in calls.iter().flatten() {
         items.push(tool_call_item(
+            &plan.identities,
             &new_item_id("fc"),
             &call.id,
             &call.function.name,
             &call.function.arguments,
+            "completed",
         ));
     }
     // The scheduler's verdict, not the chat wire's (which reports an abort as
@@ -1256,15 +1310,46 @@ fn message_item(id: &str, text: &str) -> Value {
     })
 }
 
-fn tool_call_item(id: &str, call_id: &str, name: &str, arguments: &str) -> Value {
-    json!({
-        "id": id,
-        "type": "function_call",
-        "call_id": call_id,
-        "name": name,
-        "arguments": arguments,
-        "status": "completed",
-    })
+/// One model-emitted call as the client-facing item it becomes: a `function_call`
+/// holding the arguments verbatim, or, for a custom tool's shim, a
+/// `custom_tool_call` whose freeform `input` is unwrapped out of them. The name
+/// and namespace are the ones the client declared (Python's `wire_identity(...)
+/// or {"name": name}`): a name this request never advertised is passed through
+/// rather than guessed apart.
+fn tool_call_item(
+    identities: &ToolIdentities,
+    id: &str,
+    call_id: &str,
+    model_name: &str,
+    arguments: &str,
+    status: &str,
+) -> Value {
+    let (name, namespace) = wire_identity(identities, model_name);
+    let mut item = Map::new();
+    item.insert("id".into(), json!(id));
+    item.insert("call_id".into(), json!(call_id));
+    item.insert("name".into(), json!(name));
+    if let Some(namespace) = namespace {
+        item.insert("namespace".into(), json!(namespace));
+    }
+    if identities.is_custom(model_name) {
+        // A custom call item has no status field to carry.
+        item.insert("type".into(), json!("custom_tool_call"));
+        item.insert("input".into(), json!(decode_custom_tool_input(arguments)));
+        return Value::Object(item);
+    }
+    item.insert("type".into(), json!("function_call"));
+    item.insert("arguments".into(), json!(arguments));
+    item.insert("status".into(), json!(status));
+    Value::Object(item)
+}
+
+/// The client-facing identity behind a model-emitted name.
+fn wire_identity(identities: &ToolIdentities, model_name: &str) -> (String, Option<String>) {
+    match identities.wire_identity(model_name) {
+        Some(identity) => (identity.name.clone(), identity.namespace.clone()),
+        None => (model_name.to_owned(), None),
+    }
 }
 
 fn new_item_id(prefix: &str) -> String {
@@ -1295,6 +1380,7 @@ fn response_events(
             calls: Vec::new(),
             done: Vec::new(),
             usage: None,
+            failed: None,
         };
         yield state.lifecycle("response.created", "in_progress", None, Value::Null);
         yield state.lifecycle("response.in_progress", "in_progress", None, Value::Null);
@@ -1308,13 +1394,14 @@ fn response_events(
                 // over: reporting `completed` here would call partial output a
                 // finished answer.
                 let message = format!("unreadable chat chunk: {frame}");
-                for event in state.close_all() {
+                for event in state.close_broken() {
                     yield event;
                 }
+                let usage = state.usage.take();
                 yield state.lifecycle(
                     "response.failed",
                     "failed",
-                    None,
+                    usage.as_ref(),
                     json!({"code": "server_error", "message": message}),
                 );
                 return;
@@ -1325,13 +1412,14 @@ fn response_events(
                     .and_then(Value::as_str)
                     .unwrap_or("generation failed")
                     .to_owned();
-                for event in state.close_all() {
+                for event in state.close_broken() {
                     yield event;
                 }
+                let usage = state.usage.take();
                 yield state.lifecycle(
                     "response.failed",
                     "failed",
-                    None,
+                    usage.as_ref(),
                     json!({"code": "server_error", "message": message}),
                 );
                 return;
@@ -1339,18 +1427,44 @@ fn response_events(
             for event in state.chunk(&chunk) {
                 yield event;
             }
+            if state.failed.is_some() {
+                // A contradicted custom input is decided the moment its finished
+                // payload is read, so the chat stream is dropped here rather than
+                // polled on: nothing later — an unrelated backend error, the
+                // terminal — can replace the conflict as why this turn failed.
+                break;
+            }
         }
-        for event in state.close_all() {
-            yield event;
-        }
-        // The scheduler's own kind, from the side channel: `length` is
-        // incomplete even when a parsed call made the chat wire say
-        // `tool_calls`, a bare abort fails, and a stream that never reached a
-        // terminal at all is a failure, never a `completed` partial answer. A
-        // stop at the token cap is still just completed.
+        // The scheduler's own kind, from the side channel, read before anything is
+        // finalized: `length` is incomplete even when a parsed call made the chat
+        // wire say `tool_calls`, a bare abort fails, and a stream that never
+        // reached a terminal at all is a failure, never a `completed` partial
+        // answer. A stop at the token cap is still just completed.
         let terminal = termination
             .as_mut()
             .and_then(|receiver| receiver.try_recv().ok());
+        if state.failed.is_none() {
+            let events = match terminal.as_deref() {
+                Some("abort") | None => state.close_broken(),
+                _ => state.close_all(),
+            };
+            for event in events {
+                yield event;
+            }
+        }
+        // A custom call whose finished input contradicts the text already
+        // streamed cannot be reported as a finished answer: the client acted on
+        // what it displayed (Python raises out of the generator here).
+        if let Some(message) = state.failed.take() {
+            let usage = state.usage.take();
+            yield state.lifecycle(
+                "response.failed",
+                "failed",
+                usage.as_ref(),
+                json!({"code": "server_error", "message": message}),
+            );
+            return;
+        }
         let (status, error) = match terminal.as_deref() {
             Some("abort") => (
                 "failed",
@@ -1389,7 +1503,8 @@ struct OpenText {
 }
 
 /// One open tool call, keyed by the chat delta's own `index` so interleaved
-/// calls keep accumulating into the right item.
+/// calls keep accumulating into the right item. A custom call also keeps the
+/// payload it has already streamed, since streamed input cannot be taken back.
 struct OpenCall {
     id: String,
     call_id: String,
@@ -1397,6 +1512,8 @@ struct OpenCall {
     chat_index: u64,
     name: String,
     arguments: String,
+    custom: bool,
+    payload: String,
 }
 
 struct StreamState {
@@ -1408,6 +1525,10 @@ struct StreamState {
     /// Closed output items, in the order they closed (the response's `output`).
     done: Vec<Value>,
     usage: Option<Value>,
+    /// A turn this stream can no longer report honestly. Nothing further is
+    /// emitted or read once it is set; the sequence ends in `response.failed`
+    /// carrying the items that had already closed.
+    failed: Option<String>,
 }
 
 impl StreamState {
@@ -1436,6 +1557,11 @@ impl StreamState {
 
     fn chunk(&mut self, chunk: &Value) -> Vec<ResponsesEvent> {
         let mut events = Vec::new();
+        // A turn already broken by a contradicted custom input has nothing left
+        // to report: no further item completes and no further text leaks.
+        if self.failed.is_some() {
+            return events;
+        }
         if let Some(usage) = chunk.get("usage").filter(|usage| !usage.is_null()) {
             self.usage = Some(chat_usage(usage));
         }
@@ -1451,15 +1577,47 @@ impl StreamState {
             {
                 self.reasoning_delta(trace, &mut events);
             }
-            if let Some(text) = delta
+            // The chat parser's (text, calls) pair is unordered, but the positions
+            // are recoverable, and they have to be read before anything mutates:
+            // a call this delta continues takes its arguments first (otherwise the
+            // text alongside it closes the call and strands the rest of its
+            // payload), the text follows, and a call this delta opens comes last,
+            // after the commentary it follows in the generated text (Python's
+            // `_is_continuing` split).
+            let tool_calls: Vec<Value> = delta
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let opening: Vec<bool> = tool_calls
+                .iter()
+                .map(|call| {
+                    let chat_index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    !self.calls.iter().any(|open| open.chat_index == chat_index)
+                })
+                .collect();
+            let text = delta
                 .get("content")
                 .and_then(text_of)
-                .filter(|text| !text.is_empty())
-            {
-                self.text_delta(&text, &mut events);
+                .filter(|text| !text.is_empty());
+            for (call, opening) in tool_calls.iter().zip(&opening) {
+                if !opening {
+                    self.call_chunk(call, &mut events);
+                }
             }
-            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-                for call in calls {
+            if let Some(text) = text {
+                // Python's `_should_emit_normal_text_as_message`: whitespace that
+                // arrives while a call is still open is the separator some
+                // detectors put between call blocks, not commentary. Emitting it
+                // would close the call mid-arguments, strand the rest of its
+                // payload, and read back as a contradicted prefix; the same text
+                // with nothing pending is ordinary content.
+                if !(text.trim().is_empty() && !self.calls.is_empty()) {
+                    self.text_delta(&text, &mut events);
+                }
+            }
+            for (call, opening) in tool_calls.iter().zip(&opening) {
+                if *opening {
                     self.call_chunk(call, &mut events);
                 }
             }
@@ -1468,6 +1626,9 @@ impl StreamState {
     }
 
     fn reasoning_delta(&mut self, trace: &str, events: &mut Vec<ResponsesEvent>) {
+        if self.failed.is_some() {
+            return;
+        }
         if self
             .text
             .as_ref()
@@ -1500,7 +1661,15 @@ impl StreamState {
     }
 
     fn text_delta(&mut self, text: &str, events: &mut Vec<ResponsesEvent>) {
+        if self.failed.is_some() {
+            return;
+        }
         self.close_calls(events);
+        // Closing the calls is what can break the turn, and text that arrives in
+        // the same delta after that is not text the client can be shown.
+        if self.failed.is_some() {
+            return;
+        }
         if self
             .text
             .as_ref()
@@ -1528,6 +1697,9 @@ impl StreamState {
     }
 
     fn call_chunk(&mut self, call: &Value, events: &mut Vec<ResponsesEvent>) {
+        if self.failed.is_some() {
+            return;
+        }
         let chat_index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
         let position = self
             .calls
@@ -1553,13 +1725,19 @@ impl StreamState {
                     call_id,
                     index: self.next_index(),
                     chat_index,
+                    custom: self.plan.identities.is_custom(&name),
                     name,
                     arguments: String::new(),
+                    payload: String::new(),
                 };
-                let added = json!({
-                    "id": open.id, "type": "function_call", "call_id": open.call_id,
-                    "name": open.name, "arguments": "", "status": "in_progress",
-                });
+                let added = tool_call_item(
+                    &self.plan.identities,
+                    &open.id,
+                    &open.call_id,
+                    &open.name,
+                    "",
+                    "in_progress",
+                );
                 events.push(self.event(
                     "response.output_item.added",
                     json!({"output_index": open.index, "item": added}),
@@ -1578,9 +1756,30 @@ impl StreamState {
         let open = &mut self.calls[position];
         let (id, index) = (open.id.clone(), open.index);
         open.arguments.push_str(arguments);
+        // A custom call's argument fragments are JSON, not the payload: un-escape
+        // the payload so every delta is text the finished item reports (Python's
+        // `decode_custom_tool_input_prefix`). A fragment that cannot decode yet
+        // yields nothing here and arrives whole at the next one.
+        let (kind, delta) = if open.custom {
+            let decoded = decode_custom_tool_input_prefix(&open.arguments);
+            let delta = decoded
+                .strip_prefix(&open.payload)
+                .unwrap_or_default()
+                .to_owned();
+            open.payload = decoded;
+            ("response.custom_tool_call_input.delta", delta)
+        } else {
+            (
+                "response.function_call_arguments.delta",
+                arguments.to_owned(),
+            )
+        };
+        if delta.is_empty() {
+            return;
+        }
         events.push(self.event(
-            "response.function_call_arguments.delta",
-            json!({"item_id": id, "output_index": index, "delta": arguments}),
+            kind,
+            json!({"item_id": id, "output_index": index, "delta": delta}),
         ));
     }
 
@@ -1703,14 +1902,51 @@ impl StreamState {
 
     fn close_calls(&mut self, events: &mut Vec<ResponsesEvent>) {
         for open in std::mem::take(&mut self.calls) {
-            events.push(self.event(
-                "response.function_call_arguments.done",
-                json!({
+            let item = tool_call_item(
+                &self.plan.identities,
+                &open.id,
+                &open.call_id,
+                &open.name,
+                &open.arguments,
+                "completed",
+            );
+            if open.custom {
+                let payload = decode_custom_tool_input(&open.arguments);
+                if !payload.starts_with(&open.payload) {
+                    // Streamed input cannot be retracted, so an input that turns
+                    // out to differ from the prefix already displayed fails the
+                    // turn instead of quietly executing something else. Nothing
+                    // after it completes: this call reports no `done`, the calls
+                    // still open behind it are dropped rather than closed, and the
+                    // turn ends in one terminal failure.
+                    self.failed =
+                        Some("Custom tool input conflicts with its streamed prefix.".to_owned());
+                    break;
+                }
+                let remainder = &payload[open.payload.len()..];
+                if !remainder.is_empty() {
+                    events.push(self.event(
+                        "response.custom_tool_call_input.delta",
+                        json!({
+                            "item_id": open.id, "output_index": open.index, "delta": remainder,
+                        }),
+                    ));
+                }
+                events.push(self.event(
+                    "response.custom_tool_call_input.done",
+                    json!({"item_id": open.id, "output_index": open.index, "input": payload}),
+                ));
+            } else {
+                let (name, namespace) = wire_identity(&self.plan.identities, &open.name);
+                let mut payload = json!({
                     "item_id": open.id, "output_index": open.index,
-                    "name": open.name, "arguments": open.arguments,
-                }),
-            ));
-            let item = tool_call_item(&open.id, &open.call_id, &open.name, &open.arguments);
+                    "name": name, "arguments": open.arguments,
+                });
+                if let Some(namespace) = namespace {
+                    payload["namespace"] = json!(namespace);
+                }
+                events.push(self.event("response.function_call_arguments.done", payload));
+            }
             events.push(self.event(
                 "response.output_item.done",
                 json!({"output_index": open.index, "item": item}),
@@ -1721,8 +1957,24 @@ impl StreamState {
 
     fn close_all(&mut self) -> Vec<ResponsesEvent> {
         let mut events = Vec::new();
-        self.close_text(&mut events);
-        self.close_calls(&mut events);
+        if self.failed.is_none() {
+            self.close_text(&mut events);
+            self.close_calls(&mut events);
+        }
+        events
+    }
+
+    /// Close a stream that broke: the text written so far still finishes as an
+    /// item, and whatever already completed stays in the response, but an open
+    /// tool call is abandoned rather than finalized. Its `output_item.done` would
+    /// hand the client a call to execute out of a turn that never finished it —
+    /// and one that a later frame could still have changed.
+    fn close_broken(&mut self) -> Vec<ResponsesEvent> {
+        let mut events = Vec::new();
+        if self.failed.is_none() {
+            self.close_text(&mut events);
+        }
+        self.calls.clear();
         events
     }
 }
