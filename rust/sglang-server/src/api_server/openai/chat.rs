@@ -18,12 +18,15 @@ use dynamo_parsers::tool_calling::jail::{Annotated, apply_tool_calling_jail};
 use dynamo_parsers::{ToolChoice as DynamoToolChoice, ToolDefinition};
 use dynamo_protocols::types::{
     ChatChoice, ChatChoiceLogprobs, ChatChoiceStream, ChatCompletionMessageContent,
-    ChatCompletionResponseMessage, ChatCompletionTokenLogprob, ChatCompletionToolChoiceOption,
-    CreateChatCompletionRequest, CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
-    FinishReason as OpenAIFinishReason, ResponseFormat, Role, ServiceTier as ChatServiceTier, Stop,
-    TopLogprobs,
+    ChatCompletionRequestMessage, ChatCompletionResponseMessage, ChatCompletionTokenLogprob,
+    ChatCompletionToolChoiceOption, CreateChatCompletionRequest, CreateChatCompletionResponse,
+    CreateChatCompletionStreamResponse, FinishReason as OpenAIFinishReason, ReasoningEffort,
+    ResponseFormat, Role, ServiceTier as ChatServiceTier, Stop, TopLogprobs,
 };
+use dynamo_renderer::{OAIChatLikeRequest, PromptInput, TextInput};
 use futures::StreamExt;
+use minijinja::Value as JinjaValue;
+use serde_json::{Map, Value};
 use sglang_mm::driver::MAX_ITEMS_PER_REQUEST;
 use tokio::sync::{mpsc, oneshot};
 
@@ -51,12 +54,79 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<CreateChatCompletionRequest>, JsonRejection>,
+    body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let request = match body {
-        Ok(Json(request)) => request,
+    // Parse from the raw JSON so the request's `chat_template_kwargs` survive:
+    // the Dynamo request type has no such field and would silently drop it.
+    let mut body = match body {
+        Ok(Json(body)) => body,
         Err(rejection) => {
             return openai_error(StatusCode::BAD_REQUEST, rejection.body_text(), false);
+        }
+    };
+    let mut request_template_kwargs = match body
+        .as_object_mut()
+        .and_then(|fields| fields.remove("chat_template_kwargs"))
+    {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(kwargs)) => Some(kwargs),
+        // Python pydantic rejects a non-dict `chat_template_kwargs`.
+        Some(_) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "chat_template_kwargs must be a JSON object",
+                false,
+            );
+        }
+    };
+    // The Anthropic-style `reasoning` dict rewrites the top-level effort,
+    // fine-grained numeric efforts lift into the template kwargs, and the
+    // toggles arm before the typed parse (`protocol.normalize_reasoning_inputs`
+    // + `ReasoningEffortType`) — a nested `"none"` must beat a sibling
+    // `"xhigh"`, and a `[0, 0.99]` float must reach the template instead of
+    // dying on the Dynamo enum. Unknown to the Dynamo request type.
+    if let Some(fields) = body.as_object_mut() {
+        if let Err(message) = apply_reasoning_overrides(fields, &mut request_template_kwargs) {
+            return openai_error(StatusCode::BAD_REQUEST, message, false);
+        }
+    }
+    // The raw `tools` array is the template's `Tool.model_dump()` source
+    // (`defer_loading` never reaches the typed value); the typed list stays
+    // intact for sampling/validation.
+    let raw_tools = body.get("tools").cloned();
+    // `top_k` is an SRT extension the Dynamo request type also drops; the
+    // sampling chain below needs it (`get_param("top_k")` in Python
+    // `to_sampling_params`). Integers and numeric strings accept, as
+    // pydantic's lax `Optional[int]` does; anything else (incl. booleans)
+    // rejects.
+    let request_top_k = match body.get("top_k").filter(|value| !value.is_null()) {
+        None => None,
+        Some(value) => {
+            let parsed = value.as_i64().or_else(|| {
+                value
+                    .as_str()
+                    .and_then(|text| text.trim().parse::<i64>().ok())
+            });
+            match parsed {
+                Some(top_k) => Some(top_k),
+                None => {
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "top_k must be an integer",
+                        false,
+                    );
+                }
+            }
+        }
+    };
+    let request: CreateChatCompletionRequest = match serde_json::from_value(body) {
+        Ok(request) => request,
+        Err(error) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid request: {error}"),
+                false,
+            );
         }
     };
     if request.model != state.server_args.served_model_name {
@@ -155,17 +225,24 @@ async fn chat_completions(
             false,
         );
     }
-    // Python gates the split on `request.separate_reasoning` (default true);
-    // the Dynamo request type has no such field, so it is always on when the
-    // server was launched with `--reasoning-parser`.
-    let reasoning_parser = state.server_args.reasoning_parser.clone();
     let tools = chat_tools(&request);
     let tools_slice = tools.as_deref().unwrap_or_default();
 
-    let (request, prompt) = match prepare_chat_request(&state, request).await {
-        Ok(prepared) => prepared,
-        Err(response) => return response,
-    };
+    let (request, prompt) =
+        match prepare_chat_request_with_kwargs(&state, request, request_template_kwargs, raw_tools)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(response) => return response,
+        };
+
+    // Python gates the split on `request.separate_reasoning` (default true);
+    // the Dynamo request type has no such field, so it is always on when the
+    // server was launched with `--reasoning-parser`. The choice is made AFTER
+    // rendering, where the generation suffix is known (see
+    // `reasoning_parser_for_prompt`).
+    let reasoning_parser =
+        reasoning_parser_for_prompt(state.server_args.reasoning_parser.as_deref(), &prompt);
 
     let sampling = match chat_sampling(
         &request,
@@ -174,6 +251,7 @@ async fn chat_completions(
         &tool_choice,
         tools_slice,
         request.parallel_tool_calls,
+        request_top_k,
         &state.server_args,
     ) {
         Ok(sampling) => sampling,
@@ -401,13 +479,35 @@ fn chat_mm(image_data: &rmpv::Value) -> Box<MmData> {
     })
 }
 
+/// Render the chat template for an OpenAI request with the server's
+/// `--default-chat-template-kwargs` alone (no per-request template kwargs).
+/// The adapter for callers that have not parsed a `chat_template_kwargs`
+/// field — keep it so sibling routes (Responses) compose; the chat route
+/// itself calls [`prepare_chat_request_with_kwargs`].
+pub(super) async fn prepare_chat_request(
+    state: &AppState,
+    request: CreateChatCompletionRequest,
+) -> Result<(CreateChatCompletionRequest, String), Response> {
+    prepare_chat_request_with_kwargs(state, request, None, None).await
+}
+
 /// Render the chat template for an OpenAI request, mapping a missing
 /// formatter or a render failure to the standard 400. The rendered prompt is
 /// submitted as text — the tokenizer pool encodes it (with
 /// `skip_special_tokens`, since the template owns its special tokens).
-pub(super) async fn prepare_chat_request(
+/// `request_template_kwargs` is the raw `chat_template_kwargs` object lifted
+/// out of the request body before the typed parse; it is merged with the
+/// server's `--default-chat-template-kwargs` per
+/// [`resolve_chat_template_kwargs`] and reaches the template through
+/// [`TemplatedChatRequest`]. `raw_tools` is the wire `tools` array (the
+/// Python-shaped template declarations are rebuilt from it, per
+/// [`chat_template_tool_declarations`]); `None` falls back to the typed
+/// request value.
+pub(super) async fn prepare_chat_request_with_kwargs(
     state: &AppState,
     mut request: CreateChatCompletionRequest,
+    request_template_kwargs: Option<Map<String, Value>>,
+    raw_tools: Option<Value>,
 ) -> Result<(CreateChatCompletionRequest, String), Response> {
     let Some(formatter) = state.chat_formatter.clone() else {
         return Err(openai_error(
@@ -416,18 +516,40 @@ pub(super) async fn prepare_chat_request(
             false,
         ));
     };
+    let template_kwargs = resolve_chat_template_kwargs(
+        &request,
+        request_template_kwargs,
+        state
+            .server_args
+            .default_chat_template_kwargs
+            .as_ref()
+            .map(|kwargs| &kwargs.0),
+    )
+    .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    // Python `_apply_jinja_template` runs `normalize_assistant_tool_call_arguments`
+    // over the history before rendering; malformed assistant tool-call arguments
+    // 400 rather than reaching the template raw.
+    let history_messages = normalized_chat_messages(&request)
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
     // Template stops first, then the request's own — Python
     // `_apply_conversation_template` (`conv.stop_str` + `request.stop`). A
     // token-id stop cannot be merged into the string list (Python has no such
     // field), so it is kept alone.
     merge_template_stops(&mut request, &formatter);
-    let prompt = formatter.render(&request).map_err(|error| {
-        openai_error(
-            StatusCode::BAD_REQUEST,
-            format!("chat template render failed: {error}"),
-            false,
-        )
-    })?;
+    let prompt = formatter
+        .render(&TemplatedChatRequest {
+            request: &request,
+            template_kwargs: template_kwargs.into_iter().collect(),
+            messages: history_messages,
+            tool_declarations: chat_template_tool_declarations(&request, raw_tools.as_ref()),
+        })
+        .map_err(|error| {
+            openai_error(
+                StatusCode::BAD_REQUEST,
+                format!("chat template render failed: {error}"),
+                false,
+            )
+        })?;
     Ok((request, prompt))
 }
 
@@ -448,6 +570,512 @@ pub(super) fn chat_tools(request: &CreateChatCompletionRequest) -> Option<Vec<To
     })
 }
 
+/// Python's `normalize_assistant_tool_call_arguments` (strict — the mode
+/// `_apply_jinja_template` runs for non-`kimi_k3` encodings), applied to the
+/// serialized history: an assistant tool call's `function.arguments` must be
+/// a JSON object. A string holding one is replaced by the parsed object, so
+/// the template renders per-key parameter elements exactly as the Python
+/// serving path does — Dynamo's own pre-parse is skipped for templates that
+/// branch on `arguments` being a string (`dynamo-renderer` `oai.rs`), which
+/// the Penny template does, so the correction is this adapter's job. Invalid
+/// JSON or a non-object value is a 400, never a silently raw render; a
+/// non-string value passes through untouched, as in Python. `typed_messages`
+/// deliberately keeps the unnormalized typed view — only the Jinja context
+/// carries the corrected history (legacy templates render no tool history).
+fn normalized_chat_messages(request: &CreateChatCompletionRequest) -> Result<Value, String> {
+    let mut messages = serde_json::to_value(&request.messages)
+        .map_err(|error| format!("failed to serialize request messages: {error}"))?;
+    let Value::Array(rows) = &mut messages else {
+        return Ok(messages);
+    };
+    for message in rows {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        // Python ignores non-list `tool_calls` and non-object `function`s.
+        let Some(Value::Array(tool_calls)) = message.get_mut("tool_calls") else {
+            continue;
+        };
+        for tool_call in tool_calls {
+            let Some(function) = tool_call.get_mut("function").and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            let Some(arguments) = function.get("arguments").and_then(Value::as_str) else {
+                continue;
+            };
+            let replacement = match serde_json::from_str::<Value>(arguments) {
+                Ok(object @ Value::Object(_)) => object,
+                Ok(_) => {
+                    return Err(
+                        "Assistant tool call function.arguments must be a JSON object.".to_string(),
+                    );
+                }
+                Err(_) => {
+                    return Err(
+                        "Assistant tool call function.arguments must be valid JSON.".to_string()
+                    );
+                }
+            };
+            function.insert("arguments".to_string(), replacement);
+        }
+    }
+    Ok(messages)
+}
+
+/// The tool declarations Python's `_process_messages` hands the template
+/// (`serving_chat.py:1185-1193`): one `Tool.model_dump()` per advertised tool,
+/// in pydantic's declared key order with Python defaults — `{"type",
+/// "function": {"description": null-able, "name", "parameters": null-able,
+/// "strict": false[, "defer_loading"], "defer_loading"}`. NOT Dynamo's
+/// `may_be_fix_tool_schema`, which backfills an empty description and an
+/// empty-object parameters schema — a token-visible difference against the
+/// Python tokenizer. Selection mirrors Python: no tools or
+/// `tool_choice: "none"` → nothing; a named choice → only the named tool
+/// (empty match → nothing); `auto`/`required` → all. The full typed list
+/// still drives sampling/validation untouched.
+///
+/// Prefers the raw wire array (the typed value has already dropped
+/// `defer_loading` and pydantic would keep an explicit one); falls back to
+/// the typed serialization for callers without the raw body. An item the
+/// typed parse accepted but that is not a `function` object here degrades to
+/// skipping (pydantic would have 400ed first).
+fn chat_template_tool_declarations(
+    request: &CreateChatCompletionRequest,
+    raw_tools: Option<&Value>,
+) -> Option<Value> {
+    let named = match dynamo_tool_choice(&request.tool_choice) {
+        DynamoToolChoice::None => return None,
+        DynamoToolChoice::Named(name) => Some(name),
+        _ => None,
+    };
+    let items: Vec<Value> = match raw_tools {
+        Some(Value::Array(items)) => items.clone(),
+        _ => match serde_json::to_value(request.tools.as_deref().unwrap_or_default()) {
+            Ok(Value::Array(items)) => items,
+            _ => return None,
+        },
+    };
+    let mut declared = Vec::new();
+    for item in items {
+        let object = item.as_object()?;
+        let function = object.get("function")?.as_object()?;
+        let name = function.get("name")?.as_str()?;
+        if named.as_deref().is_some_and(|selected| selected != name) {
+            continue;
+        }
+        let mut dumped = Map::new();
+        dumped.insert(
+            "description".to_string(),
+            function.get("description").cloned().unwrap_or(Value::Null),
+        );
+        dumped.insert("name".to_string(), Value::String(name.to_string()));
+        dumped.insert(
+            "parameters".to_string(),
+            function.get("parameters").cloned().unwrap_or(Value::Null),
+        );
+        dumped.insert(
+            "strict".to_string(),
+            function
+                .get("strict")
+                .cloned()
+                .filter(|value| value.is_boolean())
+                .unwrap_or(Value::Bool(false)),
+        );
+        let tool_defer = object
+            .get("defer_loading")
+            .filter(|value| !value.is_null())
+            .and_then(pydantic_bool);
+        // `_propagate_defer_loading`: a tool-level value fills an unset
+        // function-level one; the Function serializer then pops a null
+        // `defer_loading` but keeps a set one after `strict`.
+        if let Some(defer) = function
+            .get("defer_loading")
+            .filter(|value| !value.is_null())
+            .and_then(pydantic_bool)
+            .or(tool_defer)
+        {
+            dumped.insert("defer_loading".to_string(), Value::Bool(defer));
+        }
+        let mut tool = Map::new();
+        tool.insert(
+            "type".to_string(),
+            object
+                .get("type")
+                .cloned()
+                .unwrap_or(Value::String("function".to_string())),
+        );
+        tool.insert("function".to_string(), Value::Object(dumped));
+        tool.insert(
+            "defer_loading".to_string(),
+            tool_defer.map_or(Value::Null, Value::Bool),
+        );
+        declared.push(Value::Object(tool));
+    }
+    // Python's `... or None`: an empty selection renders no tools section.
+    (!declared.is_empty()).then(|| Value::Array(declared))
+}
+
+/// pydantic's lax bool coercion (v2): bools pass, numbers must be exactly
+/// 0/1, and the accepted true/false spellings (case- and whitespace-tolerant)
+/// map like `BeforeValidator(bool)` — the value `Tool.model_dump()` renders
+/// is the coerced boolean, never the wire text. `None` for anything else
+/// (pydantic would reject it upstream of the template; the typed request
+/// parse does not see `defer_loading`, so this prototype drops it).
+fn pydantic_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(b) => Some(*b),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
+            "1" | "on" | "t" | "true" | "y" | "yes" => Some(true),
+            _ => None,
+        },
+        Value::Number(number) => number
+            .as_i64()
+            .map(|i| matches!(i, 0 | 1).then_some(i == 1))
+            .unwrap_or_else(|| {
+                number.as_f64().and_then(|f| {
+                    if f == 0.0 {
+                        Some(false)
+                    } else if f == 1.0 {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                })
+            }),
+        _ => None,
+    }
+}
+
+/// Context keys the renderer owns: `dynamo-renderer`'s `render` builds
+/// `messages`/`tools`/token/`add_generation_prompt` (plus the mixin-provided
+/// `datetime`) itself, and the transformers-side `apply_chat_template` pins
+/// the rest of these as its own parameters. A `chat_template_kwargs` entry —
+/// request-supplied or a pinned default — trying to replace one is rejected
+/// rather than silently overriding the real history or tool schemas.
+const RESERVED_TEMPLATE_KWARGS: &[&str] = &[
+    "messages",
+    "tools",
+    "chat_template",
+    "add_generation_prompt",
+    "bos_token",
+    "eos_token",
+    "unk_token",
+    "datetime",
+    "documents",
+    "continue_final_message",
+    "return_assistant_tokens_mask",
+];
+
+/// The Anthropic-style `reasoning` dict handling from
+/// `protocol.normalize_reasoning_inputs`, applied to the raw body before the
+/// typed parse (the Dynamo request type has no `reasoning` field and would
+/// drop it): `effort` (or its `reasoning_effort` alias) OVERRIDES the
+/// top-level `reasoning_effort` — a nested `"none"` beats a sibling
+/// `"xhigh"` — accepting the wire tiers or numeric strings/numbers (numbers
+/// then hit the typed field's documented tier-only limit, like a top-level
+/// float does); anything else is the Python `invalid reasoning effort`
+/// 400. A truthy `enabled`/`enable` (strings `1/true/yes/y/on`, case-
+/// insensitive, as Python coerces) arms thinking only when no effort is in
+/// play — Python recomputes `thinking = effort != "none"` last, and an
+/// effort always wins over `enabled`. The toggles are setdefault into the
+/// request's template kwargs (a request-supplied toggle keeps precedence),
+/// matching the `ctk.setdefault` step running before the defaults merge.
+fn apply_reasoning_overrides(
+    body: &mut Map<String, Value>,
+    template_kwargs: &mut Option<Map<String, Value>>,
+) -> Result<(), String> {
+    // Python only reads the dict form; a scalar `reasoning` is ignored.
+    if let Some(Value::Object(reasoning)) = body.get("reasoning").cloned() {
+        let nested_effort = reasoning
+            .get("effort")
+            .filter(|value| !value.is_null())
+            .or_else(|| reasoning.get("reasoning_effort"))
+            .filter(|value| !value.is_null());
+        if let Some(effort) = nested_effort {
+            let replacement = match effort {
+                Value::String(text) => {
+                    match serde_json::from_value::<ReasoningEffort>(Value::String(text.clone())) {
+                        Ok(tier) => serde_json::to_value(tier)
+                            .expect("reasoning effort re-serializes to its wire tier"),
+                        Err(_) => {
+                            Value::from(validated_numeric_effort(text.trim().parse::<f64>().ok())?)
+                        }
+                    }
+                }
+                Value::Number(number) => Value::from(validated_numeric_effort(number.as_f64())?),
+                other => return Err(format!("invalid reasoning effort: {other}")),
+            };
+            body.insert("reasoning_effort".to_string(), replacement);
+        }
+        let enabled = match reasoning
+            .get("enabled")
+            .filter(|value| !value.is_null())
+            .or_else(|| reasoning.get("enable"))
+        {
+            Some(Value::String(text)) => {
+                ["1", "true", "yes", "y", "on"].contains(&text.trim().to_ascii_lowercase().as_str())
+            }
+            Some(value) => value.is_boolean() && value.as_bool().unwrap_or(false),
+            None => false,
+        };
+        // Effort (raw wire value — strings outside the tiers count as thinking,
+        // as `!= "none"` in Python) decides; `enabled` only lights thinking when
+        // no effort is in play.
+        let thinking = match body
+            .get("reasoning_effort")
+            .filter(|value| !value.is_null())
+        {
+            Some(effort) => Some(effort != &Value::String("none".to_string())),
+            None if enabled => Some(true),
+            None => None,
+        };
+        if let Some(thinking) = thinking {
+            let kwargs = template_kwargs.get_or_insert_with(Map::new);
+            let thinking = Value::Bool(thinking);
+            kwargs
+                .entry("thinking".to_string())
+                .or_insert_with(|| thinking.clone());
+            kwargs
+                .entry("enable_thinking".to_string())
+                .or_insert(thinking);
+        }
+    }
+
+    // Fine-grained numeric effort (`protocol.ReasoningEffortType`'s float arm:
+    // `[0.0, 0.99]`, `allow_inf_nan=False`, lax numeric-string coercion) is
+    // outside the Dynamo enum's reach — lift it out of the body BEFORE the
+    // typed parse and carry it verbatim through the template kwargs, which
+    // reach the Jinja context as `reasoning_effort` (Python renders
+    // `extra_template_kwargs["reasoning_effort"] = <float>`). A
+    // `chat_template_kwargs.reasoning_effort` still wins — Python pops the
+    // kwargs effort over the field — hence `entry`. A numeric effort is never
+    // `"none"`, so the thinking toggles default true here (the typed-field
+    // path of `resolve_chat_template_kwargs` cannot see it once lifted). A
+    // boolean stays in the body and fails the typed parse, as Python's
+    // before-validator rejects it.
+    let coerced = match body.get("reasoning_effort") {
+        Some(Value::Number(number)) => Some(validated_numeric_effort(number.as_f64())?),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|parsed| validated_numeric_effort(Some(parsed)))
+            .transpose()?,
+        _ => None,
+    };
+    if let Some(effort) = coerced {
+        body.remove("reasoning_effort");
+        let kwargs = template_kwargs.get_or_insert_with(Map::new);
+        // A kwargs `reasoning_effort` wins only when actually set: Python
+        // pops it and assigns the field only past a `is not None` guard, so
+        // an explicit JSON null counts as absent and the numeric field
+        // survives (over a pinned default too).
+        if !kwargs
+            .get("reasoning_effort")
+            .is_some_and(|value| !value.is_null())
+        {
+            kwargs.insert("reasoning_effort".to_string(), Value::from(effort));
+        }
+        kwargs
+            .entry("thinking".to_string())
+            .or_insert(Value::Bool(true));
+        kwargs
+            .entry("enable_thinking".to_string())
+            .or_insert(Value::Bool(true));
+    }
+    Ok(())
+}
+
+/// Python's `Annotated[float, Field(ge=0.0, le=0.99, allow_inf_nan=False)]`
+/// for numeric reasoning effort: a missing, non-finite, or out-of-range value
+/// is the pydantic 400, with the nested-dict path raising Python's
+/// `invalid reasoning effort` wording.
+fn validated_numeric_effort(value: Option<f64>) -> Result<f64, String> {
+    match value {
+        Some(effort) if effort.is_finite() && (0.0..=0.99).contains(&effort) => Ok(effort),
+        Some(effort) => Err(format!(
+            "reasoning_effort {effort} must be a float in [0.0, 0.99]"
+        )),
+        None => Err("invalid reasoning effort".to_string()),
+    }
+}
+
+/// Merge the request's `chat_template_kwargs` with the server's
+/// `--default-chat-template-kwargs`, mirroring the Python chat flow's
+/// precedence (`serving_chat.py` / `protocol.py`):
+///
+/// 1. `normalize_reasoning_inputs`: an explicit `reasoning_effort` defaults
+///    the `thinking`/`enable_thinking` template toggles (false only for
+///    `"none"`), and a lone bool toggle mirrors to its sibling key.
+/// 2. `_convert_to_internal_request`: `reasoning_effort` inside the request's
+///    kwargs overrides the top-level field.
+/// 3. `_process_messages(…, request_first_reasoning_effort=True)`: the
+///    defaults only fill keys the request left unset, and never overwrite a
+///    `reasoning_effort` the caller already chose (explicit field or kwargs).
+/// 4. The winning effort reaches the template verbatim — incl. `xhigh`/`max`,
+///    which the locked `dynamo-protocols` round-trips lowercased (they are
+///    neither dropped nor flattened to `medium`).
+///
+/// Unlike Python, the typed `reasoning_effort` field rejects values outside
+/// the wire tiers (e.g. the Python-only float levels) before this point —
+/// pre-existing behavior of the Dynamo request type. Float/string efforts
+/// sent *inside* `chat_template_kwargs` are untyped and pass through, as in
+/// Python. The returned map is the renderer context: Dynamo merges
+/// `chat_template_args` last, matching Python's
+/// `apply_chat_template(**extra_template_kwargs)` (explicit field first,
+/// kwargs updating over it — the same resolved values).
+///
+/// (5) A key the renderer owns (see [`RESERVED_TEMPLATE_KWARGS`]) in either
+/// side is an error — surfaced as a 400 by the caller, including one a
+/// pinned server default smuggles in.
+fn resolve_chat_template_kwargs(
+    request: &CreateChatCompletionRequest,
+    request_kwargs: Option<Map<String, Value>>,
+    defaults: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>, String> {
+    let mut merged = request_kwargs.unwrap_or_default();
+
+    // (1) An explicit effort sets the thinking toggles unless the request
+    // already picked them (`effort != "none"` → thinking).
+    if let Some(effort) = &request.reasoning_effort {
+        let thinking = Value::Bool(!matches!(effort, ReasoningEffort::None));
+        merged
+            .entry("thinking".to_string())
+            .or_insert_with(|| thinking.clone());
+        merged
+            .entry("enable_thinking".to_string())
+            .or_insert(thinking);
+    }
+    // A single bool toggle mirrors to the sibling key (other templates read
+    // the other name).
+    let mirrored = match (merged.get("thinking"), merged.get("enable_thinking")) {
+        (Some(value @ Value::Bool(_)), None) => Some(("enable_thinking", value.clone())),
+        (None, Some(value @ Value::Bool(_))) => Some(("thinking", value.clone())),
+        _ => None,
+    };
+    if let Some((key, value)) = mirrored {
+        merged.insert(key.to_string(), value);
+    }
+
+    // (2) The kwargs effort supersedes the explicit field; a JSON null is
+    // "not set" (Python pops and only assigns non-None).
+    let effort = merged
+        .remove("reasoning_effort")
+        .filter(|value| !value.is_null());
+    let effort = effort.or_else(|| {
+        request
+            .reasoning_effort
+            .as_ref()
+            .and_then(|effort| serde_json::to_value(effort).ok())
+    });
+
+    // (3) Defaults fill the gaps only.
+    if let Some(defaults) = defaults {
+        for (key, value) in defaults {
+            if key == "reasoning_effort" && effort.is_some() {
+                continue;
+            }
+            merged.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+
+    // (4) The chosen effort — kwargs > explicit field; when neither is set,
+    // (3) already left the default in place, and with no default at all the
+    // key stays absent and the template picks its own default.
+    if let Some(effort) = effort {
+        merged.insert("reasoning_effort".to_string(), effort);
+    }
+
+    // (5) Renderer-owned keys are rejected, never merged.
+    for key in merged.keys() {
+        if RESERVED_TEMPLATE_KWARGS.contains(&key.as_str()) {
+            return Err(format!(
+                "chat_template_kwargs key `{key}` is reserved by the chat renderer"
+            ));
+        }
+    }
+    Ok(merged)
+}
+
+/// The request as the renderer sees it: Dynamo's bare chat request plus the
+/// resolved chat-template kwargs and the normalized message history. Every
+/// other field delegates to the bare request's own [`OAIChatLikeRequest`]
+/// impl (`dynamo_renderer::template::oai`); the overrides are
+/// `chat_template_args`, the renderer's hook for extra Jinja context (merged
+/// last, over the standard keys), and `messages` — the renderer reads the
+/// Jinja history through that method (`oai.rs`), so it carries the parsed
+/// assistant tool-call arguments while `typed_messages` stays the raw typed
+/// view for the legacy formatter.
+struct TemplatedChatRequest<'a> {
+    request: &'a CreateChatCompletionRequest,
+    template_kwargs: std::collections::HashMap<String, Value>,
+    /// Output of [`normalized_chat_messages`] for `request`.
+    messages: Value,
+    /// Output of [`chat_template_tool_declarations`]; `None` renders without
+    /// a tools section.
+    tool_declarations: Option<Value>,
+}
+
+impl OAIChatLikeRequest for TemplatedChatRequest<'_> {
+    fn model(&self) -> String {
+        <CreateChatCompletionRequest as OAIChatLikeRequest>::model(self.request)
+    }
+
+    fn messages(&self) -> JinjaValue {
+        // Same conversion shape as the bare impl (serde_json view ->
+        // minijinja value), just the normalized copy.
+        JinjaValue::from_serialize(&self.messages)
+    }
+
+    fn typed_messages(&self) -> Option<&[ChatCompletionRequestMessage]> {
+        <CreateChatCompletionRequest as OAIChatLikeRequest>::typed_messages(self.request)
+    }
+
+    fn tools(&self) -> Option<JinjaValue> {
+        // Python-shaped declarations, not the renderer's repaired typed view
+        // (see [`chat_template_tool_declarations`]).
+        self.tool_declarations
+            .as_ref()
+            .map(JinjaValue::from_serialize)
+    }
+
+    fn tool_choice(&self) -> Option<JinjaValue> {
+        <CreateChatCompletionRequest as OAIChatLikeRequest>::tool_choice(self.request)
+    }
+
+    fn response_format(&self) -> Option<JinjaValue> {
+        <CreateChatCompletionRequest as OAIChatLikeRequest>::response_format(self.request)
+    }
+
+    fn reasoning_effort(&self) -> Option<JinjaValue> {
+        <CreateChatCompletionRequest as OAIChatLikeRequest>::reasoning_effort(self.request)
+    }
+
+    fn should_add_generation_prompt(&self) -> bool {
+        <CreateChatCompletionRequest as OAIChatLikeRequest>::should_add_generation_prompt(
+            self.request,
+        )
+    }
+
+    fn prompt_input_type(&self) -> PromptInput {
+        <CreateChatCompletionRequest as OAIChatLikeRequest>::prompt_input_type(self.request)
+    }
+
+    fn extract_text(&self) -> Option<TextInput> {
+        <CreateChatCompletionRequest as OAIChatLikeRequest>::extract_text(self.request)
+    }
+
+    fn mm_processor_kwargs(&self) -> Option<&Value> {
+        <CreateChatCompletionRequest as OAIChatLikeRequest>::mm_processor_kwargs(self.request)
+    }
+
+    fn chat_template_args(&self) -> Option<&std::collections::HashMap<String, Value>> {
+        Some(&self.template_kwargs)
+    }
+}
+
 /// Full sampling resolution for an OpenAI request, mirroring the Python
 /// handler: endpoint defaults → tool-choice validation + constraint → clamp.
 /// The tool-choice checks run regardless of whether a parser is configured
@@ -459,11 +1087,13 @@ pub(super) fn chat_sampling(
     tool_choice: &DynamoToolChoice,
     tools: &[ToolDefinition],
     parallel_tool_calls: Option<bool>,
+    request_top_k: Option<i64>,
     server_args: &ServerArgs,
 ) -> Result<SamplingParams, String> {
     let mut sampling = chat_sampling_params(
         request,
         &defaults.with_model_defaults(&server_args.model_config.default_sampling_params),
+        request_top_k,
     )?;
     apply_tool_constraint(
         &mut sampling,
@@ -504,25 +1134,32 @@ fn merge_template_stops(request: &mut CreateChatCompletionRequest, formatter: &C
     request.stop = Some(Stop::StringArray(stops));
 }
 
-/// Where an omitted `temperature` / `top_p` gets its value. Mirrors Python's
-/// `to_sampling_params` priority: user value > model generation_config (when
-/// `--sampling-defaults model`) > OpenAI terminal default
-/// (`_DEFAULT_SAMPLING_PARAMS`: chat uses 1.0/1.0).
+/// Where an omitted `temperature` / `top_p` / `top_k` gets its value. Mirrors
+/// Python's `to_sampling_params` priority (`get_param`): user value > model
+/// generation_config (when `--sampling-defaults model`) > OpenAI terminal
+/// default (`_DEFAULT_SAMPLING_PARAMS`: chat uses 1.0/1.0, and `top_k` -1,
+/// which `SamplingParams::post_init` maps to the whole vocabulary).
 pub(super) struct SamplingDefaults {
     /// Model defaults; `None` when the model config doesn't set them or when
     /// `--sampling-defaults openai` (the Python dump is then empty).
     temperature: Option<f64>,
     top_p: Option<f64>,
+    /// e.g. a generation config's `top_k: 20` — carried and now consumed, so
+    /// a Chat request that omits `top_k` inherits it instead of sampling the
+    /// full vocabulary.
+    top_k: Option<i64>,
     /// OpenAI terminal defaults for chat completions.
     fallback_temperature: f64,
     fallback_top_p: f64,
 }
 
 impl SamplingDefaults {
-    /// `protocol.py` chat `_DEFAULT_SAMPLING_PARAMS`: temperature 1.0, top_p 1.0.
+    /// `protocol.py` chat `_DEFAULT_SAMPLING_PARAMS`: temperature 1.0, top_p 1.0,
+    /// `top_k` -1 (handled by `SamplingParams::post_init`).
     pub(super) const CHAT: SamplingDefaults = SamplingDefaults {
         temperature: None,
         top_p: None,
+        top_k: None,
         fallback_temperature: 1.0,
         fallback_top_p: 1.0,
     };
@@ -531,6 +1168,7 @@ impl SamplingDefaults {
     pub(super) const RESPONSES: SamplingDefaults = SamplingDefaults {
         temperature: None,
         top_p: None,
+        top_k: None,
         fallback_temperature: 0.7,
         fallback_top_p: 1.0,
     };
@@ -539,6 +1177,7 @@ impl SamplingDefaults {
     pub(super) fn with_model_defaults(mut self, model: &DefaultSamplingParams) -> SamplingDefaults {
         self.temperature = model.temperature;
         self.top_p = model.top_p;
+        self.top_k = model.top_k;
         self
     }
 }
@@ -547,6 +1186,7 @@ impl SamplingDefaults {
 pub(super) fn chat_sampling_params(
     request: &CreateChatCompletionRequest,
     defaults: &SamplingDefaults,
+    request_top_k: Option<i64>,
 ) -> Result<SamplingParams, String> {
     let mut stop = None;
     let mut stop_token_ids = None;
@@ -590,6 +1230,13 @@ pub(super) fn chat_sampling_params(
             .map(f64::from)
             .or(defaults.top_p)
             .unwrap_or(defaults.fallback_top_p),
+        // The Dynamo request type has no `top_k`; the caller lifts it from the
+        // raw body (`get_param("top_k")` priority: request > generation config
+        // > -1, which `post_init` turns into "whole vocabulary"; greedy keeps
+        // its existing override to 1).
+        top_k: request_top_k
+            .or(defaults.top_k)
+            .unwrap_or(crate::message::sampling::TOP_K_DISABLED),
         frequency_penalty: request.frequency_penalty.unwrap_or(0.0) as f64,
         presence_penalty: request.presence_penalty.unwrap_or(0.0) as f64,
         n: 1,
@@ -1042,6 +1689,26 @@ pub(super) fn chat_logprobs(extras: Option<&ChunkExtras>) -> ChatChoiceLogprobs 
     }
 }
 
+/// The configured `--reasoning-parser` for one rendered prompt. Only
+/// `qwen3` can be rewritten: a generation suffix left open — the template
+/// already emitted the thinking opener — makes the plain qwen3 detector
+/// misclassify the leading reasoning, so the internal
+/// `QWEN3_PROMPT_OPENED` selector is chosen for that prompt (the forced
+/// `qwen3-thinking` R1 fallback would swallow a tool envelope that arrives
+/// without a reasoning close). Closed, off, and plain prompts keep `qwen3`;
+/// every other parser name, and no parser, pass through untouched.
+pub(super) fn reasoning_parser_for_prompt(name: Option<&str>, prompt: &str) -> Option<String> {
+    match name {
+        Some("qwen3") if prompt.trim_end().ends_with("\x3cthink\x3e") => {
+            // Internal selector (see `reasoning::QWEN3_PROMPT_OPENED`): the
+            // forced R1 fallback would swallow a genuine tool envelope that
+            // arrives without a reasoning close.
+            Some("qwen3-prompt-opened".to_owned())
+        }
+        _ => name.map(str::to_owned),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::AppState;
@@ -1050,8 +1717,10 @@ mod tests {
         body_json, chat_submitted, chunk, post_json, senders, server_args,
     };
     use super::{
-        SamplingDefaults, chat_event_stream, chat_image_data, chat_image_payload, chat_logprobs,
-        chat_sampling_params, merge_template_stops, routes, unary_chat,
+        SamplingDefaults, apply_reasoning_overrides, chat_event_stream, chat_image_data,
+        chat_image_payload, chat_logprobs, chat_sampling_params, chat_template_tool_declarations,
+        merge_template_stops, normalized_chat_messages, resolve_chat_template_kwargs, routes,
+        unary_chat,
     };
     use crate::message::config::{ModelConfig, ServerArgs};
     use crate::message::request::RequestKind;
@@ -1063,6 +1732,7 @@ mod tests {
             .err()
             .map(|error| error.to_string())
     }
+    use super::TemplatedChatRequest;
     use crate::api_server::guard::AbortGuard;
     use crate::message::config::DefaultSamplingParams;
     use crate::message::response::ChunkExtras;
@@ -1070,7 +1740,9 @@ mod tests {
     use axum::http::StatusCode;
     use dynamo_protocols::types::{CreateChatCompletionRequest, Stop};
     use futures::StreamExt;
+    use serde_json::{Map, Value};
     use sglang_mm::driver::MAX_ITEMS_PER_REQUEST;
+    use std::path::Path;
     use std::sync::Arc;
 
     fn request() -> CreateChatCompletionRequest {
@@ -1088,16 +1760,22 @@ mod tests {
         let model = DefaultSamplingParams {
             temperature: Some(0.6),
             top_p: Some(0.9),
+            top_k: Some(20),
             ..Default::default()
         };
         // Omitted → model defaults, not the 1.0 OpenAI terminals.
         let sampling = chat_sampling_params(
             &request(),
             &SamplingDefaults::CHAT.with_model_defaults(&model),
+            None,
         )
         .unwrap();
         assert_eq!(sampling.temperature, 0.6);
         assert_eq!(sampling.top_p, 0.9);
+        // The generation config's top_k (the real Orca sets 20) carries —
+        // without it this route would sample the whole vocabulary the
+        // checkpoint was not tuned for.
+        assert_eq!(sampling.top_k, 20);
         // Explicit request values win. `Option<f32>` loses precision in f64 —
         // compare with tolerance.
         let mut request = request();
@@ -1106,10 +1784,24 @@ mod tests {
         let sampling = chat_sampling_params(
             &request,
             &SamplingDefaults::CHAT.with_model_defaults(&model),
+            None,
         )
         .unwrap();
         assert!((sampling.temperature - 0.2).abs() < 1e-6);
         assert!((sampling.top_p - 0.5).abs() < 1e-6);
+        // An explicit request top_k wins over the generation config, and no
+        // value on either side leaves the -1 "disable" sentinel (which
+        // post_init maps to the whole vocabulary — Python
+        // `_DEFAULT_SAMPLING_PARAMS`).
+        let sampling = chat_sampling_params(
+            &request,
+            &SamplingDefaults::CHAT.with_model_defaults(&model),
+            Some(40),
+        )
+        .unwrap();
+        assert_eq!(sampling.top_k, 40);
+        let sampling = chat_sampling_params(&request, &SamplingDefaults::CHAT, None).unwrap();
+        assert_eq!(sampling.top_k, crate::message::sampling::TOP_K_DISABLED);
     }
 
     /// `--sampling-defaults openai` resolves an empty model-config slice, so the
@@ -1120,6 +1812,7 @@ mod tests {
         let sampling = chat_sampling_params(
             &request(),
             &SamplingDefaults::CHAT.with_model_defaults(&openai_mode),
+            None,
         )
         .unwrap();
         assert_eq!(sampling.temperature, 1.0);
@@ -1212,7 +1905,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            chat_sampling_params(&request, &SamplingDefaults::CHAT)
+            chat_sampling_params(&request, &SamplingDefaults::CHAT, None)
                 .unwrap()
                 .max_new_tokens,
             None
@@ -1777,5 +2470,770 @@ mod tests {
         assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
         assert_eq!(usage["usage"]["completion_tokens"], 2);
         assert_eq!(frames[4], "[DONE]");
+    }
+
+    // ------------------------------------------------------------------
+    // `--default-chat-template-kwargs` bridge, exercised on the real
+    // Penny profile template (configs/pennyroyal/templates/
+    // froggeric-v22.5.jinja). The exact expected prompts are the byte
+    // output of the Python chat-template path (HF transformers' Jinja
+    // renderer, as driven by `tokenizer.apply_chat_template`); regenerate
+    // them with `python scripts/froggeric_render_baseline.py` at the repo
+    // root and diff before updating these constants.
+    // ------------------------------------------------------------------
+
+    /// The pinned launcher default (`configs/pennyroyal/reasoning-effort.sh`).
+    fn penny_defaults() -> Map<String, Value> {
+        serde_json::from_value(serde_json::json!({
+            "enable_thinking": true,
+            "preserve_thinking": true,
+            "reasoning_effort": "medium",
+        }))
+        .unwrap()
+    }
+
+    /// The real profile template through the route's own loader (the same
+    /// `--chat-template <file.jinja>` path a Penny launch takes). A unique
+    /// config dir per call: the suite runs tests in parallel, so a shared
+    /// path would let one test truncate another's `tokenizer_config.json`
+    /// mid-load (observed as an EOF error under `--test-threads=4`).
+    fn froggeric_formatter() -> super::super::ChatFormatter {
+        let dir =
+            std::env::temp_dir().join(format!("sglang-froggeric-render-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("tokenizer_config.json");
+        std::fs::write(&config, r#"{"chat_template": "unused"}"#).unwrap();
+        let template = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../configs/pennyroyal/templates/froggeric-v22.5.jinja")
+            .canonicalize()
+            .unwrap();
+        super::super::template::load_chat_formatter(config.to_str(), None, template.to_str())
+            .unwrap()
+    }
+
+    /// What `chat_completions` does with one body: lift the raw
+    /// `chat_template_kwargs`, parse the typed request, merge the kwargs,
+    /// render.
+    fn froggeric_render(body: Value, defaults: Option<&Map<String, Value>>) -> String {
+        let mut body = body;
+        let mut request_kwargs = match body
+            .as_object_mut()
+            .and_then(|fields| fields.remove("chat_template_kwargs"))
+        {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(kwargs)) => Some(kwargs),
+            Some(_) => panic!("chat_template_kwargs must be an object"),
+        };
+        if let Some(fields) = body.as_object_mut() {
+            apply_reasoning_overrides(fields, &mut request_kwargs).unwrap();
+        }
+        // Mirror the route: the raw wire `tools` array is the declaration
+        // source; the typed list still drives everything else.
+        let raw_tools = body.get("tools").cloned();
+        let request: CreateChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let template_kwargs =
+            resolve_chat_template_kwargs(&request, request_kwargs, defaults).unwrap();
+        let messages = normalized_chat_messages(&request).unwrap();
+        let formatter = froggeric_formatter();
+        formatter
+            .render(&TemplatedChatRequest {
+                request: &request,
+                template_kwargs: template_kwargs.into_iter().collect(),
+                messages,
+                tool_declarations: chat_template_tool_declarations(&request, raw_tools.as_ref()),
+            })
+            .unwrap()
+    }
+
+    /// A plain chat with no per-request kwargs renders with the pinned
+    /// defaults (thinking on, medium effort → no effort instruction line).
+    #[test]
+    fn froggeric_plain_chat_uses_pinned_defaults() {
+        let prompt = froggeric_render(
+            serde_json::json!({
+                "model": "test",
+                "messages": [
+                    {"role": "system", "content": "You are Penny."},
+                    {"role": "user", "content": "Hello."}
+                ]
+            }),
+            Some(&penny_defaults()),
+        );
+        assert_eq!(
+            prompt,
+            "<|im_start|>system
+You are Penny.<|im_end|>
+<|im_start|>user
+Hello.<|im_end|>
+<|im_start|>assistant
+<think>
+"
+        );
+    }
+
+    /// The launcher tier raised (``PENNY_REASONING_EFFORT=xhigh`` rewrites the
+    /// pinned default): a plain chat with those defaults must render the
+    /// xhigh reasoning instruction — the server-side xhigh default reaches
+    /// the template intact, not silently held at medium.
+    #[test]
+    fn froggeric_pinned_xhigh_default_renders_xhigh() {
+        let mut defaults = penny_defaults();
+        defaults.insert("reasoning_effort".to_string(), serde_json::json!("xhigh"));
+        let prompt = froggeric_render(
+            serde_json::json!({
+                "model": "test",
+                "messages": [
+                    {"role": "system", "content": "You are Penny."},
+                    {"role": "user", "content": "Hello."}
+                ]
+            }),
+            Some(&defaults),
+        );
+        assert_eq!(
+            prompt,
+            "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nYou are Penny.<|im_end|>\n<|im_start|>user\nHello.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+    }
+
+    /// Tool history with explicit overrides: the request's
+    /// `chat_template_kwargs` beat the pinned defaults (xhigh effort,
+    /// thinking from history dropped), while `enable_thinking` still
+    /// comes from the defaults. Exact-text baseline comparison point for
+    /// the Python tokenizer.
+    #[test]
+    fn froggeric_tool_history_with_explicit_overrides() {
+        let prompt = froggeric_render(
+            serde_json::json!({
+                "model": "test",
+                "messages": [
+                    {"role": "system", "content": "Call tools when needed."},
+                    {"role": "user", "content": "What is 2+2?"},
+                    {
+                        "role": "assistant",
+                        "content": "The answer is 4.",
+                        "reasoning_content": "Adding two small integers.",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "calculator",
+                                "arguments": "{\"expression\": \"2+2\"}"
+                            }
+                        }]
+                    },
+                    {"role": "tool", "content": "4", "tool_call_id": "call_1"},
+                    {"role": "user", "content": "thanks"}
+                ],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "calculator",
+                        "description": "Compute an arithmetic expression.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "expression": {
+                                    "description": "The expression to evaluate",
+                                    "type": "string"
+                                }
+                            },
+                            "required": ["expression"]
+                        }
+                    }
+                }],
+                "chat_template_kwargs": {
+                    "reasoning_effort": "xhigh",
+                    "preserve_thinking": false
+                }
+            }),
+            Some(&penny_defaults()),
+        );
+        assert_eq!(prompt, "<|im_start|>system
+Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.
+
+# Tools
+
+You have access to the following functions:
+
+<tools>
+{\"type\": \"function\", \"function\": {\"description\": \"Compute an arithmetic expression.\", \"name\": \"calculator\", \"parameters\": {\"type\": \"object\", \"properties\": {\"expression\": {\"description\": \"The expression to evaluate\", \"type\": \"string\"}}, \"required\": [\"expression\"]}, \"strict\": false}, \"defer_loading\": null}
+</tools>
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<think>
+Brief explanation of tool call
+</think>
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- You can use the <think></think> block to plan your next tool call OR to synthesize data and formulate your final response to the user.
+- ALL explanation and reasoning MUST be placed strictly inside the <think></think> block.
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags.
+- If you choose to call a tool, you MUST output the <tool_call> block IMMEDIATELY after thinking, with NO conversational text before it.
+- The <tool_call> and <function> tags MUST be at the very beginning of a new line, with NO spaces or indentation before them.
+- To call multiple functions, output a separate, completely closed <tool_call></tool_call> block for EACH function. Do NOT nest <tool_call> blocks.
+- If you have all necessary data, provide your final answer directly to the user without any tool call.
+</IMPORTANT>
+
+Call tools when needed.<|im_end|>
+<|im_start|>user
+What is 2+2?<|im_end|>
+<|im_start|>assistant
+The answer is 4.
+
+<tool_call>
+<function=calculator>
+<parameter=expression>
+2+2
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+4
+</tool_response><|im_end|>
+<|im_start|>user
+thanks<|im_end|>
+<|im_start|>assistant
+<think>
+");
+    }
+
+    /// An explicit top-level `reasoning_effort: "none"` normalizes to the
+    /// false thinking toggles, which the pinned `enable_thinking: true`
+    /// default must not undo; the trailer carries an empty think block.
+
+    /// Two advertised tools and a named `tool_choice`: `_process_messages`
+    /// passes the template ONLY the named tool's dump (the full list still
+    /// drives sampling/validation). Same expected prompt as the single-tool
+    /// case — the second tool must vanish from the rendered section.
+    #[test]
+    fn froggeric_named_tool_choice_advertises_only_the_named_tool() {
+        let prompt = froggeric_render(
+            serde_json::json!({
+                "model": "test",
+                "messages": [
+                    {"role": "system", "content": "Call tools when needed."},
+                    {"role": "user", "content": "What is 2+2?"},
+                    {
+                        "role": "assistant",
+                        "content": "The answer is 4.",
+                        "reasoning_content": "Adding two small integers.",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "calculator",
+                                "arguments": "{\"expression\": \"2+2\"}"
+                            }
+                        }]
+                    },
+                    {"role": "tool", "content": "4", "tool_call_id": "call_1"},
+                    {"role": "user", "content": "thanks"}
+                ],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "calculator",
+                        "description": "Compute an arithmetic expression.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "expression": {
+                                    "description": "The expression to evaluate",
+                                    "type": "string"
+                                }
+                            },
+                            "required": ["expression"]
+                        }
+                    }
+                }, {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Fetch current weather for a city.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"]
+                        }
+                    }
+                }],
+                "tool_choice": {"type": "function", "function": {"name": "calculator"}},
+                "chat_template_kwargs": {
+                    "reasoning_effort": "xhigh",
+                    "preserve_thinking": false
+                }
+            }),
+            Some(&penny_defaults()),
+        );
+        assert_eq!(
+            prompt,
+            "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"description\": \"Compute an arithmetic expression.\", \"name\": \"calculator\", \"parameters\": {\"type\": \"object\", \"properties\": {\"expression\": {\"description\": \"The expression to evaluate\", \"type\": \"string\"}}, \"required\": [\"expression\"]}, \"strict\": false}, \"defer_loading\": null}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<think>\nBrief explanation of tool call\n</think>\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- You can use the <think></think> block to plan your next tool call OR to synthesize data and formulate your final response to the user.\n- ALL explanation and reasoning MUST be placed strictly inside the <think></think> block.\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags.\n- If you choose to call a tool, you MUST output the <tool_call> block IMMEDIATELY after thinking, with NO conversational text before it.\n- The <tool_call> and <function> tags MUST be at the very beginning of a new line, with NO spaces or indentation before them.\n- To call multiple functions, output a separate, completely closed <tool_call></tool_call> block for EACH function. Do NOT nest <tool_call> blocks.\n- If you have all necessary data, provide your final answer directly to the user without any tool call.\n</IMPORTANT>\n\nCall tools when needed.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\nThe answer is 4.\n\n<tool_call>\n<function=calculator>\n<parameter=expression>\n2+2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response><|im_end|>\n<|im_start|>user\nthanks<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        assert!(prompt.contains("calculator") && !prompt.contains("get_weather"));
+    }
+
+    /// A fine-grained numeric effort (the `ReasoningEffortType` float arm)
+    /// reaches the template verbatim: lifted before the typed parse (the
+    /// Dynamo enum cannot hold it), then carried through the kwargs merge.
+    #[test]
+    fn froggeric_numeric_effort_reaches_template() {
+        let prompt = froggeric_render(
+            serde_json::json!({
+                "model": "test",
+                "messages": [
+                    {"role": "system", "content": "You are Penny."},
+                    {"role": "user", "content": "Hello."}
+                ],
+                "reasoning_effort": 0.5
+            }),
+            Some(&penny_defaults()),
+        );
+        assert_eq!(
+            prompt,
+            "<|im_start|>system\nYou are Penny.<|im_end|>\n<|im_start|>user\nHello.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+    }
+
+    /// The whole lift -> typed-parse -> resolve chain for numeric efforts:
+    /// the typed field stays unset (no enum 400), the value lands in the
+    /// template kwargs, thinking arms, and a kwargs effort still wins.
+    #[test]
+    fn numeric_effort_survives_the_typed_parse_into_kwargs() {
+        for (wire, expected) in [
+            (serde_json::json!(0.5), serde_json::json!(0.5)),
+            (serde_json::json!("0.5"), serde_json::json!(0.5)),
+            (serde_json::json!(0), serde_json::json!(0.0)),
+            (serde_json::json!(0.99), serde_json::json!(0.99)),
+        ] {
+            let mut body = serde_json::json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": wire
+            });
+            let mut kwargs = None;
+            apply_reasoning_overrides(body.as_object_mut().unwrap(), &mut kwargs).unwrap();
+            let request: CreateChatCompletionRequest =
+                serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(
+                request.reasoning_effort, None,
+                "{wire} must not reach the enum"
+            );
+            let merged =
+                resolve_chat_template_kwargs(&request, kwargs, Some(&penny_defaults())).unwrap();
+            assert_eq!(merged.get("reasoning_effort"), Some(&expected));
+            assert_eq!(merged.get("thinking"), Some(&serde_json::json!(true)));
+        }
+        // Explicit kwargs effort wins over the lifted field value (Python pops
+        // the kwargs copy over the field).
+        let mut body = serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": 0.5,
+            "chat_template_kwargs": {"reasoning_effort": "high"}
+        });
+        let mut kwargs = body
+            .as_object_mut()
+            .and_then(|fields| fields.remove("chat_template_kwargs"))
+            .and_then(|value| value.as_object().cloned());
+        apply_reasoning_overrides(body.as_object_mut().unwrap(), &mut kwargs).unwrap();
+        let request: CreateChatCompletionRequest = serde_json::from_value(body).unwrap();
+        // The lifted field left the body before the parse, so the typed enum
+        // stays unset; the kwargs effort — the one Python assigns to the
+        // field — carries into the context regardless.
+        assert_eq!(request.reasoning_effort, None);
+        let merged =
+            resolve_chat_template_kwargs(&request, kwargs, Some(&penny_defaults())).unwrap();
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("high"))
+        );
+        // A boolean effort stays for the typed parse, which rejects it (both
+        // sides 400, as Python's before-validator does).
+        let mut body = serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": true
+        });
+        let mut kwargs = None;
+        apply_reasoning_overrides(body.as_object_mut().unwrap(), &mut kwargs).unwrap();
+        assert!(serde_json::from_value::<CreateChatCompletionRequest>(body).is_err());
+    }
+
+    #[test]
+    fn froggeric_explicit_effort_none_disables_thinking() {
+        let prompt = froggeric_render(
+            serde_json::json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": "Hello."}],
+                "reasoning_effort": "none"
+            }),
+            Some(&penny_defaults()),
+        );
+        assert_eq!(
+            prompt,
+            "<|im_start|>user
+Hello.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+"
+        );
+    }
+
+    /// `xhigh` (and `max`) survive the Dynamo request type: the locked
+    /// `dynamo-protocols` parses and re-serializes them lowercased — no
+    /// drop, no reject, no silent fall-back to `medium`.
+    #[test]
+    fn resolved_kwargs_keep_xhigh_effort_verbatim() {
+        let request: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "xhigh"
+        }))
+        .unwrap();
+        let merged = resolve_chat_template_kwargs(&request, None, Some(&penny_defaults())).unwrap();
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("xhigh"))
+        );
+        // An explicit effort sets the thinking toggles; unrelated defaults
+        // still fill the gaps.
+        assert_eq!(merged.get("thinking"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            merged.get("enable_thinking"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            merged.get("preserve_thinking"),
+            Some(&serde_json::json!(true))
+        );
+    }
+
+    /// The full precedence chain against the pinned defaults.
+    #[test]
+    fn resolved_kwargs_follow_python_precedence() {
+        let defaults = penny_defaults();
+        let base = serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        // No request input at all → defaults verbatim (the pinned medium).
+        let request: CreateChatCompletionRequest = serde_json::from_value(base.clone()).unwrap();
+        let merged = resolve_chat_template_kwargs(&request, None, Some(&defaults)).unwrap();
+        assert_eq!(merged, defaults);
+
+        // A request kwarg overrides its default key-for-key.
+        let request: CreateChatCompletionRequest = serde_json::from_value(base.clone()).unwrap();
+        let kwargs: Map<String, Value> =
+            serde_json::from_value(serde_json::json!({"preserve_thinking": false})).unwrap();
+        let merged = resolve_chat_template_kwargs(&request, Some(kwargs), Some(&defaults)).unwrap();
+        assert_eq!(
+            merged.get("preserve_thinking"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(
+            merged.get("enable_thinking"),
+            Some(&serde_json::json!(true))
+        );
+
+        // `reasoning_effort` in the kwargs wins over the explicit field
+        // (`_convert_to_internal_request` pops it first).
+        let mut with_effort_field = base.clone();
+        with_effort_field
+            .as_object_mut()
+            .unwrap()
+            .insert("reasoning_effort".into(), serde_json::json!("low"));
+        let request: CreateChatCompletionRequest =
+            serde_json::from_value(with_effort_field).unwrap();
+        let kwargs: Map<String, Value> =
+            serde_json::from_value(serde_json::json!({"reasoning_effort": "high"})).unwrap();
+        let merged = resolve_chat_template_kwargs(&request, Some(kwargs), Some(&defaults)).unwrap();
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("high"))
+        );
+
+        // An explicit field beats the default effort (request-first), and
+        // sets the thinking toggles.
+        let request: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "minimal"
+        }))
+        .unwrap();
+        let merged = resolve_chat_template_kwargs(&request, None, Some(&defaults)).unwrap();
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("minimal"))
+        );
+        assert_eq!(
+            merged.get("enable_thinking"),
+            Some(&serde_json::json!(true))
+        );
+
+        // A JSON-null effort is "not set" → the default fills it.
+        let request: CreateChatCompletionRequest = serde_json::from_value(base.clone()).unwrap();
+        let kwargs: Map<String, Value> =
+            serde_json::from_value(serde_json::json!({"reasoning_effort": null})).unwrap();
+        let merged = resolve_chat_template_kwargs(&request, Some(kwargs), Some(&defaults)).unwrap();
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("medium"))
+        );
+
+        // A lone bool toggle mirrors to its sibling key and the default
+        // cannot override the mirrored value.
+        let request: CreateChatCompletionRequest = serde_json::from_value(base.clone()).unwrap();
+        let kwargs: Map<String, Value> =
+            serde_json::from_value(serde_json::json!({"thinking": false})).unwrap();
+        let merged = resolve_chat_template_kwargs(&request, Some(kwargs), Some(&defaults)).unwrap();
+        assert_eq!(merged.get("thinking"), Some(&serde_json::json!(false)));
+        assert_eq!(
+            merged.get("enable_thinking"),
+            Some(&serde_json::json!(false))
+        );
+
+        // Normalization never overwrites a toggle the request chose: effort
+        // "none" leaves an explicit enable_thinking=true in place (the
+        // template's own effort gate still turns thinking off).
+        let request: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"enable_thinking": true}
+        }))
+        .unwrap();
+        let kwargs: Map<String, Value> =
+            serde_json::from_value(serde_json::json!({"enable_thinking": true})).unwrap();
+        let merged = resolve_chat_template_kwargs(&request, Some(kwargs), Some(&defaults)).unwrap();
+        assert_eq!(
+            merged.get("enable_thinking"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(merged.get("thinking"), Some(&serde_json::json!(false)));
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("none"))
+        );
+    }
+
+    /// Without a server default (no `--default-chat-template-kwargs`) the
+    /// request kwargs pass through untouched apart from the effort
+    /// normalization the Python request type itself applies.
+    #[test]
+    fn resolved_kwargs_without_server_defaults() {
+        let request: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "xhigh"
+        }))
+        .unwrap();
+        let kwargs: Map<String, Value> =
+            serde_json::from_value(serde_json::json!({"tool_call_format": "json"})).unwrap();
+        let merged = resolve_chat_template_kwargs(&request, Some(kwargs), None).unwrap();
+        assert_eq!(
+            merged.get("tool_call_format"),
+            Some(&serde_json::json!("json"))
+        );
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("xhigh"))
+        );
+        assert_eq!(merged.get("thinking"), Some(&serde_json::json!(true)));
+    }
+
+    /// A `reasoning` dict drives the effort/toggles exactly like
+    /// `protocol.normalize_reasoning_inputs` before the typed parse.
+    #[test]
+    fn reasoning_dict_matches_python_before_parse() {
+        let apply = |body: Value| {
+            let mut body = body;
+            let mut kwargs = body
+                .as_object_mut()
+                .and_then(|fields| fields.remove("chat_template_kwargs"))
+                .and_then(|value| value.as_object().cloned());
+            let outcome = apply_reasoning_overrides(body.as_object_mut().unwrap(), &mut kwargs);
+            let effort = body
+                .as_object_mut()
+                .and_then(|fields| fields.remove("reasoning_effort"));
+            (outcome, effort, kwargs)
+        };
+        // Nested effort overrides the top-level field; nested "none" beats a
+        // sibling "xhigh" and disables thinking (review 1 point 3).
+        let (outcome, effort, kwargs) = apply(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "xhigh",
+            "reasoning": {"effort": "none"}
+        }));
+        assert!(outcome.is_ok());
+        assert_eq!(effort, Some(serde_json::json!("none")));
+        assert_eq!(
+            kwargs.unwrap().get("thinking"),
+            Some(&serde_json::json!(false))
+        );
+        // An alias key and a numeric-string effort coerce like Python
+        // (`float(effort)`) and then lift: the fine-grained value leaves the
+        // body for the template kwargs (the typed enum cannot hold it, and
+        // Python carries floats to the template), with thinking armed.
+        let (outcome, effort, kwargs) = apply(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": {"reasoning_effort": "0.5"}
+        }));
+        assert!(outcome.is_ok());
+        assert_eq!(effort, None);
+        let kwargs = kwargs.unwrap();
+        assert_eq!(
+            kwargs.get("reasoning_effort"),
+            Some(&serde_json::json!(0.5))
+        );
+        assert_eq!(kwargs.get("thinking"), Some(&serde_json::json!(true)));
+        // Out of the `[0.0, 0.99]` range (pydantic `confloat`) rejects.
+        let (outcome, _, _) = apply(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": 1.5
+        }));
+        assert!(outcome.unwrap_err().contains("[0.0, 0.99]"));
+        // No effort anywhere, but `enabled` (string coercion) arms thinking.
+        let (outcome, effort, kwargs) = apply(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": {"enabled": "yes"}
+        }));
+        assert!(outcome.is_ok());
+        assert_eq!(effort, None);
+        assert_eq!(
+            kwargs.unwrap().get("enable_thinking"),
+            Some(&serde_json::json!(true))
+        );
+        // A request-supplied toggle keeps precedence over the derived one
+        // (`ctk.setdefault` in Python).
+        let (outcome, _, kwargs) = apply(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "none"},
+            "chat_template_kwargs": {"thinking": true}
+        }));
+        assert!(outcome.is_ok());
+        assert_eq!(
+            kwargs.unwrap().get("thinking"),
+            Some(&serde_json::json!(true))
+        );
+        // Non-dict `reasoning` is ignored; a present-but-unknown effort is
+        // the Python ValueError.
+        let (outcome, _, _) = apply(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": "xhigh"
+        }));
+        assert!(outcome.is_ok());
+        let (outcome, _, _) = apply(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "sideways"}
+        }));
+        assert!(outcome.unwrap_err().contains("invalid reasoning effort"));
+    }
+
+    /// A renderer-owned key in either side of the merge is a 400 naming it —
+    /// never a silent override of the real history or tool schemas.
+    #[test]
+    fn renderer_owned_kwargs_are_rejected() {
+        let request: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        for key in [
+            "messages",
+            "tools",
+            "chat_template",
+            "add_generation_prompt",
+        ] {
+            let kwargs: Map<String, Value> =
+                serde_json::from_value(serde_json::json!({ (key): [] })).unwrap();
+            let error = resolve_chat_template_kwargs(&request, Some(kwargs), None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(key) && error.contains("reserved"), "{error}");
+        }
+        // A pinned default smuggling one in is refused too (the launch config,
+        // not the caller, gets the 400).
+        let mut defaults = penny_defaults();
+        defaults.insert("messages".to_string(), serde_json::json!([]));
+        let error = resolve_chat_template_kwargs(&request, None, Some(&defaults))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("messages") && error.contains("reserved"),
+            "{error}"
+        );
+    }
+
+    /// Python's strict `normalize_assistant_tool_call_arguments`: a string
+    /// holding a JSON object is replaced by that object (so the template
+    /// renders per-key parameter elements like the Python serving path),
+    /// invalid JSON and a parsed non-object are 400s, and a non-string value
+    /// passes through untouched.
+    #[test]
+    fn assistant_history_tool_call_arguments_are_normalized_or_rejected() {
+        let history = |arguments: Value| {
+            let request: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "test",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "calc", "arguments": arguments}
+                    }]}
+                ]
+            }))
+            .unwrap();
+            normalized_chat_messages(&request)
+        };
+        let arguments_of =
+            |normalized: Value| normalized[1]["tool_calls"][0]["function"]["arguments"].clone();
+        assert_eq!(
+            arguments_of(history(serde_json::json!("{\"a\": 1}")).unwrap()),
+            serde_json::json!({"a": 1})
+        );
+        assert!(
+            history(serde_json::json!("[1, 2]"))
+                .unwrap_err()
+                .contains("JSON object")
+        );
+        assert!(
+            history(serde_json::json!("nope"))
+                .unwrap_err()
+                .contains("valid JSON")
+        );
+        // The Dynamo request type already re-serializes an object sent over
+        // the wire back into its canonical string; normalization parses it
+        // again, so the template still sees an object.
+        assert_eq!(
+            arguments_of(history(serde_json::json!({"a": 1})).unwrap()),
+            serde_json::json!({"a": 1})
+        );
     }
 }

@@ -218,7 +218,10 @@ async fn create(state: Arc<AppState>, plan: Plan, stream: bool) -> Response {
     };
     // Read after the render, so the template layer stays the seam for which
     // reasoning parser a composed prompt asks for.
-    let reasoning_parser = state.server_args.reasoning_parser.clone();
+    let reasoning_parser = super::chat::reasoning_parser_for_prompt(
+        state.server_args.reasoning_parser.as_deref(),
+        &prompt,
+    );
     let sampling = match chat_sampling(
         &chat,
         SamplingDefaults::RESPONSES,
@@ -226,6 +229,7 @@ async fn create(state: Arc<AppState>, plan: Plan, stream: bool) -> Response {
         &tool_choice,
         tools_slice,
         chat.parallel_tool_calls,
+        None,
         &state.server_args,
     ) {
         Ok(sampling) => sampling,
