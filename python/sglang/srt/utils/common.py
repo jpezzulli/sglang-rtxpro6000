@@ -555,6 +555,27 @@ def is_pin_memory_available(device=None) -> bool:
     return current_platform.is_pin_memory_available(device)
 
 
+def async_h2d_stack(
+    tensors: List[torch.Tensor], *, device: torch.device
+) -> torch.Tensor:
+    """``torch.stack(tensors)`` on ``device``; host tensors are stacked straight
+    into pinned memory and copied like ``async_h2d``.
+
+    Backport of upstream sglang PR #44598 (used by PR #46781), plus a
+    mixed-dtype guard: the ``out=`` staging path skips ``torch.stack``'s type
+    promotion, so non-uniform dtypes fall back to the plain promoting stack.
+    """
+    if not tensors[0].is_cpu:
+        return torch.stack(tensors).to(device)
+    if any(t.dtype is not tensors[0].dtype for t in tensors[1:]):
+        return torch.stack(tensors).to(device)
+    pin = is_pin_memory_available(device)
+    out = torch.empty(
+        (len(tensors), *tensors[0].shape), dtype=tensors[0].dtype, pin_memory=pin
+    )
+    return torch.stack(tensors, out=out).to(device, non_blocking=pin)
+
+
 def get_dispatch_device_backend():
     if is_cuda_alike():
         dispatch_key = "CUDA"
