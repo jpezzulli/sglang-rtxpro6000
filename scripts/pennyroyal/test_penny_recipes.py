@@ -975,5 +975,216 @@ class DFlash2RoutedWidthRecipeTest(unittest.TestCase):
             self.assertIn('--speculative-num-steps "$SPEC_STEPS"', self.text(launcher))
 
 
+class QualifiedRustServingPathTest(unittest.TestCase):
+    """The required serving path reaches the process that serves the model.
+
+    The five values are the shared helper's, exported when it is read, so these
+    checks run the four real launch files against the same kind of stand-in
+    virtualenv the container checks use: a `python` and `sglang` that record the
+    environment they were exec'd with. What is pinned is what the server receives,
+    under ambient values that would otherwise fall back, on both recipes and on
+    both the native and the mounted path. CPU only, and the disk tier is off
+    because the namespace derivation is the one step a launch route may skip.
+    """
+
+    NAMES = (
+        "SGLANG_RUST_SERVER",
+        "SGLANG_RUST_BUILD_MODE",
+        "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND",
+        "SGLANG_PENNY_RUST_TOKEN_REUSE",
+        "SGLANG_EXPERIMENTAL_CPP_RADIX_TREE",
+    )
+    QUALIFIED = {
+        "SGLANG_RUST_SERVER": "1",
+        "SGLANG_RUST_BUILD_MODE": "never",
+        "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "rust",
+        "SGLANG_PENNY_RUST_TOKEN_REUSE": "1",
+        "SGLANG_EXPERIMENTAL_CPP_RADIX_TREE": "0",
+    }
+    # A value for every name that would take the old HTTP server, the Python tree
+    # or the C++ tree, if any of them were still read from the environment.
+    FALLBACK = {
+        "SGLANG_RUST_SERVER": "0",
+        "SGLANG_RUST_BUILD_MODE": "auto",
+        "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python",
+        "SGLANG_PENNY_RUST_TOKEN_REUSE": "0",
+        "SGLANG_EXPERIMENTAL_CPP_RADIX_TREE": "1",
+    }
+    RETIRED_RECIPES = (
+        CONFIGS / "serve-flash-next-dflash2.sh",
+        CONFIGS / "serve-qwen38-27b-dflash2.sh",
+        LAUNCH / "config" / "start-flash-next-dflash2.sh",
+        LAUNCH / "config" / "start-27b-dflash2.sh",
+    )
+    # The qualified FR-Spec tokenizer, which a synthetic checkpoint cannot be.
+    TOKENIZER_SHA256 = (
+        "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+    )
+
+    def _launch(
+        self, launcher: Path, tp: str, preset: dict[str, str] = {}
+    ) -> tuple[object, dict[str, str], list[str]]:
+        """Run one launch file, and report its exit with the served env and argv.
+
+        The environment is built rather than inherited, so nothing a developer's
+        shell happens to export can decide what a check sees.
+        """
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            bin_dir = temp / "bin"
+            bin_dir.mkdir()
+            capture = temp / "capture"
+            # The two -c probes a launch runs are answered (the visible device
+            # count, and the Torch version plus effective online-FP8 precision) so
+            # no route is short-circuited; every other call is the server, and it
+            # records the five names -- telling an unset one from an empty one --
+            # and the argv it was handed.
+            recorder = (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'if [[ "${1:-}" == -c ]]; then\n'
+                '  case "$2" in\n'
+                "    *device_count*) printf '2\\n' ;;\n"
+                '    *) printf "2.9.0\\nfalse\\n" ;;\n'
+                "  esac\n"
+                "  exit 0\n"
+                "fi\n"
+                "for name in " + " ".join(self.NAMES) + "; do\n"
+                '  printf "%s=%s\\n" "$name" "${!name-__absent__}"\n'
+                "done >> " + shlex.quote(str(capture)) + "\n"
+                'printf "argv=%s\\n" "$@" >> ' + shlex.quote(str(capture)) + "\n"
+            )
+            for tool in ("python", "sglang"):
+                (bin_dir / tool).write_text(recorder)
+                (bin_dir / tool).chmod(0o755)
+            (bin_dir / "sha256sum").write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'for argument in "$@"; do\n'
+                '  case "$argument" in\n'
+                "    */tokenizer.json)\n"
+                f"      printf '{self.TOKENIZER_SHA256}  %s\\n' \"$argument\"\n"
+                "      exit 0 ;;\n"
+                "  esac\n"
+                "done\n"
+                f'exec "{shutil.which("sha256sum")}" "$@"\n'
+            )
+            (bin_dir / "sha256sum").chmod(0o755)
+            model = temp / "checkpoint"
+            model.mkdir()
+            for name in ("config.json", "tokenizer.json"):
+                (model / name).write_text("{}")
+            (model / "model.safetensors.index.json").write_text('{"weight_map":{}}')
+            cache = temp / "cache"
+            cache.mkdir()
+            (temp / "home").mkdir()
+            script = launcher
+            if launcher.parent == LAUNCH / "config":
+                # A mounted startup file states its own checkpoint, topology and
+                # disk tier: those are the settings an operator edits, so they are
+                # what a check edits too.
+                text = launcher.read_text()
+                text = text.replace("TP_SIZE=1\n", f"TP_SIZE={tp}\n")
+                text = text.replace(
+                    'TARGET_MODEL="/models/RadixArk-Qwen3.8-Flash-Next-NVFP4"',
+                    f'TARGET_MODEL="{model}"',
+                )
+                script = temp / launcher.name
+                script.write_text(text.replace("NIXL=on\n", "NIXL=off\n"))
+            run = subprocess.run(
+                ["bash", str(script)],
+                env={
+                    "PATH": os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")),
+                    "HOME": str(temp / "home"),
+                    # The mounted startup files reach the image through REPO_ROOT,
+                    # so the tree these checks run from is the stand-in image.
+                    "REPO_ROOT": str(ROOT),
+                    "PYTHON": str(bin_dir / "python"),
+                    "SGLANG_EXE": str(bin_dir / "sglang"),
+                    "TARGET_MODEL": str(model),
+                    "CACHE_BASE": str(cache),
+                    "NIXL": "off",
+                    "CUDA_VISIBLE_DEVICES": "0,1",
+                    "TP_SIZE": tp,
+                    **preset,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            recorded = capture.read_text().splitlines() if capture.exists() else []
+        served: dict[str, str] = {}
+        argv: list[str] = []
+        for line in recorded:
+            if line.startswith("argv="):
+                argv.append(line[len("argv=") :])
+            else:
+                name, _, value = line.partition("=")
+                if name in self.NAMES:
+                    served[name] = value
+        return run, served, argv
+
+    @staticmethod
+    def _flag(argv: list[str], flag: str) -> str:
+        return argv[argv.index(flag) + 1]
+
+    def test_the_five_names_belong_to_the_shared_helper_and_nobody_else(self):
+        helper = (CONFIGS / "qfn-execution.sh").read_text()
+        for name, value in self.QUALIFIED.items():
+            # Assigned once, and never defaulted: a name the environment can still
+            # be read for is the fallback these launches do not offer.
+            self.assertEqual(helper.count(f"export {name}={value}\n"), 1, name)
+            self.assertNotIn(f"{name}:-", helper, name)
+        for launcher in (*NEXT_LAUNCHERS, *self.RETIRED_RECIPES):
+            text = launcher.read_text()
+            with self.subTest(launcher=str(launcher)):
+                for name in self.NAMES:
+                    # No launch path repeats the decision, so none can drift from
+                    # it, soften it, or carry it into a deprecated recipe.
+                    self.assertNotIn(name, text)
+
+    def test_every_maintained_launch_route_takes_the_five_values(self):
+        for launcher in NEXT_LAUNCHERS:
+            for tp in ("1", "2"):
+                with self.subTest(launcher=str(launcher), tp=tp):
+                    run, served, argv = self._launch(launcher, tp)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(served, self.QUALIFIED, launcher)
+                    # The TP selections this decision may not move, read off the
+                    # same argv the server was handed.
+                    self.assertEqual(self._flag(argv, "--tp"), tp)
+                    fraction = self._flag(argv, "--mem-fraction-static")
+                    if launcher in FRSPEC_LAUNCHERS:
+                        self.assertEqual(fraction, "0.94" if tp == "2" else "0.97")
+                        self.assertEqual(
+                            self._flag(argv, "--moe-runner-backend"),
+                            (
+                                "flashinfer_sm12x_nvfp4"
+                                if tp == "2"
+                                else "flashinfer_sm12x_nvfp4_penny"
+                            ),
+                        )
+                    else:
+                        self.assertEqual(fraction, "0.981")
+                        self.assertNotIn("--moe-runner-backend", argv)
+
+    def test_an_ambient_fallback_choice_does_not_survive_the_launch(self):
+        # A saved container environment or a stale -e pair naming the old HTTP
+        # server or the Python tree: the requirement wins on every route, at either
+        # topology, because nothing here is defaulted.
+        for launcher in NEXT_LAUNCHERS:
+            for tp in ("1", "2"):
+                with self.subTest(launcher=str(launcher), tp=tp):
+                    run, served, _ = self._launch(launcher, tp, self.FALLBACK)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(served, self.QUALIFIED)
+
+
 if __name__ == "__main__":
     unittest.main()
