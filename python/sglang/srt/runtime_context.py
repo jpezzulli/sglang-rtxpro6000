@@ -521,6 +521,10 @@ class ForwardFlags:
         "fuse_mlp_allreduce": False,
         "mlp_reduce_scatter": False,
         "flashinfer_trtllm_bypass": False,
+        # Private four-row M16 trial: written once around the decoder of a real
+        # four-row target verification by Qwen4ExpVLModel.forward and read by the
+        # packed SM12x MoE launch's kernel selection.
+        "penny_m16_verify4": False,
     }
 
     # Read/written inside compiled graphs (vocab embedding, communicator,
@@ -535,6 +539,10 @@ class ForwardFlags:
             "fuse_mlp_allreduce",
             "mlp_reduce_scatter",
             "flashinfer_trtllm_bypass",
+            # Written by the model forward, which a tc-piecewise prefill trace
+            # compiles: dynamo cannot set a ContextVar there, and the fused-experts
+            # reader short-circuits the flag while compiling.
+            "penny_m16_verify4",
         }
     )
 

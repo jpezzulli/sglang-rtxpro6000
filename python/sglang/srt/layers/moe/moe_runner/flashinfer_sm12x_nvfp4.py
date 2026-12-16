@@ -79,6 +79,7 @@ from sglang.srt.layers.moe.moe_runner.sm12x_csf import (
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
     get_exec,
+    get_forward,
     get_server_args,
 )
 from sglang.srt.utils import is_flashinfer_available
@@ -99,6 +100,128 @@ logger = logging.getLogger(__name__)
 # and ReLU2.
 _GATED_ACTIVATIONS = ("silu",)
 _UNGATED_ACTIVATIONS = ("relu2",)
+
+# ---------------------------------------------------------------------------
+# Private M16 trial (SGLANG_PENNY_M16_VERIFY4)
+#
+# The trial hands the qualified layer's *four-row target verification* to a tested
+# build of the same packed W4A4 kernel, whose GEMM1 is a 16-row gate/up tile where
+# the pinned one is 32.  Everything else about the launch is the donor's: same
+# signature, same workspace layout, same scale container, same compiled-kernel cache
+# (the trial module keeps its own), and the incumbent kernel still serves every
+# other dispatch of the same layer.
+# ---------------------------------------------------------------------------
+
+#: Rows the tested geometry covers, counted before ``token_slices`` and the donor's
+#: own bucket padding, and again as the physical T of the launch.
+M16_VERIFY4_ROWS = 4
+#: (hidden, intermediate, experts, top_k) of the one qualified TP1 Flash-Next layer.
+M16_VERIFY4_GEOMETRY = (2560, 640, 512, 10)
+
+#: Which launch kinds the selection has already been reported for, so the evidence is
+#: one INFO line per kind per process and never reads a tensor.
+_M16_VERIFY4_REPORTED: set = set()
+#: Cached entry point of the trial module (imported only with the switch on).
+_M16_VERIFY4_KERNEL: Any = None
+
+
+def _m16_verify4_kernel():
+    """The tested kernel entry point, or a clear failure telling how to fix the launch.
+
+    Imported here, and only from a switch-on launch whose layer qualifies, so an off
+    launch and an unrelated layer never touch the trial module, and this file's own
+    import stays as cheap as it was.
+    """
+    global _M16_VERIFY4_KERNEL
+    if _M16_VERIFY4_KERNEL is None:
+        try:
+            from pennyroyal_m16_verify4 import run_moe_w4a4
+        except ImportError as error:
+            raise RuntimeError(
+                "SGLANG_PENNY_M16_VERIFY4 is on, but the tested kernel module "
+                "pennyroyal_m16_verify4 is not importable. Put the trial's module on "
+                "PYTHONPATH beside the pinned FlashInfer, or unset the switch: "
+                "without it this launch runs the stock flashinfer_sm12x_nvfp4 kernel "
+                "it was built for."
+            ) from error
+        _M16_VERIFY4_KERNEL = run_moe_w4a4
+    return _M16_VERIFY4_KERNEL
+
+
+def _install_m16_verify4(
+    runner,
+    runner_config: MoeRunnerConfig,
+    *,
+    num_local_experts: int,
+    top_k: int,
+    hidden_size: int,
+    intermediate_size: int,
+) -> None:
+    """Branch one layer's monolithic launch to the tested kernel, once, at build.
+
+    ``SM12xNvfp4Runner`` calls its kernel entry point as ``self._run``, and only for
+    the monolithic route (the modular chain goes through its own two operators), so
+    wrapping that one attribute at construction is the whole integration: no
+    per-forward swap, no second runner, no second workspace, and the argument tuple,
+    the container proof and the scratch lifetime stay the pinned runner's own.
+
+    The branch is host arithmetic on what the launch already carries.  The geometry
+    and the unsharded partition are pinned here, at build; the row count and the
+    fully-packed, verified scale mask are read per call, and the forward mode is
+    carried by ``penny_m16_verify4`` (set by the model, so a prefill that happens to
+    be four rows wide, a three-row verify the donor pads to four, a draft step and an
+    uncompressed or partially packed launch all stay on the incumbent kernel).  Graph
+    replay runs no Python at all, so a captured launch costs nothing extra.
+
+    The tested module is resolved only after this layer has answered as the
+    qualified one: a launch that cannot use it, or a layer of one, is never held
+    hostage by its absence -- only the qualified layer's own build fails on it.
+    """
+    geometry = (hidden_size, intermediate_size, num_local_experts, top_k)
+    if geometry != M16_VERIFY4_GEOMETRY or (
+        not runner_config.is_gated
+        or runner_config.activation not in _GATED_ACTIVATIONS
+        or (runner_config.gemm1_clamp_limit or runner_config.swiglu_limit) is not None
+        # A MoE-TP shard splits the gate/up rows, so an unsharded partition is what
+        # says the qualified geometry is the whole layer of a TP1 launch.
+        or runner_config.intermediate_size_per_partition != intermediate_size
+    ):
+        return
+    kernel = _m16_verify4_kernel()
+    incumbent = runner._run
+
+    def run_m16_or_incumbent(hidden_states, *args, **csf_kwargs):
+        if (
+            # A tc-piecewise prefill trace compiles this call and cannot read the
+            # per-forward flag, so short-circuit it while compiling (the same dance
+            # ``radix_attention`` does for its force-eager flag): the trial fires in
+            # the decode graph's capture and in an eager verify, both plain Python.
+            not torch.compiler.is_compiling()
+            and get_forward().penny_m16_verify4
+            and hidden_states.shape[0] == M16_VERIFY4_ROWS
+            and csf_kwargs.get("csf") == CSF_LAUNCH
+            and csf_kwargs.get("csf_verified") == CSF_LAUNCH
+        ):
+            kind = (
+                "graph-captured"
+                if torch.cuda.is_current_stream_capturing()
+                else "eager"
+            )
+            if kind not in _M16_VERIFY4_REPORTED:
+                _M16_VERIFY4_REPORTED.add(kind)
+                logger.info(
+                    "SGLANG_PENNY_M16_VERIFY4: this layer's four-row %s MoE launch "
+                    "ran the tested M16 gate/up kernel (H=%d I=%d E=%d top%d, expert "
+                    "scales packed and verified at mask %d); every other dispatch of "
+                    "this layer keeps the pinned kernel",
+                    kind,
+                    *geometry,
+                    CSF_LAUNCH,
+                )
+            return kernel(hidden_states, *args, **csf_kwargs)
+        return incumbent(hidden_states, *args, **csf_kwargs)
+
+    runner._run = run_m16_or_incumbent
 
 
 def _flashinfer_moe():
@@ -376,6 +499,15 @@ class Sm12xNvfp4Experts:
         runner = api["SM12xNvfp4Runner"](config, device)
         runner.check_support()
         runner.build()
+        if envs.SGLANG_PENNY_M16_VERIFY4.get():
+            _install_m16_verify4(
+                runner,
+                runner_config,
+                num_local_experts=num_local_experts,
+                top_k=top_k,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+            )
         if envs.SGLANG_QSA_STALL_DIAGNOSTICS.get():
             from sglang.srt.layers.attention.qsa.stall_diagnostics import (
                 instrument_packed_prefill,

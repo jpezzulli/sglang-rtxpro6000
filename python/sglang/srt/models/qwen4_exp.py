@@ -66,7 +66,7 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5LinearDecoderLayer,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import is_cuda, logger
 
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
@@ -2493,12 +2493,27 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         # mm routine passes input_ids=None; PLE needs the real ids.
         if input_ids is None:
             input_ids = forward_batch.input_ids
-        model_output = super().forward(
-            input_ids=input_ids,
-            positions=positions,
-            forward_batch=forward_batch,
-            inputs_embeds=input_embeds,
+        # Private M16 trial: scope the one dispatch the tested gate/up kernel was
+        # qualified for -- this forward, at the physical row count it carries, in
+        # target verification -- so the packed SM12x MoE may take that kernel and
+        # nothing else does.  The mode is read the way PLE reads it, because a DP
+        # rank whose rows were fabricated as an idle-batch TARGET_VERIFY is not real
+        # verification, and the count is the physical one here so a three-row verify
+        # the donor pads to four rows is not four either.  Off, or for any other
+        # forward, the flag is False and the flow is the one this call had before.
+        m16_verify4 = (
+            envs.SGLANG_PENNY_M16_VERIFY4.get()
+            and input_ids is not None
+            and input_ids.shape[0] == 4
+            and _get_ple_forward_mode(forward_batch).is_target_verify()
         )
+        with get_forward().scoped(penny_m16_verify4=m16_verify4):
+            model_output = super().forward(
+                input_ids=input_ids,
+                positions=positions,
+                forward_batch=forward_batch,
+                inputs_embeds=input_embeds,
+            )
         if getattr(self, "_dflash_completed_layer_ids", ()):
             # DFlash2 capture: this tuple is (hidden, aux features), which the
             # multimodal routine's caller unpacks for the logits processor.
