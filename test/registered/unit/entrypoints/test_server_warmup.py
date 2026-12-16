@@ -4,7 +4,7 @@ import base64
 import struct
 import unittest
 
-from sglang.srt.entrypoints.http_server import (
+from sglang.srt.entrypoints.rust_launch import (
     KIMI_K3_VLM_WARMUP_PNG_PICTURE_BASE64,
     KIMI_VLM_WARMUP_PNG_PICTURE_BASE64,
     MINIMUM_PNG_PICTURE_BASE64,
