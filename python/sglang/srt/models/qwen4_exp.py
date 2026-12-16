@@ -2493,21 +2493,37 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         # mm routine passes input_ids=None; PLE needs the real ids.
         if input_ids is None:
             input_ids = forward_batch.input_ids
-        # Private M16 trial: scope the one dispatch the tested gate/up kernel was
-        # qualified for -- this forward, at the physical row count it carries, in
-        # target verification -- so the packed SM12x MoE may take that kernel and
-        # nothing else does.  The mode is read the way PLE reads it, because a DP
-        # rank whose rows were fabricated as an idle-batch TARGET_VERIFY is not real
-        # verification, and the count is the physical one here so a three-row verify
-        # the donor pads to four rows is not four either.  Off, or for any other
-        # forward, the flag is False and the flow is the one this call had before.
-        m16_verify4 = (
-            envs.SGLANG_PENNY_M16_VERIFY4.get()
+        # Private M16 trial: scope the two dispatches the tested combined
+        # gate/up+down kernel was qualified for -- this forward, at the logical row
+        # count the real batch carries, in target verification -- so the packed SM12x
+        # MoE may take that kernel and nothing else does.  The mode is read the way
+        # PLE reads it, because a DP rank whose rows were fabricated as an idle-batch
+        # TARGET_VERIFY is not real verification.  The count is the logical one, read
+        # here before ``token_slices`` and the donor's bucket padding, so a 3-row
+        # verify padded to 4 or a 20-row one padded to 32 is neither 4 nor 24, and it
+        # must come from the matching request count (C1 is one request, C6 six, four
+        # draft rows each), so no other width passes on total rows alone.  The flag
+        # carries that count (False otherwise) and the launch-side wrapper matches it
+        # against the padded launch shape.  Off, or for any other forward, the flag
+        # is False and the flow is the one this call had before.
+        m16_both = False
+        if (
+            envs.SGLANG_PENNY_M16_BOTH.get()
             and input_ids is not None
-            and input_ids.shape[0] == 4
             and _get_ple_forward_mode(forward_batch).is_target_verify()
-        )
-        with get_forward().scoped(penny_m16_verify4=m16_verify4):
+        ):
+            # The runner module owns the qualified pairs; reached only here, with
+            # the switch on, so an off launch never touches it.
+            from sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4 import (
+                M16_BOTH_LAUNCH_BY_LOGICAL,
+            )
+
+            if (
+                input_ids.shape[0] in M16_BOTH_LAUNCH_BY_LOGICAL
+                and forward_batch.batch_size == input_ids.shape[0] // 4
+            ):
+                m16_both = input_ids.shape[0]
+        with get_forward().scoped(penny_m16_both=m16_both):
             model_output = super().forward(
                 input_ids=input_ids,
                 positions=positions,

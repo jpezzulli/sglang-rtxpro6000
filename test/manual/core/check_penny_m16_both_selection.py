@@ -1,31 +1,38 @@
-"""CPU-only checks for the private four-row M16 trial selection.
+"""CPU-only checks for the private combined-M16 trial selection.
 
-The trial (``SGLANG_PENNY_M16_VERIFY4``) lets one Flash-Next packed-NVFP4 TP1 layer
-run its *four-row target verification* on a tested 16-row-gate/up build of the same
-kernel. What is held here is the selection and the routing, nothing else:
+The trial (``SGLANG_PENNY_M16_BOTH``) lets one Flash-Next packed-NVFP4 TP1 layer run
+its two fixed-W4 target verifications -- C1 (4 logical rows, launch bucket 4) and C6
+(24 logical rows, launch bucket 32 after donor padding) -- on a tested build of the
+same kernel whose GEMM1 is a 16-row gate/up tile *and* whose GEMM2 is a 16-row down
+tile reading four-byte block scales. What is held here is the selection and the
+routing, nothing else:
 
 * which dispatch of a qualified layer reaches the tested kernel and which reaches the
-  pinned one: real 4 rows, 8 rows, 24 rows, a 3-row verify the donor pads to 4 (no
-  forward flag), a prefill or draft step (no flag), a partially packed launch
-  (``csf=24``), a container that carries no verified mask and a compile trace;
+  pinned one: both eligible (logical, launch) pairs, an eligible logical count that
+  arrived at some other launch shape (row/bucket mismatch), a wrong logical count, a
+  prefill or draft step and an idle DP rank's fabricated verify (no forward flag), a
+  partially packed launch (``csf=24``), a container that carries no verified mask and
+  a compile trace;
 * that the branch hands the donor's positional order and packed-scale keywords over
   unchanged, since the runner's own binding, proof and workspace lifetime are reused;
 * that only the qualified layer gets a branch at all, that the trial module is
   resolved only once a layer qualifies and only on the switch-on path, and that a
   qualified layer missing it says so;
-* that the selection is reported once per launch kind from host state only, and that
-  the forward-scoped flag restores on the exception path so no mode state leaks.
+* that the selection is reported once per logical shape and launch kind from host
+  state only, and that the forward-scoped flag restores on the exception path so no
+  mode state leaks after the forward.
 
 ``build()`` needs a real FlashInfer and the model file needs the whole runtime, so
 those two are checked at the source: the guarded install in ``build``, no module-level
 import of the trial module, and the scope around the model's call to
-``super().forward``. Kernel numerics, CUDA-graph capture and replay and throughput are
-qualified on the device and are not claimed by this file.
+``super().forward``, including the request count the logical count must match. Kernel
+numerics, CUDA-graph capture and replay and throughput are qualified on the device and
+are not claimed by this file.
 
 Standalone, not pytest -- the environment is faked (``torch`` and ``sglang`` among
 them), so the stubs are built only when this file is run::
 
-    python3 test/manual/core/check_penny_m16_verify4_selection.py
+    python3 test/manual/core/check_penny_m16_both_selection.py
 """
 
 import ast
@@ -39,7 +46,7 @@ REPO = Path(__file__).resolve().parents[3]
 SRT = REPO / "python" / "sglang" / "srt"
 RUNNER_SOURCE = SRT / "layers/moe/moe_runner/flashinfer_sm12x_nvfp4.py"
 MODEL_SOURCE = SRT / "models/qwen4_exp.py"
-TRIAL_MODULE = "pennyroyal_m16_verify4"
+TRIAL_MODULE = "pennyroyal_m16_both"
 
 #: Kept in step with ``sm12x_csf``, which is stubbed below: 4 down | 8 gate | 16 up.
 CSF_PACKED = {"csf": 28, "csf_verified": 28}
@@ -149,8 +156,8 @@ class _Trial:
         names the one thing about its layer that is not the qualified one.
         """
         sys.modules.pop(TRIAL_MODULE, None)
-        self.sm12x._M16_VERIFY4_KERNEL = None
-        self.sm12x._M16_VERIFY4_REPORTED.clear()
+        self.sm12x._M16_BOTH_KERNEL = None
+        self.sm12x._M16_BOTH_REPORTED.clear()
         records = []
         if kernel_present:
             def run_moe_w4a4(*args, **kwargs):
@@ -167,43 +174,64 @@ class _Trial:
 
         runner = SimpleNamespace(incumbent=incumbent)
         runner._run = incumbent
-        self.sm12x._install_m16_verify4(
+        self.sm12x._install_m16_both(
             runner, SimpleNamespace(**config), **geometry
         )
         return runner, records
 
-    def launch(self, runner, rows=4, flag=True, csf=CSF_PACKED, traced=False):
-        """One MoE forward of ``rows`` physical rows, in or out of the trial scope."""
+    def launch(self, runner, rows=4, flag=4, csf=CSF_PACKED, traced=False):
+        """One MoE forward of ``rows`` launch rows, in or out of the trial scope.
+
+        ``flag`` is what the model carries: a logical verify row count, or False for
+        every forward the trial was not qualified for.
+        """
         self.compiling[0] = traced
         try:
-            with self.flags.scoped(penny_m16_verify4=flag):
+            with self.flags.scoped(penny_m16_both=flag):
                 return runner._run(_Rows(rows), *TAIL, **csf)
         finally:
             self.compiling[0] = False
 
-    def verify(self, runner, rows, **csf):
-        return self.launch(runner, rows, csf=dict(CSF_PACKED, **csf))
+    def verify(self, runner, logical, **csf):
+        """One forward of the pair ``logical`` was qualified for, at its bucket."""
+        return self.launch(
+            runner,
+            rows=self.sm12x.M16_BOTH_LAUNCH_BY_LOGICAL[logical],
+            flag=logical,
+            csf=dict(CSF_PACKED, **csf),
+        )
 
 
-def check_four_row_verify_takes_the_tested_kernel_once_and_unchanged(trial):
-    runner, records = trial.layer()
-    assert trial.verify(runner, 4) == "kernel"
-    assert len(records) == 1
-    args, kwargs = records[0]
-    # Same positional order, same packed-scale keywords, no extra copies or swaps.
-    assert args[1:] == TAIL and args[0].shape == (4, 2560)
-    assert kwargs == CSF_PACKED
+def check_both_eligible_pairs_take_the_tested_kernel_once_and_unchanged(trial):
+    for logical, launch_rows in {4: 4, 24: 32}.items():
+        runner, records = trial.layer()
+        assert trial.verify(runner, logical) == "kernel", logical
+        assert len(records) == 1
+        args, kwargs = records[0]
+        # The donor's padded launch shape, the same positional order, the same
+        # packed-scale keywords: no extra copies or swaps, and nothing per replay.
+        assert args[0].shape == (launch_rows, 2560), logical
+        assert args[1:] == TAIL and kwargs == CSF_PACKED, logical
 
 
 def check_other_dispatches_keep_the_pinned_kernel(trial):
     for label, case in {
-        # The launch is four rows wide but the forward is not a four-row verify: a
-        # 3-row verify padded to 4, a prefill or a draft step. The flag is what the
-        # model sets for a real four-row verify, so these reach the incumbent.
-        "padded-from-three-rows": {"flag": False},
-        "prefill-or-draft": {"flag": False},
-        "eight-rows": {"rows": 8},
-        "twenty-four-rows": {"rows": 24},
+        # The launch landed on a qualified bucket but the forward was not one of the
+        # two verifications: a 3- or 20-row verify the donor padded to 4 or 32, a
+        # prefill (including one whose tail hits 4 or 32), a draft step, or an idle
+        # DP rank's fabricated verify. The flag is what the model sets for a real
+        # verification of the qualified width, so these reach the incumbent.
+        "padded-or-unflagged": {"rows": 4, "flag": False},
+        "padded-20-to-32": {"rows": 32, "flag": False},
+        "eight-rows": {"rows": 8, "flag": 8},
+        # Row/bucket mismatch: the logical count qualified but the launch arrived at
+        # some other shape, so this is not the pair the kernel was tested at.
+        "logical-24-at-bucket-24": {"rows": 24, "flag": 24},
+        "logical-24-at-bucket-4": {"rows": 4, "flag": 24},
+        "logical-4-at-bucket-32": {"rows": 32, "flag": 4},
+        # A width no qualified pair names, even at a launch shape one of them uses.
+        "logical-20-at-bucket-32": {"rows": 32, "flag": 20},
+        "logical-True": {"rows": 4, "flag": True},
         # Only the fully packed, verified container is the qualified launch: 24 stages
         # the tile-ordered gate/up halves alone, and a mask with no proof behind it
         # may still be reading the prepared slab this launch does not hold.
@@ -215,7 +243,7 @@ def check_other_dispatches_keep_the_pinned_kernel(trial):
         "compiled-segment": {"traced": True},
     }.items():
         runner, records = trial.layer()
-        case = {"rows": 4, "flag": True, "csf": CSF_PACKED, "traced": False, **case}
+        case = {"rows": 4, "flag": 4, "csf": CSF_PACKED, "traced": False, **case}
         assert trial.launch(runner, **case) == "incumbent", label
         assert not [r for r in records if r[0] != "incumbent"], label
 
@@ -247,7 +275,7 @@ def check_qualified_layer_without_the_module_fails_clearly(trial):
         message = str(error)
     else:
         raise AssertionError("a missing trial module was not refused")
-    assert "SGLANG_PENNY_M16_VERIFY4" in message and "PYTHONPATH" in message
+    assert "SGLANG_PENNY_M16_BOTH" in message and "PYTHONPATH" in message
     source = RUNNER_SOURCE.read_text()
     tree = ast.parse(source)
     imported = {
@@ -257,19 +285,20 @@ def check_qualified_layer_without_the_module_fails_clearly(trial):
         for alias in node.names
     }
     assert TRIAL_MODULE not in imported, "the trial module is imported at module level"
-    assert trial.sm12x.M16_VERIFY4_ROWS == 4
+    # The two qualified pairs, and nothing else: C1 one-to-one, C6 only at 32.
+    assert trial.sm12x.M16_BOTH_LAUNCH_BY_LOGICAL == {4: 4, 24: 32}
     # The only reader of the switch is the guarded install in build(), and it is
     # declared off: an unset launch never imports the module or changes the kernel.
     assert (
-        "if envs.SGLANG_PENNY_M16_VERIFY4.get():\n            _install_m16_verify4("
+        "if envs.SGLANG_PENNY_M16_BOTH.get():\n            _install_m16_both("
         in source
     )
-    assert "SGLANG_PENNY_M16_VERIFY4 = EnvBool(False)" in (
+    assert "SGLANG_PENNY_M16_BOTH = EnvBool(False)" in (
         SRT / "environ.py"
     ).read_text()
 
 
-def check_selection_is_reported_once_per_launch_kind(trial):
+def check_selection_is_reported_once_per_logical_shape_and_launch_kind(trial):
     logger = _Logger()
     original, trial.sm12x.logger = trial.sm12x.logger, logger
     try:
@@ -277,11 +306,21 @@ def check_selection_is_reported_once_per_launch_kind(trial):
         for capture in (False, True, False):
             trial.capturing[0] = capture
             assert trial.verify(runner, 4) == "kernel"
-        assert len(records) == 3
-        assert len(logger.lines) == 2, logger.lines
-        assert sum("eager" in line for line in logger.lines) == 1
-        assert sum("graph-captured" in line for line in logger.lines) == 1
-        assert all("four-row" in line and "M16" in line for line in logger.lines)
+            # The C6 pair of the same kinds is its own evidence: one line per
+            # logical shape per kind, not one line per pair per shape.
+            assert trial.verify(runner, 24) == "kernel"
+        assert len(records) == 6
+        assert len(logger.lines) == 4, logger.lines
+        assert sum("eager" in line for line in logger.lines) == 2
+        assert sum("graph-captured" in line for line in logger.lines) == 2
+        for logical, launch_rows in {4: 4, 24: 32}.items():
+            lines = [line for line in logger.lines if f"layer's {logical}-row" in line]
+            assert len(lines) == 2, (logical, logger.lines)
+            assert all(
+                f"launch shape {launch_rows}" in line and "mask 28" in line
+                and "M16" in line
+                for line in lines
+            ), logical
     finally:
         trial.capturing[0] = False
         trial.sm12x.logger = original
@@ -289,23 +328,30 @@ def check_selection_is_reported_once_per_launch_kind(trial):
 
 def check_forward_scope_restores_on_the_exception_path(trial):
     flags = trial.flags
-    assert flags.penny_m16_verify4 is False
+    assert flags.penny_m16_both is False
     try:
-        with flags.scoped(penny_m16_verify4=True):
-            assert flags.penny_m16_verify4 is True
+        with flags.scoped(penny_m16_both=24):
+            assert flags.penny_m16_both == 24
             raise ValueError("a layer raised mid-forward")
     except ValueError:
         pass
-    assert flags.penny_m16_verify4 is False
-    with flags.scoped(penny_m16_verify4=True):
-        with flags.scoped(penny_m16_verify4=False):
-            assert flags.penny_m16_verify4 is False
-        assert flags.penny_m16_verify4 is True
-    assert flags.penny_m16_verify4 is False
+    assert flags.penny_m16_both is False
+    with flags.scoped(penny_m16_both=24):
+        with flags.scoped(penny_m16_both=False):
+            assert flags.penny_m16_both is False
+        assert flags.penny_m16_both == 24
+    assert flags.penny_m16_both is False
+    # And a launch leaves it alone: the selection reads the scope, it does not write.
+    runner, _ = trial.layer()
+    with flags.scoped(penny_m16_both=4):
+        assert trial.verify(runner, 4) == "kernel"
+        assert flags.penny_m16_both == 4
+    assert flags.penny_m16_both is False
 
 
 def check_model_scopes_the_flag_around_the_decoder_forward(trial):
-    tree = ast.parse(MODEL_SOURCE.read_text())
+    source = MODEL_SOURCE.read_text()
+    tree = ast.parse(source)
     model = next(
         node
         for node in tree.body
@@ -323,7 +369,7 @@ def check_model_scopes_the_flag_around_the_decoder_forward(trial):
         and any(
             isinstance(item.context_expr, ast.Call)
             and item.context_expr.func.attr == "scoped"
-            and any(k.arg == "penny_m16_verify4" for k in item.context_expr.keywords)
+            and any(k.arg == "penny_m16_both" for k in item.context_expr.keywords)
             for item in node.items
         )
     ]
@@ -339,11 +385,30 @@ def check_model_scopes_the_flag_around_the_decoder_forward(trial):
         and node.func.value.func.id == "super"
     ]
     assert len(decoder_call) == 1, "the scope does not wrap the call to super().forward"
-    body = ast.get_source_segment(MODEL_SOURCE.read_text(), forward)
-    assert "SGLANG_PENNY_M16_VERIFY4" in body and "is_target_verify" in body
-    # The row count is read here, before the donor pads the batch: a three-row verify
-    # never sets the flag, so it is never a four-row launch.
-    assert "input_ids.shape[0] == 4" in body
+    body = ast.get_source_segment(source, forward)
+    assert "SGLANG_PENNY_M16_BOTH" in body and "is_target_verify" in body
+    # The logical count is read here, before the donor pads the batch, and only with
+    # the request count it came from (C1 one request, C6 six, four draft rows each),
+    # so a padded or wider verify never sets the flag and is never a qualified launch.
+    assert "input_ids.shape[0] in M16_BOTH_LAUNCH_BY_LOGICAL" in body
+    assert "forward_batch.batch_size == input_ids.shape[0] // 4" in body
+    # The pair table is the runner's own, reached only from the switch-on branch, and
+    # the model never pulls the MoE runner in at module level.
+    assert (
+        "from sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4 import" in body
+    )
+
+    def module_names(node):
+        if isinstance(node, ast.ImportFrom):
+            return [node.module or ""]
+        return [alias.name for alias in node.names]
+
+    assert not any(
+        name.startswith("sglang.srt.layers.moe.moe_runner")
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for name in module_names(node)
+    ), "the model imports the MoE runner at module level"
 
 
 def main():
