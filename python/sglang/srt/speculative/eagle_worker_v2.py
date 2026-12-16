@@ -159,6 +159,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     # can mix a seeded cache with an unseeded one.
     _qsa_index_share_unsupported_widths: tuple = ()
 
+    # Set by _maybe_share_draft_vocab_early when the hot-vocabulary ownership
+    # transfer already ran at construction, so alloc_memory_pool does not run it
+    # a second time. A class attribute so harnesses that skip __init__ (see
+    # _init_dsa_index_share_state) keep the normal (late) order.
+    _draft_vocab_shared_early = False
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -225,6 +231,63 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
+        # Both models are loaded here, and the scheduler sizes the KV pool only
+        # after construction returns: the last place the vocab-weight share can
+        # still be moved earlier.
+        self._maybe_share_draft_vocab_early()
+
+    def _early_draft_share_eligible(self) -> bool:
+        """The one shape the early FR-Spec vocab share is qualified for.
+
+        Everything else (flag off, TP > 1, next-plain without a map, EAGLE3,
+        DFLASH, an overlapped startup weight load, ...) keeps the order it has
+        always had: the transfer at the end of alloc_memory_pool, after the
+        scheduler sized the KV pool.
+        """
+        architectures = self.draft_runner.model_config.hf_config.architectures or [""]
+        return (
+            envs.SGLANG_PENNY_EARLY_DRAFT_SHARE.get()
+            # NEXTN is resolved to EAGLE before workers are built
+            # (arg_groups/speculative_hook.py); a plugin algorithm is a
+            # CustomSpecAlgo and never equals the builtin member.
+            and self.speculative_algorithm == SpeculativeAlgorithm.EAGLE
+            # Single rank: the target head is full width, so the transfer needs
+            # no TP exchange (hot_vocab.shared_hot_lm_head's qualified path).
+            and self.ps.tp_size == 1
+            and self.ps.attn_tp_size == 1
+            # Only the hot-vocabulary (FR-Spec) transfer passes through the
+            # full tables; without a map there is nothing to move earlier.
+            and get_spec().speculative_token_map is not None
+            # Qualified only where the operator pinned the pool size: with a
+            # profiled size the move also shifts what sizing measures, so keep
+            # it out of every run that did not ask for it.
+            and (get_schedule().max_total_tokens or 0) > 0
+            # Only the ordinary startup: under 'overlap' the target's real
+            # weights are committed after pool sizing, so at construction the
+            # head still holds sentinel values (see Scheduler.init_model_worker
+            # -> finalize_startup_weight_load).
+            and get_model().startup_weight_load_mode == "serial"
+            and architectures[0] == "Qwen4ExpForCausalLMMTP"
+        )
+
+    def _maybe_share_draft_vocab_early(self) -> None:
+        if not self._early_draft_share_eligible():
+            return
+        # The same two methods, unchanged (selected FP8 rowwise scales and the
+        # hot-width logits-processor contract included), just reached before
+        # Scheduler.init_memory_pools: the full BF16 tables the transfer passes
+        # through are freed back into the free memory that sizing then measures,
+        # instead of landing after the pool and being charged against its
+        # capacity.
+        self.init_token_map()
+        self.init_lm_head()
+        self._draft_vocab_shared_early = True
+        log_info_on_rank0(
+            logger,
+            "SGLANG_PENNY_EARLY_DRAFT_SHARE: shared the FR-Spec hot-vocabulary "
+            "embed/lm_head with the draft at construction, before KV sizing.",
+        )
+
     def alloc_memory_pool(
         self,
         memory_pool_config=None,
@@ -239,8 +302,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         )
-        self.init_token_map()
-        self.init_lm_head()
+        if not self._draft_vocab_shared_early:
+            self.init_token_map()
+            self.init_lm_head()
 
         if get_spec().speculative_use_rejection_sampling:
             target_vocab_size = self.target_worker.model_config.vocab_size
