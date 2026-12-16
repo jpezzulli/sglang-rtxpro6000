@@ -5,8 +5,11 @@ embed/lm_head at the end of ``alloc_memory_pool`` -- after ``Scheduler``
 measured free memory and sized the KV pool -- so the full BF16 tables the
 transfer passes through (248,320 rows x hidden on Flash-Next, twice) are
 charged against that capacity even though they are garbage as soon as the
-selected rows are installed. The test cap is pinned explicitly here, so the
-pool size is fixed and the transfer's timing is the only variable.
+selected rows are installed. Eligible runs are covered both capped (the
+operator pinned a positive pool) and uncapped (automatic sizing: the launcher
+unset MAX_TOTAL_TOKENS, so the share lands before profiling and sizing
+measures the freed tables); under either sizing the transfer's timing is the
+only variable these tests touch.
 
 ``SGLANG_PENNY_EARLY_DRAFT_SHARE`` (private dev flag, default off) runs the
 same two methods, unchanged, at the end of draft construction instead: both
@@ -29,7 +32,7 @@ import torch
 
 from sglang.srt.distributed.parallel_state_wrapper import ParallelState
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_schedule
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -112,30 +115,6 @@ def _pool_setup(worker):
     )
 
 
-def test_eligible_share_moves_the_transfer_before_pool_setup(publish_config):
-    publish_config(max_total_tokens=MAX_TOTAL_TOKENS, speculative_token_map=TOKEN_MAP)
-    worker = _Worker()
-
-    with envs.SGLANG_PENNY_EARLY_DRAFT_SHARE.override(True):
-        # What EagleDraftWorker.__init__ now ends with, before the scheduler
-        # reaches init_memory_pools at all.
-        worker._maybe_share_draft_vocab_early()
-        assert worker.log == ["init_token_map", "init_lm_head"]
-        assert worker._draft_vocab_shared_early is True
-
-        _pool_setup(worker)
-        # The transfer ran once: pool setup did not redo it.
-        assert worker.log == ["init_token_map", "init_lm_head", "draft_pools"]
-
-        _pool_setup(worker)
-        assert worker.log == [
-            "init_token_map",
-            "init_lm_head",
-            "draft_pools",
-            "draft_pools",
-        ]
-
-
 def test_flag_off_keeps_the_late_order(publish_config, monkeypatch):
     publish_config(max_total_tokens=MAX_TOTAL_TOKENS, speculative_token_map=TOKEN_MAP)
     monkeypatch.delenv(envs.SGLANG_PENNY_EARLY_DRAFT_SHARE.name, raising=False)
@@ -158,6 +137,43 @@ def _config_without(*keys):
     return {k: v for k, v in FULL_CONFIG.items() if k not in keys}
 
 
+# Both sizings that size the pool through the scheduler share the same order
+# for: a pinned positive cap, and automatic sizing (the launcher unset
+# MAX_TOTAL_TOKENS; the resolved value is None).
+ELIGIBLE = [
+    pytest.param(FULL_CONFIG, id="capped_pool_size"),
+    pytest.param(_config_without("max_total_tokens"), id="auto_pool_size"),
+]
+
+
+@pytest.mark.parametrize("config", ELIGIBLE)
+def test_eligible_share_moves_the_transfer_before_pool_setup(publish_config, config):
+    publish_config(**config)
+    if "max_total_tokens" not in config:
+        # The uncapped shape really resolves to automatic sizing (None).
+        assert get_schedule().max_total_tokens is None
+    worker = _Worker()
+
+    with envs.SGLANG_PENNY_EARLY_DRAFT_SHARE.override(True):
+        # What EagleDraftWorker.__init__ now ends with, before the scheduler
+        # reaches init_memory_pools (profiling the pool size included) at all.
+        worker._maybe_share_draft_vocab_early()
+        assert worker.log == ["init_token_map", "init_lm_head"]
+        assert worker._draft_vocab_shared_early is True
+
+        _pool_setup(worker)
+        # The transfer ran exactly once: pool setup did not redo it.
+        assert worker.log == ["init_token_map", "init_lm_head", "draft_pools"]
+
+        _pool_setup(worker)
+        assert worker.log == [
+            "init_token_map",
+            "init_lm_head",
+            "draft_pools",
+            "draft_pools",
+        ]
+
+
 INELIGIBLE = [
     pytest.param(
         dict(ps=ParallelState.trivial(tp_size=2, attn_tp_size=2)), FULL_CONFIG, id="tp2"
@@ -175,13 +191,17 @@ INELIGIBLE = [
     pytest.param(dict(arch=()), FULL_CONFIG, id="no_architectures"),
     # next-plain: EAGLE with no map shares the full head, nothing to move.
     pytest.param(dict(), _config_without("speculative_token_map"), id="no_map"),
-    # Sizing was never pinned by the operator: the move is not what decides
-    # the pool size here, so leave the order alone.
-    pytest.param(dict(), _config_without("max_total_tokens"), id="unpinned_pool_size"),
+    # An explicit non-positive cap is invalid sizing, not the automatic (None)
+    # shape: leave the order alone.
     pytest.param(
         dict(),
         {**FULL_CONFIG, "max_total_tokens": 0},
-        id="non_positive_max_total_tokens",
+        id="zero_max_total_tokens",
+    ),
+    pytest.param(
+        dict(),
+        {**FULL_CONFIG, "max_total_tokens": -1},
+        id="negative_max_total_tokens",
     ),
     # The target's real weights are committed only after pool sizing here.
     pytest.param(

@@ -258,10 +258,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Only the hot-vocabulary (FR-Spec) transfer passes through the
             # full tables; without a map there is nothing to move earlier.
             and get_spec().speculative_token_map is not None
-            # Qualified only where the operator pinned the pool size: with a
-            # profiled size the move also shifts what sizing measures, so keep
-            # it out of every run that did not ask for it.
-            and (get_schedule().max_total_tokens or 0) > 0
+            # A pinned positive cap qualifies, and so does automatic sizing
+            # (None, the launcher unset MAX_TOTAL_TOKENS): on uncapped boots
+            # the share must land before profiling so sizing measures the
+            # freed full-table transients instead of charging them against
+            # the pool. An explicit non-positive cap is invalid and keeps the
+            # late order.
+            and (
+                get_schedule().max_total_tokens is None
+                or get_schedule().max_total_tokens > 0
+            )
             # Only the ordinary startup: under 'overlap' the target's real
             # weights are committed after pool sizing, so at construction the
             # head still holds sentinel values (see Scheduler.init_model_worker
