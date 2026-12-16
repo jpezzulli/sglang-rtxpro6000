@@ -1,18 +1,19 @@
 """CPU-only checks for the private combined-M16 trial selection.
 
 The trial (``SGLANG_PENNY_M16_BOTH``) lets one Flash-Next packed-NVFP4 TP1 layer run
-its two fixed-W4 target verifications -- C1 (4 logical rows, launch bucket 4) and C6
-(24 logical rows, launch bucket 32 after donor padding) -- on a tested build of the
-same kernel whose GEMM1 is a 16-row gate/up tile *and* whose GEMM2 is a 16-row down
-tile reading four-byte block scales. What is held here is the selection and the
-routing, nothing else:
+its six fixed-W4 target verifications -- C1 through C6 (4, 8, 12, 16, 20, 24 logical
+rows), each launched at the bucket the pinned FlashInfer rounds it up to (4, 8, 16,
+16, 32, 32) -- on a tested build of the same kernel whose GEMM1 is a 16-row gate/up
+tile *and* whose GEMM2 is a 16-row down tile reading four-byte block scales. What is
+held here is the selection and the routing, nothing else:
 
 * which dispatch of a qualified layer reaches the tested kernel and which reaches the
-  pinned one: both eligible (logical, launch) pairs, an eligible logical count that
-  arrived at some other launch shape (row/bucket mismatch), a wrong logical count, a
-  prefill or draft step and an idle DP rank's fabricated verify (no forward flag), a
-  partially packed launch (``csf=24``), a container that carries no verified mask and
-  a compile trace;
+  pinned one: all six eligible (logical, launch) pairs, including the two that share
+  a physical launch bucket (12/16 at 16, 20/24 at 32), an eligible logical count
+  that arrived at some other launch shape (row/bucket mismatch), a wrong logical
+  count, a prefill or draft step and an idle DP rank's fabricated verify (no forward
+  flag), a partially packed launch (``csf=24``), a container that carries no verified
+  mask and a compile trace;
 * that the branch hands the donor's positional order and packed-scale keywords over
   unchanged, since the runner's own binding, proof and workspace lifetime are reused;
 * that only the qualified layer gets a branch at all, that the trial module is
@@ -203,7 +204,7 @@ class _Trial:
 
 
 def check_both_eligible_pairs_take_the_tested_kernel_once_and_unchanged(trial):
-    for logical, launch_rows in {4: 4, 24: 32}.items():
+    for logical, launch_rows in {4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32}.items():
         runner, records = trial.layer()
         assert trial.verify(runner, logical) == "kernel", logical
         assert len(records) == 1
@@ -217,20 +218,24 @@ def check_both_eligible_pairs_take_the_tested_kernel_once_and_unchanged(trial):
 def check_other_dispatches_keep_the_pinned_kernel(trial):
     for label, case in {
         # The launch landed on a qualified bucket but the forward was not one of the
-        # two verifications: a 3- or 20-row verify the donor padded to 4 or 32, a
-        # prefill (including one whose tail hits 4 or 32), a draft step, or an idle
-        # DP rank's fabricated verify. The flag is what the model sets for a real
-        # verification of the qualified width, so these reach the incumbent.
+        # six verifications: a 3- or 22-row verify the donor padded to 4 or 32, a
+        # prefill (including one whose tail hits 4, 16 or 32), a draft step, or an
+        # idle DP rank's fabricated verify. The flag is what the model sets for a
+        # real verification of the qualified width, so these reach the incumbent.
         "padded-or-unflagged": {"rows": 4, "flag": False},
-        "padded-20-to-32": {"rows": 32, "flag": False},
-        "eight-rows": {"rows": 8, "flag": 8},
+        "padded-22-to-32": {"rows": 32, "flag": False},
         # Row/bucket mismatch: the logical count qualified but the launch arrived at
-        # some other shape, so this is not the pair the kernel was tested at.
+        # some other shape, so this is not the pair the kernel was tested at -- and
+        # the pairs sharing a bucket (12/16 at 16, 20/24 at 32) hold each other's
+        # shape out too.
         "logical-24-at-bucket-24": {"rows": 24, "flag": 24},
         "logical-24-at-bucket-4": {"rows": 4, "flag": 24},
         "logical-4-at-bucket-32": {"rows": 32, "flag": 4},
+        "logical-12-at-bucket-12": {"rows": 12, "flag": 12},
+        "logical-16-at-bucket-8": {"rows": 8, "flag": 16},
+        "logical-20-at-bucket-16": {"rows": 16, "flag": 20},
         # A width no qualified pair names, even at a launch shape one of them uses.
-        "logical-20-at-bucket-32": {"rows": 32, "flag": 20},
+        "logical-22-at-bucket-32": {"rows": 32, "flag": 22},
         "logical-True": {"rows": 4, "flag": True},
         # Only the fully packed, verified container is the qualified launch: 24 stages
         # the tile-ordered gate/up halves alone, and a mask with no proof behind it
@@ -285,8 +290,11 @@ def check_qualified_layer_without_the_module_fails_clearly(trial):
         for alias in node.names
     }
     assert TRIAL_MODULE not in imported, "the trial module is imported at module level"
-    # The two qualified pairs, and nothing else: C1 one-to-one, C6 only at 32.
-    assert trial.sm12x.M16_BOTH_LAUNCH_BY_LOGICAL == {4: 4, 24: 32}
+    # The six qualified pairs, and nothing else: C1 and C2 one-to-one, C3 and C4 at
+    # 16, C5 and C6 only at 32.
+    assert trial.sm12x.M16_BOTH_LAUNCH_BY_LOGICAL == {
+        4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32
+    }
     # The only reader of the switch is the guarded install in build(), and it is
     # declared off: an unset launch never imports the module or changes the kernel.
     assert (
@@ -301,19 +309,21 @@ def check_qualified_layer_without_the_module_fails_clearly(trial):
 def check_selection_is_reported_once_per_logical_shape_and_launch_kind(trial):
     logger = _Logger()
     original, trial.sm12x.logger = trial.sm12x.logger, logger
+    expected = {4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32}
     try:
         runner, records = trial.layer()
         for capture in (False, True, False):
             trial.capturing[0] = capture
-            assert trial.verify(runner, 4) == "kernel"
-            # The C6 pair of the same kinds is its own evidence: one line per
-            # logical shape per kind, not one line per pair per shape.
-            assert trial.verify(runner, 24) == "kernel"
-        assert len(records) == 6
-        assert len(logger.lines) == 4, logger.lines
-        assert sum("eager" in line for line in logger.lines) == 2
-        assert sum("graph-captured" in line for line in logger.lines) == 2
-        for logical, launch_rows in {4: 4, 24: 32}.items():
+            for logical in expected:
+                assert trial.verify(runner, logical) == "kernel"
+            # Each logical count of the same kinds is its own evidence, the pairs
+            # sharing a launch bucket included: one line per logical shape per
+            # kind, not one line per pair per shape.
+        assert len(records) == 18
+        assert len(logger.lines) == 12, logger.lines
+        assert sum("eager" in line for line in logger.lines) == 6
+        assert sum("graph-captured" in line for line in logger.lines) == 6
+        for logical, launch_rows in expected.items():
             lines = [line for line in logger.lines if f"layer's {logical}-row" in line]
             assert len(lines) == 2, (logical, logger.lines)
             assert all(

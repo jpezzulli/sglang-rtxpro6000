@@ -111,17 +111,18 @@ _UNGATED_ACTIVATIONS = ("relu2",)
 # signature, same workspace layout, same scale container, same compiled-kernel cache
 # (the trial module keeps its own, which also keeps the capture/compile key of a
 # trial launch distinct from the incumbent's), and the incumbent kernel still serves
-# every other dispatch of the same layer.  Two dispatches qualify, and only these:
-# the C1 comparison point (4 logical rows, launch at bucket 4) and the C6 one (24
-# logical rows, launch at bucket 32 after the donor's own padding).
+# every other dispatch of the same layer.  Six dispatches qualify, and only these:
+# the C1 through C6 comparison points (4, 8, 12, 16, 20, 24 logical rows), each at
+# the bucket the pinned FlashInfer rounds it up to (4, 8, 16, 16, 32, 32).
 # ---------------------------------------------------------------------------
 
 #: Qualified (logical verify rows -> physical launch rows the donor hands ``_run``,
 #: after ``token_slices`` and the donor's own bucket padding).  The logical count is
 #: what the model counted on the real, unpadded target-verify batch; the launch
-#: count is what this wrapper can see.  A 3->4 or 20->32 padding has no entry as a
-#: key, and an un-padded 24 rows has none as a value, so neither reaches the trial.
-M16_BOTH_LAUNCH_BY_LOGICAL = {4: 4, 24: 32}
+#: count is what this wrapper can see.  A 3->4 or 22->32 padding has no entry as a
+#: key, and pairs sharing a bucket (12/16, 20/24) hold each other out by their
+#: logical count, so a wrong pairing reaches neither the trial.
+M16_BOTH_LAUNCH_BY_LOGICAL = {4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32}
 #: (hidden, intermediate, experts, top_k) of the one qualified TP1 Flash-Next layer.
 M16_BOTH_GEOMETRY = (2560, 640, 512, 10)
 
@@ -178,10 +179,10 @@ def _install_m16_both(
     the request count that goes with it are counted by the model on the real,
     unpadded target-verify batch and carried by ``penny_m16_both`` (False everywhere
     else, so a prefill -- including one whose tail lands on a qualified bucket, a 3- or
-    20-row verify the donor pads to 4 or 32, a draft step, an idle DP rank's
+    22-row verify the donor pads to 4 or 32, a draft step, an idle DP rank's
     fabricated verify and an uncompressed or partially packed launch all stay on the
     incumbent kernel); the launch shape is matched here, against the padded hidden
-    states the donor hands ``_run``, so only the two qualified (logical, launch)
+    states the donor hands ``_run``, so only the six qualified (logical, launch)
     pairs fire.  The packed scale mask is read per call from the launch's own
     keyword proof. Graph replay runs no Python at all, so a captured launch costs
     nothing extra and no replay repays this branch's tests.

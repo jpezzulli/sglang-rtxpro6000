@@ -2493,19 +2493,21 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         # mm routine passes input_ids=None; PLE needs the real ids.
         if input_ids is None:
             input_ids = forward_batch.input_ids
-        # Private M16 trial: scope the two dispatches the tested combined
+        # Private M16 trial: scope the six dispatches the tested combined
         # gate/up+down kernel was qualified for -- this forward, at the logical row
         # count the real batch carries, in target verification -- so the packed SM12x
         # MoE may take that kernel and nothing else does.  The mode is read the way
         # PLE reads it, because a DP rank whose rows were fabricated as an idle-batch
         # TARGET_VERIFY is not real verification.  The count is the logical one, read
         # here before ``token_slices`` and the donor's bucket padding, so a 3-row
-        # verify padded to 4 or a 20-row one padded to 32 is neither 4 nor 24, and it
-        # must come from the matching request count (C1 is one request, C6 six, four
-        # draft rows each), so no other width passes on total rows alone.  The flag
-        # carries that count (False otherwise) and the launch-side wrapper matches it
-        # against the padded launch shape.  Off, or for any other forward, the flag
-        # is False and the flow is the one this call had before.
+        # verify padded to 4 or a 22-row one padded to 32 is not a qualified count,
+        # and it must come from the matching request count (C1 is one request up to
+        # C6's six, four draft rows each; the division by four is what stops a
+        # wider-width C1 from masquerading as C2), so no other width passes on total
+        # rows alone.  The flag carries that count (False otherwise) and the
+        # launch-side wrapper matches it against the padded launch shape.  Off, or
+        # for any other forward, the flag is False and the flow is the one this call
+        # had before.
         m16_both = False
         if (
             envs.SGLANG_PENNY_M16_BOTH.get()

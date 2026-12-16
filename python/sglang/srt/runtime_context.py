@@ -522,10 +522,11 @@ class ForwardFlags:
         "mlp_reduce_scatter": False,
         "flashinfer_trtllm_bypass": False,
         # Private combined-M16 trial: False, or the logical target-verify row
-        # count (4 for C1, 24 for C6), written once around a real, unpadded
-        # request-count-matched target verification by Qwen4ExpVLModel.forward and
-        # read by the packed SM12x MoE launch's kernel selection, which matches it
-        # against the padded launch shape the donor hands its kernel entry.
+        # count (4, 8, 12, 16, 20 or 24 for C1 through C6), written once around a
+        # real, unpadded request-count-matched target verification by
+        # Qwen4ExpVLModel.forward and read by the packed SM12x MoE launch's kernel
+        # selection, which matches it against the padded launch shape the donor
+        # hands its kernel entry.
         "penny_m16_both": False,
     }
 

@@ -1018,8 +1018,9 @@ class Envs:
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(True)
     # Private dev trial: drive the fixed-W4 target verifications of the Flash-Next
-    # packed NVFP4 TP1 layer -- C1 (4 logical rows, launch bucket 4) and C6 (24
-    # logical rows, launch bucket 32 after donor padding) -- with the tested
+    # packed NVFP4 TP1 layer -- C1 through C6 (4, 8, 12, 16, 20, 24 logical rows,
+    # each launched at the bucket the pinned FlashInfer rounds it up to: 4, 8, 16,
+    # 16, 32, 32) -- with the tested
     # combined M16 kernel module ``pennyroyal_m16_both`` (16-row gate/up *and*
     # 16-row down tiles, four-byte scale decoding; on PYTHONPATH) instead of the
     # pinned FlashInfer monolithic launch. Unset/off keeps that launch and its
