@@ -8,8 +8,8 @@ use axum::Router;
 
 use super::anthropic;
 use super::disaggregation::bootstrap as pd_bootstrap;
-use super::{common, log, metrics, native_api, openai};
-use crate::message::config::ServerArgs;
+use super::{auth, common, log, metrics, native_api, openai};
+use crate::message::config::{ApiKey, ServerArgs};
 use crate::tokenizer_manager::from_scheduler::ActivityCounter;
 use crate::tokenizer_manager::tokenizer::TextTokenizer;
 use crate::tokenizer_manager::wiring::Senders;
@@ -53,6 +53,11 @@ pub async fn serve(
     // over when `--enable-metrics` is set (see `lib.rs`). `None` — metrics off, or
     // a standalone boot with no Python to ask — mounts no route at all.
     scrape: Option<metrics::Provider>,
+    // The launch `--api-key`, handed over privately by `RustServer.launch` (it is
+    // not a `ServerArgs` field, so it cannot reach `/server_info`). Unset — the
+    // case for every server started without the flag — and the listener stays
+    // open, as it has always been.
+    api_key: ApiKey,
 ) {
     let chat_formatter = openai::load_chat_support(&server_args);
     let state = Arc::new(AppState {
@@ -63,36 +68,7 @@ pub async fn serve(
         tokenizer,
         response_activity,
     });
-    // Each endpoint module registers its own routes and merges here.
-    let router = Router::new()
-        .merge(common::routes())
-        .merge(native_api::routes())
-        .merge(openai::routes())
-        .merge(anthropic::routes())
-        .merge(metrics::routes(scrape));
-
-    // TODO(auth): no API-key boundary yet. Python gates every route (except
-    // /health*, /metrics*, OPTIONS) via `add_api_key_middleware`; until ported,
-    // a configured `api_key` does NOT protect these routes.
-    //
-    // No body limit, matching the Python server.
-    let mut app = router
-        .layer(axum::extract::DefaultBodyLimit::disable())
-        .with_state(state);
-
-    // Prefill-only KV bootstrap registry. Merged AFTER `with_state` — its
-    // router carries its own Arc<Registry> state, so it cannot merge into the
-    // Router<Arc<AppState>> above — and before `log::apply`, so bootstrap traffic
-    // shows in the access log.
-    if server_args.enable_pd_bootstrap() {
-        let (routes, sweeper) = pd_bootstrap::router_and_sweeper();
-        tokio::spawn(sweeper); // cancelled with the runtime on shutdown
-        app = app.merge(routes);
-        tracing::info!("PD KV bootstrap registry mounted on the api listener");
-    }
-
-    // Apply logging and access log middleware.
-    let app = log::apply(app, &server_args);
+    let app = build_app(state, scrape, api_key);
 
     // The listener was already bound synchronously in `runtime::start` (so a port
     // conflict fails startup); adopt it into the tokio reactor here.
@@ -118,4 +94,47 @@ pub async fn serve(
             tracing::info!("shutdown: stopping accepts, aborting in-flight handlers");
         }
     }
+}
+
+/// Assemble the listener router: every endpoint module merged, the API-key gate
+/// over the whole of it, then access logging outside the gate. Split out of
+/// [`serve`] so a test can drive the router the listener actually serves on
+/// (routing, gate, all of it) without binding a port.
+pub(super) fn build_app(
+    state: Arc<AppState>,
+    scrape: Option<metrics::Provider>,
+    api_key: ApiKey,
+) -> Router {
+    let server_args = state.server_args.clone();
+    // Each endpoint module registers its own routes and merges here.
+    let router = Router::new()
+        .merge(common::routes())
+        .merge(native_api::routes())
+        .merge(openai::routes())
+        .merge(anthropic::routes())
+        .merge(metrics::routes(scrape));
+
+    // No body limit, matching the Python server.
+    let mut app = router
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(state);
+
+    // Prefill-only KV bootstrap registry. Merged AFTER `with_state` — its
+    // router carries its own Arc<Registry> state, so it cannot merge into the
+    // Router<Arc<AppState>> above — and BEFORE the gate below, so bootstrap
+    // traffic is authorized like everything else.
+    if server_args.enable_pd_bootstrap() {
+        let (routes, sweeper) = pd_bootstrap::router_and_sweeper();
+        tokio::spawn(sweeper); // cancelled with the runtime on shutdown
+        app = app.merge(routes);
+        tracing::info!("PD KV bootstrap registry mounted on the api listener");
+    }
+
+    // The API-key boundary, over the FINAL router: one check, on every route
+    // above, before a handler reads a body. Inside the access log below, so a
+    // rejection is logged like any other request.
+    let app = auth::apply(app, api_key);
+
+    // Apply logging and access log middleware.
+    log::apply(app, &server_args)
 }

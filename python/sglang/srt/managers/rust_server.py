@@ -469,6 +469,14 @@ class RustServer:
             cores=server_cores,
             http_addr=http_addr,
             metrics_provider=metrics_provider,
+            # `--api-key` only. A boot argument rather than a `_build_server_args`
+            # field on purpose: that blob is handed to `/server_info` and read
+            # back from Python, so a key in it would be a key on the wire. The
+            # Rust listener mounts no admin-level route, so `admin_api_key`
+            # authorizes nothing here (Python's normal endpoints demand `api_key`
+            # alone too); `--admin-api-key` alone keeps the listener open, as it
+            # does there.
+            api_key=server_args.api_key,
         )
 
         # Multimodal models must have a native Rust pipeline — there is no Python
