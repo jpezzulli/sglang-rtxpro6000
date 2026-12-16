@@ -558,6 +558,14 @@ pub struct Request {
     pub sink: ResponseSink,
     /// Discriminant + variant body (generate vs control).
     pub kind: RequestKind,
+    /// Submission clock, taken at the one place a `Request` is built (see
+    /// `DetokMsg::start` and the request series in `api_server::metrics`). The
+    /// boundary: tokenizing, media encoding, queueing and generating are all
+    /// inside the span, the body parse and the chat-template render are outside
+    /// it — Python's `TokenizerManager` started its own clock at ingress, before
+    /// either, so a rendered chat request's TTFT/E2E read one render shorter here
+    /// than they did there. Ignored when metrics are off.
+    pub start: std::time::Instant,
 }
 
 /// One to_scheduler channel entry, split columnar: the scalar `header` (msgpack, `input_ids`

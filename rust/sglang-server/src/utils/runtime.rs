@@ -129,6 +129,10 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
     // Cloned out before the provider moves into the api runtime, so what the
     // teardown holds is the gate alone — no `PyObject`, no callback.
     let metrics_gate = scrape.as_ref().map(metrics::Provider::gate);
+    // And the same for the request series: the detok shards are the only writers,
+    // so they get the handle directly and no request has to find it through a
+    // global. `None` (metrics off) and no shard keeps a tracker at all.
+    let accountant = scrape.as_ref().and_then(|p| p.accountant()).cloned();
 
     // --- rings (Rust ↔ Python) ---
     let (to_scheduler_tx, to_scheduler_rx): (ToSchedulerTx, ToSchedulerRx) =
@@ -217,6 +221,7 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
                 detokenizer_rxs.next().unwrap(),
                 backend.clone(),
                 abort_tx.clone(),
+                accountant.clone(),
             )
         });
     }

@@ -52,6 +52,8 @@ fn produced(
             rid: "1".into(),
             state: RequestState::Tokenizing,
             sink: ResponseSink::Local(tokio::sync::mpsc::channel(4).0),
+            // Metrics timing anchor (see `Request::start`).
+            start: std::time::Instant::now(),
             kind: RequestKind::Generate(Box::new(GenerateRequest {
                 rid: "1".into(),
                 text: Some(text.into()),

@@ -7,7 +7,8 @@ PyO3 extension and a real socket (CPU only — no scheduler, no GPU):
 
 * a scrape is served, with the body the provider returned and its content type;
 * a second scrape re-renders instead of replaying the first;
-* a scrape Python cannot answer is a generic 500, and the next one works;
+* a scrape Python cannot answer is a generic 500, and the next one works — with
+  python's body intact at the front and the Rust server's request series appended;
 * metrics off (no provider) means the route does not exist;
 * teardown finishes a scrape that is in flight rather than stalling on the GIL or
   letting the render survive into interpreter finalization — on every path: the
@@ -252,7 +253,35 @@ class TestRustServerMetricsRoute(CustomTestCase):
         )
         recovered = requests.get(self._url, timeout=10)
         self.assertEqual(recovered.status_code, 200)
-        self.assertEqual(recovered.content, _EXPOSITION)
+        # The provider's own body, whole and first: the request series the Rust
+        # server accounts for itself are appended to the scheduler's rendering,
+        # never a substitute for it.
+        self.assertTrue(
+            recovered.content.startswith(_EXPOSITION),
+            f"python's rendering did not come through intact: {recovered.content!r}",
+        )
+        # The seven request families, which no scheduler sample can supply.
+        for family in (
+            b"# TYPE sglang:num_requests_total counter",
+            b"# TYPE sglang:prompt_tokens_total counter",
+            b"# TYPE sglang:generation_tokens_total counter",
+            b"# TYPE sglang:cached_tokens_total counter",
+            b"# TYPE sglang:time_to_first_token_seconds histogram",
+            b"# TYPE sglang:inter_token_latency_seconds histogram",
+            b"# TYPE sglang:e2e_request_latency_seconds histogram",
+        ):
+            self.assertIn(
+                family,
+                recovered.content,
+                f"{family.decode()} is missing from the scrape",
+            )
+        self.assertIn(
+            b'sglang:num_requests_total{engine_type="unified",is_streaming="false"'
+            b',model_name="dummy"} 0',
+            recovered.content,
+            "the request series are not labelled as python labels them: "
+            f"{recovered.content!r}",
+        )
 
     def _assert_teardown_drains(self, teardown) -> float:
         """Teardown with one scrape inside the callback, and what it owes us."""
