@@ -1,5 +1,6 @@
 """FP8 QSA cached-prefix extend, adapted from sgl-project/sglang#56491."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -97,3 +98,7 @@ def test_paged_masks_invalid_and_future_positions():
     )
     expected = torch.stack([v[0, 0], k[0, 0], v[2, 0]])[:, None].expand_as(q)
     torch.testing.assert_close(out, expected)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
