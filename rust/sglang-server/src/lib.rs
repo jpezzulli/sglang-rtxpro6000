@@ -198,8 +198,14 @@ impl Server {
         };
         // The provider is built here, where the interpreter is still in hand, so
         // its teardown handle can be handed to `atexit` before anything else owns
-        // the server.
-        let metrics = scrape.map(api_server::metrics::Provider::new);
+        // the server. The same `--enable-metrics` decision that made a renderer
+        // also makes the request series this process has to contribute (see
+        // `api_server::metrics`): no renderer, no accountant, no per-request
+        // tracking anywhere.
+        let metrics = scrape.map(|scrape| {
+            api_server::metrics::Provider::new(scrape)
+                .with_accountant(api_server::metrics::Accountant::new(&cfg.server_args))
+        });
         let metrics_gate = metrics.as_ref().map(api_server::metrics::Provider::gate);
         let rt =
             runtime::start(cfg, metrics).map_err(|e| value_error("runtime start failed", e))?;

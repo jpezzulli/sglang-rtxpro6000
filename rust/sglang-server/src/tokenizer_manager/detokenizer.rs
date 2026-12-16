@@ -22,10 +22,13 @@
 //!   ChunkEvent{finish:Some}  -> step ids -> delta -> final frame
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
 
+use crate::api_server::metrics::{Accountant, Tracker};
 use crate::message::detok::DetokMsg;
 use crate::message::finish_reason::Matched;
-use crate::message::ids::Rid;
+use crate::message::ids::{HEALTH_CHECK_RID_PREFIX, Rid};
 use crate::message::response::{ChunkEvent, ResponseItem, ResponseSink, SinkError};
 use crate::message::types::TokenIds;
 use crate::tokenizer_manager::wiring::AbortSource;
@@ -148,6 +151,12 @@ struct DetokState {
     /// its FSM) was handed to the scheduler when queued; the shard is the sole
     /// owner of the response state, so no lock.
     fsm: RequestState,
+    /// The request's own fold for `/metrics`, `None` when metrics are off (this
+    /// shard was built without an [`Accountant`]) or when the request is a health
+    /// probe. Written only by this shard, per chunk; booked once on a delivered
+    /// final frame and otherwise dropped — an abort, an error or a client that
+    /// stopped reading is not a completed request.
+    metrics: Option<Tracker>,
 }
 
 /// One detokenizer shard: owns a *local* `rid -> DetokState` map (single accessor,
@@ -159,6 +168,9 @@ pub struct DetokenizerWorker {
     /// Unbounded abort lane, used to abort a request the shard had to drop
     /// (client backpressure) so the scheduler stops generating for it.
     abort: flume::Sender<AbortSource>,
+    /// Where completed generations are booked; `None` when `/metrics` is off, and
+    /// then no request keeps a [`Tracker`] at all.
+    accountant: Option<Arc<Accountant>>,
 }
 
 impl DetokenizerWorker {
@@ -167,12 +179,14 @@ impl DetokenizerWorker {
         rx: flume::Receiver<DetokMsg>,
         backend: DetokenizerBackend,
         abort: flume::Sender<AbortSource>,
+        accountant: Option<Arc<Accountant>>,
     ) -> Self {
         Self {
             shard,
             rx,
             backend,
             abort,
+            accountant,
         }
     }
 }
@@ -193,7 +207,10 @@ impl Runnable for DetokenizerWorker {
                     sink,
                     decode_logprob_text,
                     no_stop_trim,
+                    start,
+                    streaming,
                 } => {
+                    let metrics = tracker_for(&rid, self.accountant.as_deref(), start, streaming);
                     table.insert(
                         rid.clone(),
                         DetokState {
@@ -203,13 +220,20 @@ impl Runnable for DetokenizerWorker {
                             decoder: self.backend.new_decoder(),
                             // Registered == handed to the scheduler == Queued.
                             fsm: RequestState::Queued,
+                            metrics,
                         },
                     );
                 }
                 // One decode step's chunks for this shard, batched by from-scheduler.
                 DetokMsg::Chunks(evs) => {
                     for ev in evs {
-                        handle_chunk(&mut table, ev, &self.backend, &self.abort);
+                        handle_chunk(
+                            &mut table,
+                            ev,
+                            &self.backend,
+                            &self.abort,
+                            self.accountant.as_deref(),
+                        );
                     }
                 }
                 DetokMsg::Decode { rid, token_ids } => {
@@ -287,6 +311,7 @@ fn handle_chunk(
     mut ev: ChunkEvent,
     backend: &DetokenizerBackend,
     abort: &flume::Sender<AbortSource>,
+    accountant: Option<&Accountant>,
 ) {
     // Copied once: `ev` is moved into the sink below, but the rid is still
     // needed to look the request up and to remove it.
@@ -305,6 +330,13 @@ fn handle_chunk(
     }
 
     let finished = ev.finish_reason.is_some();
+    // A scheduler-side abort is answered as an error, not a completion, so it is
+    // booked nowhere (see the `abort_status` mapping every handler applies).
+    let aborted = finished
+        && ev
+            .finish_reason
+            .as_ref()
+            .is_some_and(|reason| reason.kind_name() == Some("abort"));
     // Matched-stop trim (Python `trim_matched_stop`): the final chunk's finish
     // reason names the stop it matched — a stop STRING or a stop TOKEN id. By
     // default that stop is removed from the output; `no_stop_trim` keeps it.
@@ -316,6 +348,21 @@ fn handle_chunk(
     let n_tok = ev.token_ids.len() as u64;
     // Stop TOKEN: drop it before decode, so it reaches neither `text` nor `output_ids`.
     trim_stop_token(&mut ev.token_ids, &matched, no_stop_trim);
+
+    // Request-level `/metrics`: every delivered chunk folds into the request's own
+    // tracker, off any lock, and the terminal one books it below — only if that
+    // frame reached the client, and only if the request was not aborted.
+    let mut booked = None;
+    if let Some(tracker) = st.metrics.as_mut() {
+        let at = Instant::now();
+        tracker.observe(
+            at,
+            n_tok,
+            u64::from(ev.prompt_tokens),
+            u64::from(ev.cached_tokens),
+        );
+        booked = Some(at);
+    }
 
     // Fully incremental: decode just this chunk's delta. `token_ids` stays in the
     // event — it's ALSO surfaced as the `/generate` response's `output_ids` (the
@@ -374,6 +421,13 @@ fn handle_chunk(
         } else {
             Event::Disconnect
         });
+        if sent && !aborted {
+            if let (Some(tracker), Some(at), Some(accountant)) =
+                (st.metrics.take(), booked, accountant)
+            {
+                tracker.record(accountant, at);
+            }
+        }
         table.remove(&rid);
     } else {
         // Every intermediate chunk emits its delta frame. A failed send means the
@@ -408,6 +462,32 @@ fn handle_chunk(
             table.remove(&rid);
         }
     }
+}
+
+/// The tracker a newly registered request should fold its chunks into:
+/// nothing when metrics are off (no accountant, so nothing would ever render
+/// it), nothing for one of this server's own health probes (which keeps the
+/// pipeline honest rather than the dashboard), and otherwise one fold per
+/// request.
+fn tracker_for(
+    rid: &Rid,
+    accountant: Option<&Accountant>,
+    start: Instant,
+    streaming: bool,
+) -> Option<Tracker> {
+    accountant
+        .filter(|_| !is_health_probe(rid))
+        .map(|_| Tracker::new(start, streaming))
+}
+
+/// A probe this server minted, and not a client that happened to name its rid
+/// `HEALTH_CHECK…`: the prefix alone cannot tell those apart, because a client rid
+/// always leaves through [`Rid::from_client`] with a uniquifier on it while
+/// [`Rid::new_health_check`] carries none — so the two differ by `client_facing`
+/// coming back equal to the internal id. A client's own request has to stay
+/// counted, and its rid is what the scheduler logs show it sent.
+fn is_health_probe(rid: &Rid) -> bool {
+    rid.as_str().starts_with(HEALTH_CHECK_RID_PREFIX) && rid.as_str() == rid.client_facing()
 }
 
 /// Drop a matched stop TOKEN from the final chunk (Python `trim_matched_stop`,
@@ -457,6 +537,7 @@ mod tests {
                 no_stop_trim: false,
                 decoder: None,
                 fsm: RequestState::Queued,
+                metrics: None,
             },
         );
 
@@ -466,7 +547,7 @@ mod tests {
             token_ids: vec![5],
             ..Default::default() // finish_reason None → non-terminal
         };
-        handle_chunk(&mut table, ev, &DetokenizerBackend::Skip, &tm_tx);
+        handle_chunk(&mut table, ev, &DetokenizerBackend::Skip, &tm_tx, None);
 
         // Request removed (no lingering state to be mistaken for success)...
         assert!(!table.contains_key(&Rid::from("1")));
@@ -526,6 +607,7 @@ mod tests {
                 no_stop_trim: false,
                 decoder: None,
                 fsm: RequestState::Queued,
+                metrics: None,
             },
         );
 
@@ -570,6 +652,7 @@ mod tests {
             no_stop_trim: false,
             decoder: None,
             fsm: RequestState::Queued,
+            metrics: None,
         };
         table.insert(Rid::from("alice"), state(tx_a));
         table.insert(Rid::from("bob"), state(tx_b));
@@ -585,12 +668,14 @@ mod tests {
             chunk("alice", 11),
             &DetokenizerBackend::Skip,
             &tm_tx,
+            None,
         );
         handle_chunk(
             &mut table,
             chunk("bob", 22),
             &DetokenizerBackend::Skip,
             &tm_tx,
+            None,
         );
 
         let ids = |rx: &mut mpsc::Receiver<ResponseItem>| match rx.try_recv() {
@@ -627,6 +712,7 @@ mod tests {
                 no_stop_trim,
                 decoder: None, // skip mode → output_ids passthrough
                 fsm: RequestState::Queued,
+                metrics: None,
             },
         );
         let (tm_tx, _tm_rx) = flume::unbounded::<AbortSource>();
@@ -640,7 +726,7 @@ mod tests {
             ),
             ..Default::default()
         };
-        handle_chunk(&mut table, ev, &DetokenizerBackend::Skip, &tm_tx);
+        handle_chunk(&mut table, ev, &DetokenizerBackend::Skip, &tm_tx, None);
         match rx.try_recv() {
             Ok(ResponseItem::Done(out)) => out,
             other => panic!("expected Done, got {other:?}"),
@@ -683,5 +769,272 @@ mod tests {
         let fr = serde_json::json!({ "type": "length", "length": 3 });
         let out = final_chunk(false, fr, vec![1, 2, 3]);
         assert_eq!(out.token_ids, vec![1, 2, 3]);
+    }
+
+    // ── request-level accounting on the delivery path ────────────────────────
+
+    use crate::message::config::ServerArgs;
+
+    /// The exposition of an accountant for a unified server serving `m`.
+    fn exposition(acc: &Accountant) -> Vec<String> {
+        acc.exposition().lines().map(str::to_string).collect()
+    }
+
+    fn has(lines: &[String], line: &str) -> bool {
+        lines.iter().any(|l| l == line)
+    }
+
+    /// Register one streamed generation exactly as `DetokenizerWorker::run` does,
+    /// and hand back its sink: a receiver dropped here would read as a client that
+    /// went away, and the point of these tests is that the *delivery* worked.
+    fn tracked(
+        table: &mut HashMap<Rid, DetokState>,
+        acc: &Accountant,
+        rid: &str,
+    ) -> mpsc::Receiver<ResponseItem> {
+        let (tx, rx) = mpsc::channel::<ResponseItem>(8);
+        let tracker = tracker_for(&Rid::from(rid.to_string()), Some(acc), Instant::now(), true);
+        assert!(tracker.is_some(), "a plain generation must be tracked");
+        table.insert(
+            Rid::from(rid.to_string()),
+            DetokState {
+                sink: ResponseSink::Local(tx),
+                decode_logprob_text: false,
+                no_stop_trim: false,
+                decoder: None,
+                fsm: RequestState::Queued,
+                metrics: tracker,
+            },
+        );
+        rx
+    }
+
+    fn chunk(
+        rid: &str,
+        ids: Vec<i32>,
+        prompt: u32,
+        cached: u32,
+        finish: Option<serde_json::Value>,
+    ) -> ChunkEvent {
+        ChunkEvent {
+            rid: Rid::from(rid.to_string()),
+            token_ids: ids,
+            prompt_tokens: prompt,
+            cached_tokens: cached,
+            finish_reason: finish
+                .map(|v| serde_json::from_value(v).expect("finish reason must parse")),
+            ..Default::default()
+        }
+    }
+
+    /// The whole request is booked once, on the frame that ends it — not once per
+    /// chunk — and the numbers are the request's own: every raw output delta
+    /// (matched-stop token included), the terminal prompt and cache totals, and
+    /// `is_streaming="true"` from the request's own flag.
+    #[test]
+    fn a_generation_is_booked_once_on_its_delivered_final_frame() {
+        let acc = Accountant::new(&ServerArgs {
+            served_model_name: "m".into(),
+            ..Default::default()
+        });
+        let mut table = HashMap::new();
+        let mut rx = tracked(&mut table, &acc, "1");
+        let (tm_tx, _tm_rx) = flume::unbounded::<AbortSource>();
+        let stop = serde_json::json!({"type": "stop", "matched": 30});
+
+        let steps = [
+            chunk("1", vec![10], 7, 5, None),
+            // A metadata-only frame (no tokens) must not count as an output step.
+            chunk("1", vec![], 7, 5, None),
+            chunk("1", vec![20], 7, 5, None),
+            // Terminal: two real tokens plus the stop token the client never sees.
+            chunk("1", vec![21, 30], 9, 5, Some(stop)),
+        ];
+        for ev in steps {
+            handle_chunk(
+                &mut table,
+                ev,
+                &DetokenizerBackend::Skip,
+                &tm_tx,
+                Some(&acc),
+            );
+        }
+
+        let lines = exposition(&acc);
+        for line in [
+            r#"sglang:num_requests_total{engine_type="unified",is_streaming="true",model_name="m"} 1"#,
+            // 1 + 1 + 2: the matched stop token counts, the empty frame does not.
+            r#"sglang:generation_tokens_total{engine_type="unified",is_streaming="true",model_name="m"} 4"#,
+            // The terminal chunk's totals, taken once rather than summed per frame.
+            r#"sglang:prompt_tokens_total{engine_type="unified",is_streaming="true",model_name="m"} 9"#,
+            r#"sglang:cached_tokens_total{cache_source="total",engine_type="unified",model_name="m"} 5"#,
+            r#"sglang:time_to_first_token_seconds_count{engine_type="unified",is_streaming="true",model_name="m"} 1.0"#,
+            r#"sglang:e2e_request_latency_seconds_count{engine_type="unified",is_streaming="true",model_name="m"} 1.0"#,
+            // The three tokens after the first, spread over the two later deltas.
+            r#"sglang:inter_token_latency_seconds_count{engine_type="unified",model_name="m"} 3.0"#,
+        ] {
+            assert!(has(&lines, line), "missing {line:?} from {lines:#?}");
+        }
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("generation_tokens_histogram")),
+            "the scheduler's own families must stay on the Python side: {lines:#?}"
+        );
+        // The streamed frames, terminal one last: the totals above are a
+        // completion the client actually received, not a shard-side guess.
+        let delivered: Vec<bool> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|item| matches!(item, ResponseItem::Done(_)))
+            .collect();
+        assert_eq!(
+            delivered,
+            [false, false, false, true],
+            "one frame per chunk, the Done last"
+        );
+    }
+
+    /// Nothing that is not a completion may book a request: a final frame the
+    /// client never received (it is not delivered), a scheduler abort (the handler
+    /// answers it as an error), a health probe (server-internal), and a server
+    /// running without metrics at all.
+    #[test]
+    fn only_delivered_non_abort_generations_are_booked() {
+        let acc = Accountant::new(&ServerArgs {
+            served_model_name: "m".into(),
+            ..Default::default()
+        });
+        let (tm_tx, _tm_rx) = flume::unbounded::<AbortSource>();
+        let (gone_tx, gone_rx) = mpsc::channel::<ResponseItem>(1);
+        drop(gone_rx); // the client went away mid-stream
+
+        let mut table = HashMap::new();
+        table.insert(
+            Rid::from("gone"),
+            DetokState {
+                sink: ResponseSink::Local(gone_tx),
+                decode_logprob_text: false,
+                no_stop_trim: false,
+                decoder: None,
+                fsm: RequestState::Queued,
+                metrics: Some(Tracker::new(Instant::now(), false)),
+            },
+        );
+        // Delivered, but aborted by the scheduler.
+        let mut rx = tracked(&mut table, &acc, "aborted");
+        // A late chunk for a rid the shard no longer knows (the duplicate case).
+        let late = chunk("late", vec![1], 1, 0, None);
+
+        handle_chunk(
+            &mut table,
+            chunk(
+                "gone",
+                vec![1],
+                4,
+                0,
+                Some(serde_json::json!({"type": "length", "length": 1})),
+            ),
+            &DetokenizerBackend::Skip,
+            &tm_tx,
+            Some(&acc),
+        );
+        handle_chunk(
+            &mut table,
+            chunk(
+                "aborted",
+                vec![1],
+                4,
+                0,
+                Some(serde_json::json!({"type": "abort"})),
+            ),
+            &DetokenizerBackend::Skip,
+            &tm_tx,
+            Some(&acc),
+        );
+        handle_chunk(
+            &mut table,
+            late,
+            &DetokenizerBackend::Skip,
+            &tm_tx,
+            Some(&acc),
+        );
+
+        assert!(
+            matches!(rx.try_recv(), Ok(ResponseItem::Done(_))),
+            "the frame was delivered: it is the abort that must keep it out of the totals"
+        );
+        let lines = exposition(&acc);
+        assert!(
+            has(
+                &lines,
+                r#"sglang:num_requests_total{engine_type="unified",is_streaming="true",model_name="m"} 0"#
+            ),
+            "an abort or an undelivered frame booked a completion: {lines:#?}"
+        );
+        assert!(
+            has(
+                &lines,
+                r#"sglang:num_requests_total{engine_type="unified",is_streaming="false",model_name="m"} 0"#
+            ),
+            "the unary child (the vanished client) must stay at zero too: {lines:#?}"
+        );
+
+        // A probe of this server's own is never tracked, so it cannot be booked;
+        // and with no accountant (metrics off) nothing is tracked either — no fold,
+        // no allocation, no per-chunk clock.
+        assert!(
+            tracker_for(&Rid::new_health_check(), Some(&acc), Instant::now(), false).is_none(),
+            "a health probe must not be tracked"
+        );
+        assert!(
+            tracker_for(&Rid::from("x".to_string()), None, Instant::now(), true).is_none(),
+            "metrics off must not track"
+        );
+
+        // A client that named its own rid `HEALTH_CHECK…` is a request and not a
+        // probe: `from_client` put a uniquifier on it, and that is what separates
+        // the two. Deliver its final frame and it must be booked.
+        let mine = Rid::from_client("HEALTH_CHECK_mine");
+        assert!(
+            tracker_for(&mine, Some(&acc), Instant::now(), false).is_some(),
+            "a client's own `HEALTH_CHECK…` rid must not be filtered as a probe: {:?}",
+            mine.as_str()
+        );
+        let (tx, mut rx) = mpsc::channel::<ResponseItem>(4);
+        table.insert(
+            mine.clone(),
+            DetokState {
+                sink: ResponseSink::Local(tx),
+                decode_logprob_text: false,
+                no_stop_trim: false,
+                decoder: None,
+                fsm: RequestState::Queued,
+                metrics: tracker_for(&mine, Some(&acc), Instant::now(), false),
+            },
+        );
+        handle_chunk(
+            &mut table,
+            ChunkEvent {
+                rid: mine,
+                token_ids: vec![1],
+                prompt_tokens: 3,
+                finish_reason: serde_json::from_value(serde_json::json!({"type": "stop"}))
+                    .expect("finish reason must parse"),
+                ..Default::default()
+            },
+            &DetokenizerBackend::Skip,
+            &tm_tx,
+            Some(&acc),
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(ResponseItem::Done(_))),
+            "the request that proved the filter must have been delivered"
+        );
+        assert!(
+            has(
+                &exposition(&acc),
+                r#"sglang:num_requests_total{engine_type="unified",is_streaming="false",model_name="m"} 1"#,
+            ),
+            "a client request behind a probe-shaped rid was not counted"
+        );
     }
 }

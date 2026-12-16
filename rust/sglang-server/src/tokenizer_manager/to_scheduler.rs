@@ -361,15 +361,22 @@ impl Intake {
     /// Register the response sink with the owning detok shard (by id) so the response
     /// has a home. Carries the per-request detok flags — `return_text_in_logprobs`
     /// (decode logprob text on this shard) and `no_stop_trim` (keep the matched
-    /// stop in the output) — so the shard needs no back-reference to the request.
+    /// stop in the output) — so the shard needs no back-reference to the request,
+    /// plus the submission clock and the client's own `stream` flag for the
+    /// request series the shard accounts.
+    ///
+    /// `streaming` is read from the request, not from the `stream` the handler
+    /// passed to `submit`: that one only picks the error shape, and
+    /// `/v1/responses`/`/v1/messages always send `false` there.
     /// Returns `false` if the shard is gone.
     fn register_detok(&self, req: &Request) -> bool {
-        let (decode_logprob_text, no_stop_trim) = match &req.kind {
+        let (decode_logprob_text, no_stop_trim, streaming) = match &req.kind {
             RequestKind::Generate(g) => (
                 g.return_text_in_logprobs.unwrap_or(false),
                 g.sampling_params.no_stop_trim,
+                g.stream,
             ),
-            RequestKind::Control(_) | RequestKind::Detokenize { .. } => (false, false),
+            RequestKind::Control(_) | RequestKind::Detokenize { .. } => (false, false, false),
         };
         self.senders
             .detok_for(&req.rid)
@@ -378,6 +385,8 @@ impl Intake {
                 sink: req.sink.clone(),
                 decode_logprob_text,
                 no_stop_trim,
+                start: req.start,
+                streaming,
             })
             .is_ok()
     }
@@ -860,6 +869,8 @@ mod tests {
             rid: id.to_string().into(),
             state: RequestState::Received,
             sink: ResponseSink::Local(tx),
+            // Metrics timing anchor (see `Request::start`).
+            start: std::time::Instant::now(),
             kind: RequestKind::Generate(Box::new(GenerateRequest {
                 rid: id.to_string().into(),
                 input_ids: Some(vec![1, 2, 3]),
@@ -1107,6 +1118,8 @@ mod tests {
             rid: "41".into(),
             state: RequestState::Received,
             sink: ResponseSink::Local(tx),
+            // Metrics timing anchor (see `Request::start`).
+            start: std::time::Instant::now(),
             kind: RequestKind::Detokenize {
                 token_ids: vec![7, 8, 9],
             },
@@ -1145,6 +1158,8 @@ mod tests {
             rid: "43".into(),
             state: RequestState::Received,
             sink: ResponseSink::Local(tx),
+            // Metrics timing anchor (see `Request::start`).
+            start: std::time::Instant::now(),
             kind: RequestKind::Detokenize {
                 token_ids: vec![1, -1],
             },
@@ -1437,6 +1452,8 @@ mod tests {
             rid: rid.to_string().into(),
             state: RequestState::Received,
             sink: ResponseSink::Local(tx),
+            // Metrics timing anchor (see `Request::start`).
+            start: std::time::Instant::now(),
             kind: RequestKind::Generate(Box::new(GenerateRequest {
                 rid: rid.to_string().into(),
                 text: Some("<image> hi".into()),
