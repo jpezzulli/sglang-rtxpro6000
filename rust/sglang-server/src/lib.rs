@@ -24,7 +24,7 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use crate::message::config::{
-    DefaultSamplingParams, DisaggregationMode, MmFamily, MmResample, MmSpec, ModelConfig,
+    ApiKey, DefaultSamplingParams, DisaggregationMode, MmFamily, MmResample, MmSpec, ModelConfig,
     RuntimeConfig, RustServerServerArgs, ServerArgs,
 };
 use crate::utils::{logging, runtime};
@@ -122,6 +122,7 @@ impl Server {
         channel_cap = 8192,
         cores = None,
         metrics_provider = None,
+        api_key = None,
     ))]
     // pyo3 `#[new]` constructor: the wide arg list is the Python-facing boot
     // surface (all optional overrides), not a call-site ergonomics problem.
@@ -139,12 +140,24 @@ impl Server {
         // scheduler's multiprocess samples. Handed to the api server as `/metrics`
         // and never called here, so nothing about a scrape reaches request handling.
         metrics_provider: Option<Py<PyAny>>,
+        // `--api-key` only: the bearer token the listener enforces. A boot-time
+        // argument rather than a `ServerArgs` field on purpose — that pyclass is
+        // readable from Python and is the dump `/server_info` is shaped out of,
+        // so a key there would be a key on the wire (see `api_server::auth`).
+        api_key: Option<String>,
     ) -> PyResult<Self> {
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
         // mistyped field when Python constructed it); only value checks remain.
         server_args
             .validate()
             .map_err(|e| value_error("server_args", e))?;
+        // The key becomes a boot decision, not a runtime surprise: a PD prefill
+        // node's KV bootstrap registry shares this listener and its KV peers carry
+        // no token, so that pair is refused here — before the port is bound.
+        let api_key = ApiKey::new(api_key);
+        server_args
+            .validate_api_key(&api_key)
+            .map_err(|e| value_error("api_key", e))?;
         // The HTTP listen address, tokenizer source/threads/shards all live in
         // `server_args`; resolve them from there so the scheduler doesn't re-pass
         // them. The explicit params stay as optional overrides (per-DP-rank port,
@@ -179,6 +192,7 @@ impl Server {
                 from_scheduler_cap,
                 channel_cap,
                 cores,
+                api_key,
             },
             server_args: std::sync::Arc::new(server_args),
         };

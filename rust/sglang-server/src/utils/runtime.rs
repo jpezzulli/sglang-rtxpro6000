@@ -344,6 +344,9 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
                     response_activity,
                     shutdown_rx,
                     scrape,
+                    // The launch api key, moved out of the config so the value
+                    // exists only inside the request gate from here.
+                    cfg.rust_server_args.api_key,
                 ))
             })
             .expect("spawn api runtime");
