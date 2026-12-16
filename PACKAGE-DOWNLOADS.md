@@ -2,11 +2,11 @@
 
 Package: [`ghcr.io/jpezzulli/sglang-rtxpro6000`](https://github.com/users/jpezzulli/packages/container/package/sglang-rtxpro6000).
 Published: **2026-09-15**. First captured: **2026-09-16T12:21:06Z**.
-Latest capture: **2026-12-16T11:15:59Z**.
+Latest capture: **2026-12-16T11:44:18Z**.
 
 | Metric | Latest reported | Change from previous archived day |
 | --- | ---: | ---: |
-| Package total downloads | 25,716 | +59 |
+| Package total downloads | 25,723 | +66 |
 | Version `build-b976bb329cfc1376b7d4589d55871f586d460ad4`, `v2.5.0` | 1,346 | +0 |
 | Version `build-2d6689abdac6f200091e9aa1ae65e95b86d9dd82`, `v2.5.1` | 1,150 | +0 |
 | Version `build-5cd0818abf27cc524ee15b1fedb23070855d9ea6`, `v2.5.2` | 1,437 | +0 |
@@ -24,7 +24,7 @@ Latest capture: **2026-12-16T11:15:59Z**.
 | Version `build-c0f6a5372032031002629274efd8f3b7d452df0b`, `v3.1.7` | 474 | +0 |
 | Version `build-f51946489275906880cb8dde2ba3587073f18f24`, `v3.2.0` | 236 | +0 |
 | Version `build-b98b459f0a9ce3170a9b42714ffb8bf33e8d1673`, `v3.2.1` | 102 | +0 |
-| Version `build-cache`, `build-d8828e6a9a9ad78e21589b83fc2febf32da856cd`, `v3.2.2` | 185 | +8 |
+| Version `build-cache`, `build-d8828e6a9a9ad78e21589b83fc2febf32da856cd`, `v3.2.2` | 188 | +11 |
 | Version `flashinfer-sm120-cache` | 1 | +1 |
 
 These are GitHub package download counters, not unique users, successful installations, or repository clones. Container clients may fetch an index, platform manifests, and layers; builds and tests can also contribute downloads.
@@ -124,6 +124,6 @@ These are GitHub package download counters, not unique users, successful install
 | 2026-12-13 | 2026-12-13T13:27:31Z | 25,237 | +196 |
 | 2026-12-14 | 2026-12-14T14:03:29Z | 25,432 | +195 |
 | 2026-12-15 | 2026-12-15T19:31:19Z | 25,657 | +225 |
-| 2026-12-16 | 2026-12-16T11:15:59Z | 25,716 | +59 |
+| 2026-12-16 | 2026-12-16T11:44:18Z | 25,723 | +66 |
 
 GitHub exposes these counters on the public package pages. Its documented Packages REST responses provide package/version metadata but do not include download counters, so this collector validates and archives the public HTML representation. A markup change fails the package step loudly; the preceding repository-traffic step remains safely committed.
