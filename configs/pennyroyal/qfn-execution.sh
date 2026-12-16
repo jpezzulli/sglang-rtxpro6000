@@ -4,7 +4,9 @@
 # tensor-parallel-dependent choices the maintained launchers must make so a
 # distinct install on the supported platform reproduces them without a
 # host-specific wrapper, and so a topology with no measurement of its own keeps a
-# supported fallback rather than a default taken from a narrower launch.
+# supported fallback rather than a default taken from a narrower launch. One
+# further choice, topology-independent, is exported when the file is read: see the
+# bottom of this file.
 #
 # Wide W8A16/HC/FP8-head and grouped-QSA verify paths (levers J, E', I, A0): the
 # runtime reads each at dispatch, before it imports the kernels and before any
@@ -142,3 +144,22 @@ pennyroyal_frspec_mem_fraction() {
   fi
   export PENNY_MEM_FRACTION_STATIC="$profile_fraction"
 }
+
+# The serving path these recipes require, exported when this file is read rather
+# than by a caller: it is sourced only by the four maintained Flash-Next NEXTN
+# launch paths, so the native recipes, the image's own profiles and a mounted or
+# generated startup file all take the Rust server, the Rust tree core and the
+# rendered-token reuse from one place. Assigned, never defaulted -- an ambient
+# value would be the fallback to the old HTTP server or the Python tree that these
+# launches do not offer -- and no image is asked what it carries, so an image
+# pinned before these lines keeps its own helper and its own launch. 'never' keeps
+# a missing extension a startup failure rather than a Cargo question. The last line
+# is the one name that could still outrank this choice: an inherited
+# SGLANG_EXPERIMENTAL_CPP_RADIX_TREE=1 is read before the unified tree is consulted
+# at all, and the C++ tree raises on the host cache every one of these launches
+# asks for, so it is pinned off rather than trusted to arrive unset.
+export SGLANG_RUST_SERVER=1
+export SGLANG_RUST_BUILD_MODE=never
+export SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=rust
+export SGLANG_PENNY_RUST_TOKEN_REUSE=1
+export SGLANG_EXPERIMENTAL_CPP_RADIX_TREE=0
