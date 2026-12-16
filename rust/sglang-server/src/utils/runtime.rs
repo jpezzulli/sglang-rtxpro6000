@@ -179,10 +179,19 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
         skip_tokenizer_init,
     )?;
     // The `TextTokenizer` view of it, shared by the tokenizer pool and the MM
-    // worker path (which encodes the placeholder-expanded prompt itself).
-    let text_tokenizer: Option<Arc<dyn tokenizer::TextTokenizer>> = dyn_tokenizer
-        .as_ref()
-        .map(|t| Arc::new(tokenizer::DynamoTokenizer::new(t.clone())) as _);
+    // worker path (which encodes the placeholder-expanded prompt itself). The
+    // pool additionally gets the opt-in rendered-prompt token reuse (see
+    // `tokenizer::prefix_cache`); one backend — one token budget — per server.
+    let text_tokenizer: Option<Arc<dyn tokenizer::TextTokenizer>> =
+        dyn_tokenizer.as_ref().map(|t| {
+            tokenizer::prefix_cache::text_backend(
+                t,
+                // The same source `load_tokenizer` used; empty is skip-only.
+                (!cfg.server_args.tokenizer_path.is_empty())
+                    .then_some(&*cfg.server_args.tokenizer_path),
+                cfg.server_args.revision.as_deref(),
+            )
+        });
 
     // Shared: MM workers park, the Python drain pops.
     let mm_sidecar: crate::multi_modality::sidecar::Sidecar = Default::default();
