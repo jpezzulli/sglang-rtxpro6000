@@ -8,7 +8,7 @@ use axum::Router;
 
 use super::anthropic;
 use super::disaggregation::bootstrap as pd_bootstrap;
-use super::{common, log, native_api, openai};
+use super::{common, log, metrics, native_api, openai};
 use crate::message::config::ServerArgs;
 use crate::tokenizer_manager::from_scheduler::ActivityCounter;
 use crate::tokenizer_manager::tokenizer::TextTokenizer;
@@ -49,6 +49,10 @@ pub async fn serve(
     // which point `serve` stops accepting and its in-flight handlers are
     // aborted with the api runtime.
     shutdown: flume::Receiver<()>,
+    // The `/metrics` renderer, built from the Python callable the scheduler hands
+    // over when `--enable-metrics` is set (see `lib.rs`). `None` — metrics off, or
+    // a standalone boot with no Python to ask — mounts no route at all.
+    scrape: Option<metrics::Provider>,
 ) {
     let chat_formatter = openai::load_chat_support(&server_args);
     let state = Arc::new(AppState {
@@ -64,7 +68,8 @@ pub async fn serve(
         .merge(common::routes())
         .merge(native_api::routes())
         .merge(openai::routes())
-        .merge(anthropic::routes());
+        .merge(anthropic::routes())
+        .merge(metrics::routes(scrape));
 
     // TODO(auth): no API-key boundary yet. Python gates every route (except
     // /health*, /metrics*, OPTIONS) via `add_api_key_middleware`; until ported,

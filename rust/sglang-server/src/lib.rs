@@ -77,9 +77,35 @@ struct RequestBatch {
 
 /// Handle owned by the Python scheduler process. Construct once via
 /// [`Server::start`], then poll it from the scheduler event loop.
+///
 #[pyclass]
 struct Server {
     rt: runtime::Runtime,
+}
+
+impl Server {
+    /// Stop the runtime and drain any scrape inside the interpreter, handing the
+    /// GIL back for the whole wait: the gate's drain is exactly the render that
+    /// needs the lock, and waiting for it while holding that lock is a cycle — the
+    /// join timeout no longer bounds it, because a drain must not let a render
+    /// escape into interpreter finalization.
+    fn stop(&self, py: Python<'_>) {
+        py.detach(|| self.rt.request_shutdown());
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // The teardown the scheduler actually takes: the pyclass is released by a
+        // thread state that already holds the GIL, so the same `stop` runs here —
+        // this is the only place the drain can happen before the Rust fields drop.
+        // On an interpreter that is already finalizing (no `atexit` hook ran) the
+        // token is unavailable and the plain join is enough: the renders refuse a
+        // finalizing interpreter themselves, so the gate drains on its own.
+        if Python::try_attach(|py| self.stop(py)).is_none() {
+            self.rt.request_shutdown();
+        }
+    }
 }
 
 #[pymethods]
@@ -95,17 +121,24 @@ impl Server {
         from_scheduler_cap = 8192,
         channel_cap = 8192,
         cores = None,
+        metrics_provider = None,
     ))]
     // pyo3 `#[new]` constructor: the wide arg list is the Python-facing boot
     // surface (all optional overrides), not a call-site ergonomics problem.
     #[allow(clippy::too_many_arguments)]
     fn start(
+        py: Python<'_>,
         server_args: ServerArgs,
         http_addr: Option<String>,
         to_scheduler_cap: usize,
         from_scheduler_cap: usize,
         channel_cap: usize,
         cores: Option<Vec<usize>>,
+        // `--enable-metrics` only: a no-argument callable returning
+        // `(exposition_bytes, content_type)`, i.e. Python's own rendering of the
+        // scheduler's multiprocess samples. Handed to the api server as `/metrics`
+        // and never called here, so nothing about a scrape reaches request handling.
+        metrics_provider: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
         // mistyped field when Python constructed it); only value checks remain.
@@ -121,6 +154,23 @@ impl Server {
             .parse()
             .map_err(|e| value_error("bad http_addr", e))?;
 
+        // The `/metrics` renderer, wrapped where the interpreter is in hand.
+        // This is the one place the api server enters Python, and the one place a
+        // Python failure of the scrape becomes a log line: `try_attach` rather than
+        // `attach` so a scrape racing interpreter shutdown fails its own request
+        // instead of panicking on a GIL that is already going away.
+        let scrape = metrics_provider.map(|render| {
+            move || {
+                Python::try_attach(|py| {
+                    render
+                        .call0(py)
+                        .and_then(|scraped| scraped.extract(py).map_err(Into::into))
+                        .map_err(|e| format!("metrics renderer failed: {e}"))
+                })
+                .unwrap_or_else(|| Err("no python interpreter to scrape".to_string()))
+            }
+        });
+
         let cfg = RuntimeConfig {
             rust_server_args: RustServerServerArgs {
                 http_addr,
@@ -132,8 +182,27 @@ impl Server {
             },
             server_args: std::sync::Arc::new(server_args),
         };
-        let rt = runtime::start(cfg).map_err(|e| value_error("runtime start failed", e))?;
-        Ok(Server { rt })
+        // The provider is built here, where the interpreter is still in hand, so
+        // its teardown handle can be handed to `atexit` before anything else owns
+        // the server.
+        let metrics = scrape.map(api_server::metrics::Provider::new);
+        let metrics_gate = metrics.as_ref().map(api_server::metrics::Provider::gate);
+        let rt = runtime::start(cfg, metrics)
+            .map_err(|e| value_error("runtime start failed", e))?;
+        if let Some(gate) = metrics_gate.as_ref() {
+            // Pre-finalization cleanup, for the server nobody closes: `atexit`
+            // runs in a normal frame, where the GIL can be handed back and the
+            // drain can therefore finish a scrape that is already in the
+            // interpreter — a `Drop` during finalization can only wait for it with
+            // the lock held, which is the hang. What the hook holds is the close
+            // handle, never the server, so registering it cannot keep a listener
+            // open past the owner's own teardown, and `close` is idempotent, so
+            // the hook, `close` and the drop can all happen.
+            let handle = Py::new(py, api_server::metrics::CloseHandle(gate.clone()))?;
+            py.import("atexit")?
+                .call_method1("register", (handle.bind(py).getattr("close")?,))?;
+        }
+        Ok(Self { rt })
     }
 
     /// Non-blocking drain of the to_scheduler channel, returned **columnar** as an
@@ -250,9 +319,16 @@ impl Server {
         })
     }
 
-    /// Signal all threads to stop (best effort).
-    fn shutdown(&self) {
-        self.rt.request_shutdown();
+    /// Signal all threads to stop (best effort). Idempotent, and safe to call
+    /// from a teardown hook: a second call finds nothing left to do.
+    ///
+    /// The join runs with the GIL released, and the `/metrics` gate is closed
+    /// ahead of it: an in-flight scrape waits on that same GIL on the blocking
+    /// pool and the api runtime cannot drop until it returns, so holding the lock
+    /// here would stall teardown for the whole join timeout — and abandoning the
+    /// wait instead would let the render survive into interpreter finalization.
+    fn shutdown(&self, py: Python<'_>) {
+        self.stop(py);
     }
 }
 

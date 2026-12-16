@@ -27,7 +27,8 @@ use crate::tokenizer_manager::channel::{
 use crate::tokenizer_manager::wiring::{Senders, TmEvent};
 use crate::utils::sock::bind_tcp_listener;
 use crate::{
-    api_server, tokenizer_manager, tokenizer_manager::detokenizer, tokenizer_manager::tokenizer,
+    api_server, api_server::metrics, tokenizer_manager, tokenizer_manager::detokenizer,
+    tokenizer_manager::tokenizer,
 };
 
 /// A pipeline stage that owns its channel handles + config and runs a blocking
@@ -53,6 +54,12 @@ pub struct Runtime {
     /// MM results parked between a worker's `MmEncoded` and the scheduler drain
     /// (`Server.take_mm`).
     pub mm_sidecar: crate::multi_modality::sidecar::Sidecar,
+    /// The `/metrics` teardown gate, `None` on a server started without
+    /// `--enable-metrics` (nothing can then enter Python from the api server).
+    /// Held here so stopping the server closes it ahead of joining the threads;
+    /// only the gate is kept, not the provider, so no `PyObject` is reachable
+    /// from a teardown that has to hand the GIL back.
+    metrics_gate: Option<Arc<metrics::Gate>>,
     /// Worker join handles, joined by `request_shutdown` / `Drop`.
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// The single shutdown sender.
@@ -84,7 +91,15 @@ impl Runtime {
     }
 
     /// Stop the runtime and join every worker thread (with a bounded wait).
+    ///
+    /// The gate goes first: it stops new scrapes and waits out the one already
+    /// inside the interpreter, so no render is left in Python — or in front of the
+    /// api runtime's blocking pool — once this returns. Callers holding the GIL
+    /// must release it for the duration (`Server::shutdown`, the `Server` `Drop`).
     pub fn request_shutdown(&self) {
+        if let Some(gate) = &self.metrics_gate {
+            gate.close();
+        }
         drop(self.shutdown_tx.lock().unwrap().take());
         // Idempotent: a `Drop` after an explicit shutdown finds nothing to join.
         let handles = std::mem::take(&mut *self.threads.lock().unwrap());
@@ -104,10 +119,16 @@ impl Drop for Runtime {
 
 /// Boot the whole frontend. Returns once threads are spawned (non-blocking).
 /// `Err` on a startup misconfiguration (e.g. no tokenizer for a non-skip server).
-pub fn start(cfg: RuntimeConfig) -> Result<Runtime, String> {
+///
+/// `scrape` is the `/metrics` renderer (see `api_server::metrics`) for the api
+/// server to mount; `None` leaves the route off entirely.
+pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Runtime, String> {
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
     let mut threads = Vec::new();
     let plan = plan_cores(&cfg);
+    // Cloned out before the provider moves into the api runtime, so what the
+    // teardown holds is the gate alone — no `PyObject`, no callback.
+    let metrics_gate = scrape.as_ref().map(metrics::Provider::gate);
 
     // --- rings (Rust ↔ Python) ---
     let (to_scheduler_tx, to_scheduler_rx): (ToSchedulerTx, ToSchedulerRx) =
@@ -312,6 +333,7 @@ pub fn start(cfg: RuntimeConfig) -> Result<Runtime, String> {
                     // Response heartbeat watched by `/health_generate`.
                     response_activity,
                     shutdown_rx,
+                    scrape,
                 ))
             })
             .expect("spawn api runtime");
@@ -325,6 +347,7 @@ pub fn start(cfg: RuntimeConfig) -> Result<Runtime, String> {
         from_mm_worker_tx: tok_manager_tx,
         tokenizer: text_tokenizer,
         mm_sidecar,
+        metrics_gate,
         threads: Mutex::new(threads),
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
     })
@@ -365,7 +388,7 @@ mod tests {
             server_args: Arc::new(server_args),
         };
         // Bind is synchronous in `start`, so the port is already accepting.
-        let rt = start(cfg).expect("start runtime");
+        let rt = start(cfg, None).expect("start runtime");
         assert!(
             std::net::TcpStream::connect(addr).is_ok(),
             "server not listening on {addr} after start returned",
@@ -400,7 +423,7 @@ mod tests {
             },
             server_args: Arc::new(server_args),
         };
-        let rt = start(cfg).expect("start runtime");
+        let rt = start(cfg, None).expect("start runtime");
 
         // Fire a request that will block (already-tokenized → valid → pushed to the
         // ring, then the handler awaits decode frames that never arrive).
@@ -445,7 +468,7 @@ mod tests {
             },
             server_args: Arc::new(server_args),
         };
-        let rt = start(cfg).expect("start runtime");
+        let rt = start(cfg, None).expect("start runtime");
 
         // ~3MB of input_ids plus a `text`, which is mutually exclusive with them:
         // the body parses in full and is then rejected by `into_requests` with a
@@ -506,10 +529,145 @@ mod tests {
             },
             server_args: Arc::new(server_args),
         };
-        let err = match start(cfg) {
+        let err = match start(cfg, None) {
             Ok(_) => panic!("bind conflict must fail startup, got Ok"),
             Err(e) => e,
         };
         assert!(err.contains("bind"), "error should mention bind: {err}");
+    }
+
+    /// Regression: `GET /metrics` on the served listener. The Rust frontend owns
+    /// the port the Python api-server used to serve Prometheus on, so the scrape
+    /// has to answer here — with the provider `RustServer.launch` hands over when
+    /// `--enable-metrics` is set — and stay a 404 when metrics are off. Through
+    /// `serve`, so it is the assembled router under test, not just the module's.
+    #[test]
+    fn metrics_route_follows_the_scrape_provider() {
+        use std::io::{Read, Write};
+
+        let scrape = |addr: std::net::SocketAddr| {
+            let mut conn = std::net::TcpStream::connect(addr).expect("connect");
+            conn.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            conn.flush().unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).unwrap();
+            response
+        };
+        let boot = |scrape_provider: Option<metrics::Provider>| {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = probe.local_addr().unwrap();
+            drop(probe);
+            let cfg = RuntimeConfig {
+                rust_server_args: RustServerServerArgs {
+                    http_addr: addr,
+                    http_api_worker_num: 1,
+                    ..Default::default()
+                },
+                server_args: Arc::new(test_server_args()),
+            };
+            let rt = start(cfg, scrape_provider).expect("start runtime");
+            let response = scrape(addr);
+            rt.request_shutdown();
+            response
+        };
+
+        let off = boot(None);
+        assert!(
+            off.starts_with("HTTP/1.1 404"),
+            "metrics off must leave the route unmounted: {off}"
+        );
+
+        let on = boot(Some(metrics::Provider::new(|| {
+            Ok((
+                b"# help\nsglang_prometheus_scraped 1\n".to_vec(),
+                "text/plain; version=0.0.4; charset=utf-8".to_string(),
+            ))
+        })));
+        assert!(
+            on.starts_with("HTTP/1.1 200")
+                && on.contains("content-type: text/plain; version=0.0.4")
+                && on.contains("sglang_prometheus_scraped 1"),
+            "the scrape was not served: {on}"
+        );
+    }
+
+    /// Regression: releasing the server must hand the port back before it returns.
+    /// Releasing it is the ordinary teardown — nothing in the scheduler calls
+    /// `Server.shutdown` — and the next launch binds that same port, so a listener
+    /// still open behind the drop is an `EADDRINUSE` at the next startup. Checked
+    /// idle, with metrics off, and with a scrape still rendering: the worker join
+    /// is still synchronous and bounded, and the render is drained rather than
+    /// abandoned, so it is finished by the time the drop returns.
+    #[test]
+    fn dropping_the_runtime_frees_the_port_at_once() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let addr = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap()
+        };
+        let boot = |scrape_provider: Option<metrics::Provider>| {
+            let cfg = RuntimeConfig {
+                rust_server_args: RustServerServerArgs {
+                    http_addr: addr,
+                    http_api_worker_num: 1,
+                    ..Default::default()
+                },
+                server_args: Arc::new(test_server_args()),
+            };
+            start(cfg, scrape_provider).expect("start runtime")
+        };
+        let rebind = |who: &str| {
+            std::net::TcpListener::bind(addr)
+                .unwrap_or_else(|e| panic!("{who}: {addr} not reusable: {e}"));
+        };
+
+        drop(boot(None));
+        rebind("a server with metrics off");
+
+        let (entered_tx, entered_rx) = flume::unbounded::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let rt = boot(Some(metrics::Provider::new({
+            let finished = finished.clone();
+            move || {
+                entered_tx.send(()).ok();
+                // Finite, and it ends on its own — as `generate_latest` does when
+                // the interpreter hands the lock back.
+                std::thread::sleep(Duration::from_millis(250));
+                finished.store(true, Ordering::SeqCst);
+                Ok((Vec::new(), "text/plain".to_string()))
+            }
+        })));
+        let client = std::thread::spawn(move || {
+            let mut conn = std::net::TcpStream::connect(addr).expect("connect");
+            conn.write_all(
+                b"GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            conn.flush().unwrap();
+            // The handler is aborted with the shutdown, so the answer may not come
+            // back: only the drain, the timing and the port below are under test.
+            let mut response = String::new();
+            let _ = conn.read_to_string(&mut response);
+        });
+        entered_rx.recv().expect("the scrape never reached the provider");
+
+        let started = Instant::now();
+        drop(rt);
+        let elapsed = started.elapsed();
+
+        rebind("a server dropped with a scrape in flight");
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "the drop returned with a render still inside the interpreter"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the drop waited {elapsed:?} on the in-flight scrape (the join timeout?)"
+        );
+        client.join().unwrap();
     }
 }
