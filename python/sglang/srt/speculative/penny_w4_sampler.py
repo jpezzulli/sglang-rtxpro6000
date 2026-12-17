@@ -38,6 +38,8 @@ from typing import Any, Optional
 
 import torch
 
+from sglang.srt.utils.async_probe import maybe_detect_nan
+
 logger = logging.getLogger(__name__)
 
 ENV_DIR = "SGLANG_PENNY_W4_SAMPLER_DIR"
@@ -139,9 +141,13 @@ class PennyW4Sampler:
         threshold_single: float,
         threshold_acc: float,
         deterministic: bool = True,
-        stream: Optional[int] = None,
     ) -> None:
-        """Launch pr_air then pr_chain, both on ``stream``; raise on any failure.
+        """Launch pr_air then pr_chain, both on the caller's current stream; raise on any failure.
+
+        The repeat/scratch allocations above, both kernels and the NaN probe
+        below are all enqueued on that one stream, so their order is the code
+        order; an explicit stream could launch ahead of them and reorder the
+        pair.
 
         ``target_probs`` is the (bs, W, V) FP32 top-k renormalized distribution
         ``top_p_renorm_prob`` would otherwise consume, and ``top_ps`` the batch's
@@ -176,8 +182,7 @@ class PennyW4Sampler:
             (rows, MASK_GROUPS), dtype=torch.uint32, device=self._device
         )
 
-        if stream is None:
-            stream = torch.cuda.current_stream(self._index).cuda_stream
+        stream = torch.cuda.current_stream(self._index).cuda_stream
         if rows not in self._blocks:
             blocks = self._air_blocks(rows)
             if blocks <= 0:  # negative: a failed device or occupancy query
@@ -221,6 +226,8 @@ class PennyW4Sampler:
         if rc != 0:  # cudaError_t of the AIR launch sequence
             raise RuntimeError(f"PENNY_W4_SAMPLER: pr_air -> {rc}")
 
+        maybe_detect_nan(out, "v2 verify: target_probs after top_p_renorm")
+
         rc = self._chain(
             predicts.data_ptr(),
             accept_index.data_ptr(),
@@ -243,16 +250,11 @@ class PennyW4Sampler:
 
         if bs not in _logged_batches:
             _logged_batches.add(bs)
-            # Pointers, not probabilities: both kernels are in flight on this
-            # stream and a value readback here would sync the verify step.
             logger.info(
-                "PENNY_W4_SAMPLER batch=%d rows=%d blocks=%d pr_air+pr_chain "
-                "top_p=%s draw=%s",
+                "PENNY_W4_SAMPLER batch=%d rows=%d blocks=%d pr_air+pr_chain",
                 bs,
                 rows,
                 blocks,
-                hex(top_p.data_ptr()),
-                hex(predicts.data_ptr()),
             )
         # Drop the scratch while the caller's borrow scope is still open.
         del out, workspace, masks, pages, top_p
