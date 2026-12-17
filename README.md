@@ -1,7 +1,7 @@
 # GitHub traffic archive
 
 Repository: `jpezzulli/sglang-rtxpro6000`. Launch: **2026-08-24**.
-Collected: **2026-12-16T11:44:13Z**. Coverage through **2026-12-15** (UTC).
+Collected: **2026-12-17T05:51:16Z**. Coverage through **2026-12-15** (UTC).
 
 Counts are exact sums of GitHub-reported daily counts for the covered dates; the newest dates may be partial and GitHub can revise the overlapping window.
 
@@ -15,13 +15,13 @@ Counts are exact sums of GitHub-reported daily counts for the covered dates; the
 | Current rolling-window clones | 15,130 |
 | Current rolling-window unique cloners | 869 |
 | clones: `sum_of_daily_uniques` | 7,193 |
-| Current stars | 219 |
+| Current stars | 220 |
 | Current forks | 30 |
 
 **No exact lifetime unique-person count is available.** Daily unique values and rolling-window unique values are GitHub metrics. Summing daily uniques does not deduplicate people across days or windows.
 
 Missing dates through latest exposed date: none.
-Not yet exposed: 2026-12-16.
+Not yet exposed: 2026-12-16, 2026-12-17.
 
 ## Daily history
 
@@ -172,7 +172,7 @@ Not yet exposed: 2026-12-16.
 | /jpezzulli/sglang-rtxpro6000/discussions | 44 | 13 |
 | /jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.0 | 36 | 29 |
 
-[Latest full snapshot](snapshots/2026-12-16/2026-12-16T114413Z-49788736180-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
+[Latest full snapshot](snapshots/2026-12-17/2026-12-17T055116Z-49987009605-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
 
 Snapshots retain the aggregate totals, daily arrays, referrers and popular paths as reported together in each collection. They overlap and must not be added together.
 
