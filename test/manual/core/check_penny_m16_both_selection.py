@@ -1,27 +1,30 @@
 """CPU-only checks for the private combined-M16 trial selection.
 
 The trial (``SGLANG_PENNY_M16_BOTH``) lets one Flash-Next packed-NVFP4 TP1 layer run
-its six fixed-W4 target verifications -- C1 through C6 (4, 8, 12, 16, 20, 24 logical
-rows), each launched at the bucket the pinned FlashInfer rounds it up to (4, 8, 16,
-16, 32, 32) -- on a tested build of the same kernel whose GEMM1 is a 16-row gate/up
-tile *and* whose GEMM2 is a 16-row down tile reading four-byte block scales. What is
-held here is the selection and the routing, nothing else:
+its eight fixed-W4 target verifications -- C1 through C8 (4, 8, 12, 16, 20, 24, 28,
+32 logical rows), each launched at the bucket the pinned FlashInfer rounds it up to
+(4, 8, 16, 16, 32, 32, 32, 32) -- on a tested build of the same kernel whose
+projections run narrower than the pinned one's 32-row tiles, at whichever tiles that
+module itself picks. What is held here is the selection and the routing, nothing
+else:
 
 * which dispatch of a qualified layer reaches the tested kernel and which reaches the
-  pinned one: all six eligible (logical, launch) pairs, including the two that share
-  a physical launch bucket (12/16 at 16, 20/24 at 32), an eligible logical count
-  that arrived at some other launch shape (row/bucket mismatch), a wrong logical
-  count, a prefill or draft step and an idle DP rank's fabricated verify (no forward
-  flag), a partially packed launch (``csf=24``), a container that carries no verified
-  mask and a compile trace;
+  pinned one: all eight eligible (logical, launch) pairs, including the ones that
+  share a physical launch bucket (12/16 at 16, 20/24/28/32 at 32), an eligible
+  logical count that arrived at some other launch shape (row/bucket mismatch), a
+  wrong logical count (C7 or C8 mis-padded, or a wider verify past 32 rows), a
+  prefill or draft step and an idle DP rank's fabricated verify (no forward flag), a
+  partially packed launch (``csf=24``), a container that carries no verified mask and
+  a compile trace;
 * that the branch hands the donor's positional order and packed-scale keywords over
   unchanged, since the runner's own binding, proof and workspace lifetime are reused;
 * that only the qualified layer gets a branch at all, that the trial module is
   resolved only once a layer qualifies and only on the switch-on path, and that a
   qualified layer missing it says so;
 * that the selection is reported once per logical shape and launch kind from host
-  state only, and that the forward-scoped flag restores on the exception path so no
-  mode state leaks after the forward.
+  state only, in wording that names no tile (the tested module reports its own) and
+  never after a launch that raised, and that the forward-scoped flag restores on the
+  exception path so no mode state leaks after the forward.
 
 ``build()`` needs a real FlashInfer and the model file needs the whole runtime, so
 those two are checked at the source: the guarded install in ``build``, no module-level
@@ -79,6 +82,11 @@ class _Logger:
 #: The donor's positional order after ``hidden_states``.
 TAIL = tuple([_Rows(4), _Rows(4)] + ["w1", "s1", "g1", "w2", "s2", "g2", "a1", "a2",
                                      "out", "workspace"])
+
+
+#: What the outer line may not claim: the tile widths are the tested module's own
+#: report, and the switch name before the colon is not one of them.
+TACTIC_WORDS = ("M8", "M16", "M32", "gate", "down", "four-byte")
 
 
 def _load(name, path):
@@ -204,7 +212,9 @@ class _Trial:
 
 
 def check_both_eligible_pairs_take_the_tested_kernel_once_and_unchanged(trial):
-    for logical, launch_rows in {4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32}.items():
+    for logical, launch_rows in {
+        4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32, 28: 32, 32: 32
+    }.items():
         runner, records = trial.layer()
         assert trial.verify(runner, logical) == "kernel", logical
         assert len(records) == 1
@@ -218,7 +228,7 @@ def check_both_eligible_pairs_take_the_tested_kernel_once_and_unchanged(trial):
 def check_other_dispatches_keep_the_pinned_kernel(trial):
     for label, case in {
         # The launch landed on a qualified bucket but the forward was not one of the
-        # six verifications: a 3- or 22-row verify the donor padded to 4 or 32, a
+        # eight verifications: a 3- or 22-row verify the donor padded to 4 or 32, a
         # prefill (including one whose tail hits 4, 16 or 32), a draft step, or an
         # idle DP rank's fabricated verify. The flag is what the model sets for a
         # real verification of the qualified width, so these reach the incumbent.
@@ -226,15 +236,21 @@ def check_other_dispatches_keep_the_pinned_kernel(trial):
         "padded-22-to-32": {"rows": 32, "flag": False},
         # Row/bucket mismatch: the logical count qualified but the launch arrived at
         # some other shape, so this is not the pair the kernel was tested at -- and
-        # the pairs sharing a bucket (12/16 at 16, 20/24 at 32) hold each other's
-        # shape out too.
+        # the pairs sharing a bucket (12/16 at 16, 20/24/28/32 at 32) hold each
+        # other's shape out too.
         "logical-24-at-bucket-24": {"rows": 24, "flag": 24},
         "logical-24-at-bucket-4": {"rows": 4, "flag": 24},
         "logical-4-at-bucket-32": {"rows": 32, "flag": 4},
         "logical-12-at-bucket-12": {"rows": 12, "flag": 12},
         "logical-16-at-bucket-8": {"rows": 8, "flag": 16},
         "logical-20-at-bucket-16": {"rows": 16, "flag": 20},
-        # A width no qualified pair names, even at a launch shape one of them uses.
+        "logical-28-at-bucket-28": {"rows": 28, "flag": 28},
+        "logical-32-at-bucket-16": {"rows": 16, "flag": 32},
+        # A width no qualified pair names, even at a launch shape one of them uses:
+        # the 29-row verify padded up to C8's bucket, or a verify wider than the
+        # fixed W4 target's 32 rows.
+        "logical-29-at-bucket-32": {"rows": 32, "flag": 29},
+        "logical-36-at-bucket-32": {"rows": 32, "flag": 36},
         "logical-22-at-bucket-32": {"rows": 32, "flag": 22},
         "logical-True": {"rows": 4, "flag": True},
         # Only the fully packed, verified container is the qualified launch: 24 stages
@@ -290,10 +306,10 @@ def check_qualified_layer_without_the_module_fails_clearly(trial):
         for alias in node.names
     }
     assert TRIAL_MODULE not in imported, "the trial module is imported at module level"
-    # The six qualified pairs, and nothing else: C1 and C2 one-to-one, C3 and C4 at
-    # 16, C5 and C6 only at 32.
+    # The eight qualified pairs, and nothing else: C1 and C2 one-to-one, C3 and C4
+    # at 16, C5 through C8 only at 32.
     assert trial.sm12x.M16_BOTH_LAUNCH_BY_LOGICAL == {
-        4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32
+        4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32, 28: 32, 32: 32
     }
     # The only reader of the switch is the guarded install in build(), and it is
     # declared off: an unset launch never imports the module or changes the kernel.
@@ -309,7 +325,7 @@ def check_qualified_layer_without_the_module_fails_clearly(trial):
 def check_selection_is_reported_once_per_logical_shape_and_launch_kind(trial):
     logger = _Logger()
     original, trial.sm12x.logger = trial.sm12x.logger, logger
-    expected = {4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32}
+    expected = {4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32, 28: 32, 32: 32}
     try:
         runner, records = trial.layer()
         for capture in (False, True, False):
@@ -319,20 +335,49 @@ def check_selection_is_reported_once_per_logical_shape_and_launch_kind(trial):
             # Each logical count of the same kinds is its own evidence, the pairs
             # sharing a launch bucket included: one line per logical shape per
             # kind, not one line per pair per shape.
-        assert len(records) == 18
-        assert len(logger.lines) == 12, logger.lines
-        assert sum("eager" in line for line in logger.lines) == 6
-        assert sum("graph-captured" in line for line in logger.lines) == 6
+        assert len(records) == 24
+        assert len(logger.lines) == 16, logger.lines
+        assert sum("eager" in line for line in logger.lines) == 8
+        assert sum("graph-captured" in line for line in logger.lines) == 8
         for logical, launch_rows in expected.items():
             lines = [line for line in logger.lines if f"layer's {logical}-row" in line]
             assert len(lines) == 2, (logical, logger.lines)
             assert all(
                 f"launch shape {launch_rows}" in line and "mask 28" in line
-                and "M16" in line
+                and not any(word in line.partition(": ")[2] for word in TACTIC_WORDS)
                 for line in lines
             ), logical
     finally:
         trial.capturing[0] = False
+        trial.sm12x.logger = original
+
+
+def check_a_failed_launch_is_not_reported_as_ran(trial):
+    """Nothing was tested, so nothing is claimed, and the pair stays unreported."""
+
+    def tested(*args, **kwargs):
+        raise RuntimeError("the tested kernel died mid-launch")
+
+    logger = _Logger()
+    original, trial.sm12x.logger = trial.sm12x.logger, logger
+    resolver, trial.sm12x._m16_both_kernel = trial.sm12x._m16_both_kernel, lambda: tested
+    try:
+        runner, records = trial.layer()
+        try:
+            trial.verify(runner, 28)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the branch swallowed the tested kernel's failure")
+        assert records == [] and logger.lines == [], (records, logger.lines)
+        # The failed launch claimed no success and marked nothing reported: the next
+        # one of that pair is still the first line said about it.
+        trial.sm12x._m16_both_kernel = resolver
+        runner, records = trial.layer()
+        assert trial.verify(runner, 28) == "kernel"
+        assert len(logger.lines) == 1, logger.lines
+    finally:
+        trial.sm12x._m16_both_kernel = resolver
         trial.sm12x.logger = original
 
 
@@ -398,7 +443,7 @@ def check_model_scopes_the_flag_around_the_decoder_forward(trial):
     body = ast.get_source_segment(source, forward)
     assert "SGLANG_PENNY_M16_BOTH" in body and "is_target_verify" in body
     # The logical count is read here, before the donor pads the batch, and only with
-    # the request count it came from (C1 one request, C6 six, four draft rows each),
+    # the request count it came from (C1 one request, C8 eight, four draft rows each),
     # so a padded or wider verify never sets the flag and is never a qualified launch.
     assert "input_ids.shape[0] in M16_BOTH_LAUNCH_BY_LOGICAL" in body
     assert "forward_batch.batch_size == input_ids.shape[0] // 4" in body

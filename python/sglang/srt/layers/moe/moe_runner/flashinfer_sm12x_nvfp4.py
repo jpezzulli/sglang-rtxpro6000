@@ -113,24 +113,29 @@ _UNGATED_ACTIVATIONS = ("relu2",)
 # Private M16 trial (SGLANG_PENNY_M16_BOTH)
 #
 # The trial hands the qualified layer's *fixed-W4 target verification* to a tested
-# build of the same packed W4A4 kernel, whose GEMM1 is a 16-row gate/up tile *and*
-# whose GEMM2 is a 16-row down tile reading four-byte block scales, where the pinned
-# one is 32 rows on both.  Everything else about the launch is the donor's: same
-# signature, same workspace layout, same scale container, same compiled-kernel cache
+# build of the same packed W4A4 kernel, whose projections run narrower than the
+# pinned build's 32-row tiles on both -- at whichever tiles that module itself picks,
+# which is its own report to make and not this wrapper's to assert.  Everything else
+# about the launch is the donor's: same signature, same workspace layout, same scale
+# container, same compiled-kernel cache
 # (the trial module keeps its own, which also keeps the capture/compile key of a
 # trial launch distinct from the incumbent's), and the incumbent kernel still serves
-# every other dispatch of the same layer.  Six dispatches qualify, and only these:
-# the C1 through C6 comparison points (4, 8, 12, 16, 20, 24 logical rows), each at
-# the bucket the pinned FlashInfer rounds it up to (4, 8, 16, 16, 32, 32).
+# every other dispatch of the same layer.  Eight dispatches qualify, and only these:
+# the C1 through C8 comparison points (4, 8, 12, 16, 20, 24, 28, 32 logical rows),
+# each at the bucket the pinned FlashInfer rounds it up to (4, 8, 16, 16, 32, 32,
+# 32, 32).
 # ---------------------------------------------------------------------------
 
 #: Qualified (logical verify rows -> physical launch rows the donor hands ``_run``,
 #: after ``token_slices`` and the donor's own bucket padding).  The logical count is
 #: what the model counted on the real, unpadded target-verify batch; the launch
 #: count is what this wrapper can see.  A 3->4 or 22->32 padding has no entry as a
-#: key, and pairs sharing a bucket (12/16, 20/24) hold each other out by their
-#: logical count, so a wrong pairing reaches neither the trial.
-M16_BOTH_LAUNCH_BY_LOGICAL = {4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32}
+#: key, and pairs sharing a bucket (12/16 at 16, 20/24/28/32 at 32) hold each other
+#: out by their logical count alone, so a wrong pairing reaches neither the trial.
+#: C7 and C8 are the two the fixed W4 target adds, both at the donor's 32-row bucket.
+M16_BOTH_LAUNCH_BY_LOGICAL = {
+    4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32, 28: 32, 32: 32,
+}
 #: (hidden, intermediate, experts, top_k) of the one qualified TP1 Flash-Next layer.
 M16_BOTH_GEOMETRY = (2560, 640, 512, 10)
 
@@ -190,7 +195,7 @@ def _install_m16_both(
     22-row verify the donor pads to 4 or 32, a draft step, an idle DP rank's
     fabricated verify and an uncompressed or partially packed launch all stay on the
     incumbent kernel); the launch shape is matched here, against the padded hidden
-    states the donor hands ``_run``, so only the six qualified (logical, launch)
+    states the donor hands ``_run``, so only the eight qualified (logical, launch)
     pairs fire.  The packed scale mask is read per call from the launch's own
     keyword proof. Graph replay runs no Python at all, so a captured launch costs
     nothing extra and no replay repays this branch's tests.
@@ -233,21 +238,25 @@ def _install_m16_both(
                 if torch.cuda.is_current_stream_capturing()
                 else "eager"
             )
+            result = kernel(hidden_states, *args, **csf_kwargs)
+            # Said once, after the tested module came back, and of nothing but what
+            # this wrapper can see: the tiles are that module's own to report, and a
+            # launch that raised never reaches this line at all.
             if (logical, kind) not in _M16_BOTH_REPORTED:
                 _M16_BOTH_REPORTED.add((logical, kind))
                 logger.info(
                     "SGLANG_PENNY_M16_BOTH: this layer's %d-row %s MoE launch ran "
-                    "the tested combined M16 gate/up+down kernel at launch shape %d "
-                    "(H=%d I=%d E=%d top%d, expert scales packed and verified at "
-                    "mask %d); every other dispatch of this layer keeps the pinned "
-                    "kernel",
+                    "the tested kernel module at launch shape %d (H=%d I=%d E=%d "
+                    "top%d, expert scales packed and verified at mask %d); that "
+                    "module reports the tiles it used, and every other dispatch of "
+                    "this layer keeps the pinned kernel",
                     logical,
                     kind,
                     launch,
                     *geometry,
                     CSF_LAUNCH,
                 )
-            return kernel(hidden_states, *args, **csf_kwargs)
+            return result
         return incumbent(hidden_states, *args, **csf_kwargs)
 
     runner._run = run_m16_or_incumbent
