@@ -1031,6 +1031,15 @@ class Envs:
     # missing fails at its build rather than serving the stock kernel quietly. See
     # ``sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4``.
     SGLANG_PENNY_M16_BOTH = EnvBool(False)
+    # Private dev trial: run the fixed-W4 target verifications of the Flash-Next
+    # TP1 FP8 E4M3 sparse-attention layer (C3 and wider, no upper bound) through
+    # the direct-slot XQA path -- a stable int32 table of selected physical pool
+    # slots feeding a privately built copy of the pinned FlashInfer mha.cu --
+    # instead of packing those slots into a page-aligned K/V scratch and paging
+    # over it. Unset/off keeps the count + gather + paged-decode launch, and its
+    # imports, exactly as they are. See
+    # ``sglang.srt.layers.attention.qsa.slot_xqa``.
+    SGLANG_PENNY_QSA_DIRECT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
     # fine-grained opt switch reads False, keeping non-experimental paths byte-identical.
     SGLANG_EXPERIMENTAL_LORA_OPTI = EnvBool(False)
