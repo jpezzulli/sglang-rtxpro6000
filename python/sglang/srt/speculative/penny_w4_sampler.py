@@ -20,10 +20,14 @@ and verify keeps using sgl_kernel's ``tree_speculative_sampling_target_only``.
 Both libraries are the compiled builds of ``screened/compact_air.cu`` and
 ``screened/compact_chain.cu`` and ``verify`` below reproduces their C signatures
 verbatim. It is call-compatible with the tree kernel, so eagle_utils' call site
-is the same on both arms: ``pr_air`` stands in for ``top_p_renorm_prob`` (its
-dense output is the same renormalized distribution) and ``pr_chain`` stands in
-for the tree kernel, dropping that kernel's ``zeros_like`` draft-probs scratch
-by drawing from pr_air's page map instead.
+is the same on both arms: ``pr_air_w4`` stands in for ``top_p_renorm_prob`` (its
+dense output is the same renormalized distribution, except that a request's rows
+with both top-p and top-k disabled keep the original pre-top-k softmax bits in
+place) and ``pr_chain`` stands in for the tree kernel, dropping that kernel's
+``zeros_like`` draft-probs scratch by drawing from pr_air_w4's page map instead.
+The distinct ``pr_air_w4`` symbol is deliberate: a stale build that only exports
+the old ``pr_air`` ABI fails the load loudly instead of being called with the
+new argument list.
 
 Everything is launched asynchronously on the caller's stream: no library work
 outside the caller's graph-pool borrow, no synchronization, no value readback.
@@ -58,7 +62,9 @@ _SIGNATURES = (
     (
         "compact_air.so",
         {
-            "pr_air": ([_P] * 7 + [_I, _I, _P], _I),  # 7 pointers, rows, blocks, stream
+            # 8 pointers (probs, top_p, out, workspace, masks, pages,
+            # ref_or_null, top_ks), rows, blocks, stream
+            "pr_air_w4": ([_P] * 8 + [_I, _I, _P], _I),
             "pr_air_blocks": ([_I], _I),
         },
     ),
@@ -98,7 +104,7 @@ class PennyW4Sampler:
 
     def __init__(self, directory: str, device: torch.device) -> None:
         self._libs, funcs = _load(directory)
-        self._air = funcs["pr_air"]
+        self._air = funcs["pr_air_w4"]
         self._air_blocks = funcs["pr_air_blocks"]
         self._chain = funcs["pr_chain"]
         self._device = device
@@ -137,12 +143,14 @@ class PennyW4Sampler:
         uniform_samples_for_final_sampling: torch.Tensor,
         target_probs: torch.Tensor,
         top_ps: torch.Tensor,
+        top_ks: torch.Tensor,
+        pre_k_probs: torch.Tensor,
         draft_probs: Optional[torch.Tensor] = None,
         threshold_single: float,
         threshold_acc: float,
         deterministic: bool = True,
     ) -> None:
-        """Launch pr_air then pr_chain, both on the caller's current stream; raise on any failure.
+        """Launch pr_air_w4 then pr_chain, both on the caller's current stream; raise on any failure.
 
         The repeat/scratch allocations above, both kernels and the NaN probe
         below are all enqueued on that one stream, so their order is the code
@@ -150,10 +158,21 @@ class PennyW4Sampler:
         pair.
 
         ``target_probs`` is the (bs, W, V) FP32 top-k renormalized distribution
-        ``top_p_renorm_prob`` would otherwise consume, and ``top_ps`` the batch's
-        per-request top_p. pr_air writes a separate dense output and the page map
-        pr_chain skips empty chunks with; both, plus the AIR workspace and mask,
-        are borrowed scratch and are dropped before this returns.
+        ``top_p_renorm_prob`` would otherwise consume (pr_air_w4's read-only
+        probs), ``top_ps`` the batch's per-request top_p and ``top_ks`` the
+        ORIGINAL per-request top_k ints (bs,) — not the draft-slot repeat the
+        top-k kernel takes. pr_air_w4 writes a dense output and the page map
+        pr_chain skips empty chunks with; the AIR workspace and the mask / page
+        map are borrowed scratch and are dropped before this returns.
+
+        ``pre_k_probs`` is the caller's OWNED (bs, W, V) buffer that still holds
+        the original pre-top-k softmax and doubles as pr_air_w4's dense output,
+        the way the top-p step reuses its own probability matrix instead of a
+        fresh ``torch.empty``: rows of a request with top_p == 1.0 and top_k
+        disabled keep those original bits in place, untouched. It must be a
+        buffer distinct from ``target_probs`` and outlive the asynchronous
+        launch: the caller holds it and drops every reference before leaving
+        its borrow scope.
         """
         # pr_chain hardcodes the chain links and one candidate per row, and needs
         # no draft distribution at all: the tree kernel's contract, not a real
@@ -165,11 +184,21 @@ class PennyW4Sampler:
         bs = accept_token_num.shape[0]
         rows = W * bs
         self._check(target_probs, torch.float32, (bs, W, VOCAB), "target_probs")
+        self._check(pre_k_probs, torch.float32, (bs, W, VOCAB), "pre_k_probs")
         self._check(top_ps, torch.float32, (bs,), "top_ps")
+        self._check(top_ks, torch.int32, (bs,), "top_ks")
+        if pre_k_probs.data_ptr() == target_probs.data_ptr():
+            raise RuntimeError(
+                "PENNY_W4_SAMPLER: pre_k_probs must be a buffer separate "
+                "from target_probs"
+            )
         top_p = torch.repeat_interleave(top_ps, W, dim=0)  # the native top_ps repeat
 
-        # Borrowed scratch, all of it fully written by pr_air on every call.
-        out = torch.empty((rows, VOCAB), dtype=torch.float32, device=self._device)
+        # Borrowed scratch, all of it fully written or rewritten by pr_air_w4 on
+        # every call — the dense output is not: pre_k_probs, the caller's buffer,
+        # is that output and already holds the original pre-top-k softmax, which
+        # unrestricted rows must keep. The caller is responsible for keeping it
+        # alive until the stream catches up.
         # pr_air asks for a >=128B aligned workspace; the graph-pool bump arena
         # aligns every block to 512B and the caching allocator is stricter.
         workspace = torch.empty(
@@ -212,21 +241,22 @@ class PennyW4Sampler:
             self._check(tensor, dtype, shape, name)
 
         rc = self._air(
-            target_probs.data_ptr(),
+            target_probs.data_ptr(),  # read-only post-top-k probs
             top_p.data_ptr(),
-            out.data_ptr(),
+            pre_k_probs.data_ptr(),  # out: the caller's pre-top-k matrix, reused
             workspace.data_ptr(),
             masks.data_ptr(),
             pages.data_ptr(),
             None,  # ref_or_null: the live path wants no comparison buffer
+            top_ks.data_ptr(),  # one int32 per request, bs = rows / 4
             rows,
             blocks,
             stream,
         )
         if rc != 0:  # cudaError_t of the AIR launch sequence
-            raise RuntimeError(f"PENNY_W4_SAMPLER: pr_air -> {rc}")
+            raise RuntimeError(f"PENNY_W4_SAMPLER: pr_air_w4 -> {rc}")
 
-        maybe_detect_nan(out, "v2 verify: target_probs after top_p_renorm")
+        maybe_detect_nan(pre_k_probs, "v2 verify: target_probs after top_p_renorm")
 
         rc = self._chain(
             predicts.data_ptr(),
@@ -238,8 +268,8 @@ class PennyW4Sampler:
             retrive_next_sibling.data_ptr(),
             uniform_samples.data_ptr(),
             uniform_samples_for_final_sampling.data_ptr(),
-            out.data_ptr(),  # pr_air's dense output, read-only for the draw
-            pages.data_ptr(),  # pr_air's own page map of that output
+            pre_k_probs.data_ptr(),  # pr_air_w4's dense output, read-only for the draw
+            pages.data_ptr(),  # pr_air_w4's own page map of that output
             bs,
             float(threshold_single),
             float(threshold_acc),
@@ -251,13 +281,14 @@ class PennyW4Sampler:
         if bs not in _logged_batches:
             _logged_batches.add(bs)
             logger.info(
-                "PENNY_W4_SAMPLER batch=%d rows=%d blocks=%d pr_air+pr_chain",
+                "PENNY_W4_SAMPLER batch=%d rows=%d blocks=%d pr_air_w4+pr_chain",
                 bs,
                 rows,
                 blocks,
             )
-        # Drop the scratch while the caller's borrow scope is still open.
-        del out, workspace, masks, pages, top_p
+        # Drop the scratch while the caller's borrow scope is still open; the
+        # dense output (pre_k_probs) belongs to the caller now.
+        del workspace, masks, pages, top_p
 
 
 def plan(

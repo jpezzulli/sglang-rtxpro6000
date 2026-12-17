@@ -819,6 +819,17 @@ def eagle_sample(
             )  # (bs * num_draft_tokens, vocab_size)
             maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
             if sampling_info.need_top_k_sampling:
+                if penny is not None:
+                    # The installed top_k_renorm_prob is out-of-place, so this
+                    # keeps pre_k untouched: the Penny arm hands pr_air_w4 the
+                    # post-k matrix as its read-only probs and reuses this own
+                    # softmax buffer as the dense output, in place, instead of a
+                    # fresh torch.empty — a fully unrestricted request
+                    # (top_p == 1, top_k disabled) then keeps its original
+                    # pre-top-k bits with no copy at all. The partial below and
+                    # this local are the buffer's only references and both go
+                    # away right after the sampling call, inside the borrow.
+                    pre_k = target_probs
                 target_probs = top_k_renorm_prob(
                     target_probs,
                     torch.repeat_interleave(
@@ -874,8 +885,19 @@ def eagle_sample(
 
             if penny is not None:
                 # Stand-in for the tree kernel, which never sees the requests'
-                # top_p array that pr_air samples with.
-                sampling_fn = partial(penny.verify, top_ps=sampling_info.top_ps)
+                # top_p / top_k arrays that pr_air_w4 samples with, nor the
+                # reused output buffer. pre_k is the (rows, V) softmax; pass a
+                # no-copy view_as of the reshaped target_probs (same data_ptr,
+                # (bs, W, V)) rather than the raw 2D base. The partial holds
+                # that view, so the del after the call drops the last
+                # references and pr_air_w4's async writes land before the
+                # borrow can be re-entered.
+                sampling_fn = partial(
+                    penny.verify,
+                    top_ps=sampling_info.top_ps,
+                    top_ks=sampling_info.top_ks,
+                    pre_k_probs=pre_k.view_as(target_probs),
+                )
 
             coins, coins_for_final_sampling = _verify_coins(
                 sampling_info=sampling_info,
@@ -901,6 +923,12 @@ def eagle_sample(
                 threshold_acc=get_spec().speculative_accept_threshold_acc,
                 deterministic=True,
             )
+            if penny is not None:
+                # Drop the partial and the reused softmax buffer inside the
+                # borrow, not at scope exit: the buffer is pr_air_w4's output,
+                # and its final bits — written or deliberately kept — all come
+                # from operations already ordered later on this same stream.
+                del sampling_fn, pre_k
             del (
                 expanded_temperature,
                 target_probs,
