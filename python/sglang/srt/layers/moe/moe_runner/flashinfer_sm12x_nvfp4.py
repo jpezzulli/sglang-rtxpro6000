@@ -50,11 +50,19 @@ pool would have nothing to compare.  What this file reproduces from
 CUDA-graph lifetime: kernel compilation and workspace allocation both refuse to
 happen inside stream capture, and the decode graph runner drives the layer for
 every captured batch size before capturing it, which is what warms them.
+
+One further memory rule is private to Penny and opt-in
+(:data:`SHARE_4096_ENV`): the 4096-row packed target dispatch hands its Q1
+intermediate and its block scales to one pair shared by the model's layers
+instead of holding a pair per layer, because a 48-layer target forward is serial
+and those bytes are written from the inputs on every launch.  See
+:class:`Shared4096Intermediate`.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -243,6 +251,229 @@ def _install_m16_both(
         return incumbent(hidden_states, *args, **csf_kwargs)
 
     runner._run = run_m16_or_incumbent
+
+
+# ---------------------------------------------------------------------------
+# Private 4096 packed-target intermediate pool (SGLANG_PENNY_SHARE_MOE_4096)
+#
+# The modular chain a packed prefill reaches keeps three things per bucket: the
+# route metadata (counters, offsets, token map -- self-resetting, but the
+# kernel's own, and the pair of PDL arms reads it), and the Q1 output pair the
+# gate/up producer writes for the down producer to read: ``q`` (FP4 rows) and
+# ``sf`` (their E4M3 block scales, zero-initialised once because the padded
+# scale slots of a grouped launch are never written).  At the maintained
+# geometry that pair is 13,107,200 B + 4,239,360 B for one 4096-row bucket, and
+# every layer of the target holds its own copy for the life of the layer -- 794
+# MiB of it at 48 layers, for a forward that runs those layers one after another
+# on one stream.  The switch shares the pair; the route metadata (about 640 KiB
+# of counters and maps per layer here) stays layer-private.
+# ---------------------------------------------------------------------------
+
+#: (hidden, intermediate, experts, top_k) of the one qualified TP1 Flash-Next
+#: layer, and the one packed bucket whose modular dispatch is pooled.  The pair
+#: is sized from what the donor allocates for that dispatch, so these two
+#: constants only say which dispatch may be pooled at all.
+SHARE_4096_GEOMETRY = (2560, 640, 512, 10)
+SHARE_4096_ROWS = 4096
+#: How many streams one model may hold a pair for.  A pair is what the launch on
+#: one stream may overwrite, so streams that can be in flight at the same time
+#: must not share one.  Past this cap the cache stops growing: a layer whose entry
+#: already carries a pair keeps launching on it, and one warming for the first
+#: time there keeps the donor's per-layer scratch it has today.
+SHARE_4096_MAX_STREAMS = 4
+#: The private switch, read directly (no public flag): only ``=1`` turns it on.
+SHARE_4096_ENV = "SGLANG_PENNY_SHARE_MOE_4096"
+#: Attribute the target model's post-load hook leaves on each of its MoE layers'
+#: ``MoeRunnerConfig``, which is what reaches this file's ``build()``.
+SHARE_4096_STAMP = "penny_share_4096_scratch"
+
+
+class Shared4096Intermediate:
+    """One model's Q1 intermediate pair for the 4096-row packed dispatch, per stream.
+
+    Owned by the model that stamped it (see :func:`stamp_shared_4096_scratch`) and
+    referenced by the closures of that model's bound runners, so its bytes are
+    alive exactly as long as the launches and graphs that read them: the pair is
+    allocated on the first qualified launch of a stream -- eager, or the warmup
+    that must precede a capture -- and is never freed while this model lives,
+    which is what keeps the pointers a captured graph recorded valid through
+    replay.  Nothing else allocates, zeroes or frees these bytes: the donor's own
+    launch writes them, exactly as it wrote the per-layer pair it replaced.
+
+    The shapes come from the first launch's donor-allocated tensors rather than
+    from arithmetic here, so a pooled pair cannot disagree with the contract the
+    operator checks (contiguous uint8, exact shape, 16-byte aligned -- the
+    caching allocator hands out 512), and a later layer whose pair would have
+    looked different is refused below and keeps its own.
+
+    One pair serves the layers because a target forward is serial: layer L's
+    down-projection is stream-ordered before layer L+1's gate/up rewrites the
+    bytes, and the donor already relies on that same ordering for one layer's
+    next call rewriting the scratch it caches.  A launch on a second stream gets
+    its own pair rather than writing over what the first may still be reading --
+    and the reverse -- which is why ``--enable-pdmux`` remains a refusal of this
+    backend altogether rather than a case to share across.
+    """
+
+    def __init__(self) -> None:
+        # stream handle -> (q, sf).  Small and capped by SHARE_4096_MAX_STREAMS.
+        self._pairs: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._shapes: Optional[tuple[tuple[int, ...], tuple[int, ...]]] = None
+        self.bound = 0
+        self._reported = False
+
+    def pair_for(
+        self, q: torch.Tensor, sf: torch.Tensor
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """This stream's shared pair, or None when this launch must keep its own.
+
+        ``q``/``sf`` are the pair the donor just made for this dispatch, which
+        says both the shapes to pool and the stream and device this launch is on.
+        None is returned for a stream the cap will not admit, for a pair shaped
+        differently from this pool's, and -- under capture, where an allocation
+        would land in the graph's private pool -- for a stream that has no pair
+        yet; the entry this capture is about to record already carries the pair its
+        warmup bound, so that launch keeps the one it has.
+        """
+        shapes = (tuple(q.shape), tuple(sf.shape))
+        stream = torch.cuda.current_stream(q.device).cuda_stream
+        pair = self._pairs.get(stream)
+        if pair is None:
+            if (
+                len(self._pairs) >= SHARE_4096_MAX_STREAMS
+                or self._shapes not in (None, shapes)
+                or torch.cuda.is_current_stream_capturing()
+            ):
+                return None
+            self._shapes = shapes
+            pair = (torch.empty_like(q), torch.zeros_like(sf))
+            self._pairs[stream] = pair
+            self._report(pair)
+            return pair
+        if pair[0].shape != q.shape or pair[1].shape != sf.shape:
+            return None
+        return pair
+
+    def _report(self, pair: tuple[torch.Tensor, torch.Tensor]) -> None:
+        """One marker for this model's pool: the shape, the bytes, who shares them."""
+        if self._reported:
+            return
+        self._reported = True
+        q, sf = pair
+        logger.info(
+            "SGLANG_PENNY_SHARE_MOE_4096: this model's %d-row packed MoE dispatch shares one "
+            "intermediate pair across %d bound layers -- q %s uint8 (%d B) + sf %s uint8 "
+            "(%d B, zero-initialised once, as the donor's own is) = %d B per CUDA stream, "
+            "allocated on first use and held for this model's life, so a captured launch "
+            "replays onto the bytes it warmed; route metadata, worklist and this call's "
+            "output stay layer-private, and every other bucket, dispatch kind and layer "
+            "keeps the donor's scratch",
+            SHARE_4096_ROWS,
+            self.bound,
+            tuple(q.shape),
+            q.numel(),
+            tuple(sf.shape),
+            sf.numel(),
+            q.numel() + sf.numel(),
+        )
+
+
+def _install_shared_4096(
+    runner,
+    pool: Shared4096Intermediate,
+    *,
+    num_local_experts: int,
+    top_k: int,
+    hidden_size: int,
+    intermediate_size: int,
+) -> frozenset:
+    """Branch one layer's modular scratch to ``pool``, once, at build.
+
+    ``SM12xNvfp4Runner._native_workspace`` is the only place the modular chain
+    obtains its scratch and it hands back the tuple it caches, so wrapping that
+    one attribute at construction is the whole integration: the tiles, the
+    route-metadata workspace, the worklist, the operator calls and their order
+    stay the donor's, and no launch argument changes.  The branch is host shape
+    arithmetic on what the launch already carries -- the qualified geometry, the
+    qualified bucket and an FC1 tile of M64, which at this shape only the packed
+    default selects -- so the uncompressed launch, every smaller bucket, a verify
+    and the draft keep the per-layer pair they have today.
+
+    The donor runs first and the patch is read out of the tuple it returns, so a
+    layer's first qualified launch allocates a pair it immediately gives back (one
+    transient pair per layer, which the caching allocator hands straight back to
+    the pooled allocation) and never stacks one per layer on top of the pool.
+    The key is returned so ``_bound_scratch`` can leave that entry alone: what is
+    left in it is this layer's own route metadata, and its addresses may be
+    recorded inside a graph.
+    """
+    if (hidden_size, intermediate_size, num_local_experts, top_k) != (
+        SHARE_4096_GEOMETRY
+    ):
+        return frozenset()
+    incumbent = runner._native_workspace
+    rows = (SHARE_4096_ROWS, hidden_size)
+
+    def native_workspace_or_shared(x, ids, packed=False):
+        scratch = incumbent(x, ids, packed)
+        # Order matters: these tests answer for the 4096 packed M64 dispatch
+        # alone, are host-side reads of what the caller already passed, and touch
+        # no tensor, so no other launch pays for the branch.
+        if not packed or tuple(x.shape) != rows or scratch[3][0] != 64:
+            return scratch
+        # noqa: SLF001 (donor-owned): the key the incumbent used for this tuple.
+        key = tuple(x.shape) + (runner._packed_fc1_m64(x),)
+        pair = pool.pair_for(scratch[1], scratch[2])
+        if pair is None or scratch[1] is pair[0]:
+            return scratch
+        shared = (scratch[0], pair[0], pair[1]) + tuple(scratch[3:])
+        runner._native_workspaces[key] = shared
+        return shared
+
+    pool.bound += 1
+    runner._native_workspace = native_workspace_or_shared
+    return frozenset({(SHARE_4096_ROWS, hidden_size, True)})
+
+
+def stamp_shared_4096_scratch(model: torch.nn.Module) -> int:
+    """Point one model's SM12x MoE layers at one shared 4096 intermediate pair.
+
+    Call this from the *target* model's post-load hook, which the loader runs
+    before it post-processes the layers: the hook leaves the pool on each of the
+    model's own ``MoeRunnerConfig`` objects and ``Sm12xNvfp4Experts.build`` picks
+    it up where the layer is already qualified, so the binding is per model (the
+    draft worker's layers never see this stamp and keep their own scratch), needs
+    no public flag, and is in place before any graph is captured.  A layer of
+    another shape is stamped harmlessly and declines it in the install.  Returns
+    how many MoE layers were offered the pool, which is zero for a launch that
+    did not name the switch.
+    """
+    if os.environ.get(SHARE_4096_ENV) != "1":
+        return 0
+    pool = getattr(model, "_penny_moe_4096_scratch", None)
+    first_load = pool is None
+    if first_load:
+        # A weight reload re-enters here: reuse the pool the first load bound, so
+        # one model never holds two pairs and its graphs keep their pointers.
+        pool = Shared4096Intermediate()
+        model._penny_moe_4096_scratch = pool
+    stamped = 0
+    for module in model.modules():
+        config = getattr(module, "moe_runner_config", None)
+        if isinstance(config, MoeRunnerConfig):
+            setattr(config, SHARE_4096_STAMP, pool)
+            stamped += 1
+    if first_load:
+        # The startup half of the marker; the bytes themselves are reported by the
+        # first launch that allocates them, with the layers it shares them with.  A
+        # count here of zero says no layer of this model can be pooled at all.
+        logger.info(
+            "SGLANG_PENNY_SHARE_MOE_4096: offering one shared %d-row packed MoE "
+            "intermediate pair to %d MoE layers of this model",
+            SHARE_4096_ROWS,
+            stamped,
+        )
+    return stamped
 
 
 def _flashinfer_moe():
@@ -443,7 +674,9 @@ class Sm12xNvfp4Experts:
     reinterpreted into the donor's swizzled shape), so the layer holds one
     expert weight copy and one scale copy and a weight reload rewrites them in
     place.  ``runner`` owns this layer's workspaces, which the kernel docstring
-    forbids two layers, or two concurrent launches, from sharing.
+    forbids two layers, or two concurrent launches, from sharing -- except the
+    4096 packed dispatch's intermediate pair under :data:`SHARE_4096_ENV`, which
+    one model's serial layers do share (see :class:`Shared4096Intermediate`).
 
     The runner keeps scratch per token bucket for the life of the layer -- one set
     for the monolithic kernel and one for the modular chain, in two dicts keyed by
@@ -472,6 +705,11 @@ class Sm12xNvfp4Experts:
     # Buckets a CUDA graph recorded: their scratch is referenced by replayed
     # launches and must outlive this process' eager traffic.
     _captured_buckets: set = field(default_factory=set, repr=False)
+    # Keys of the modular scratch whose intermediate pair is the model's shared one
+    # (see :func:`_install_shared_4096`).  What is left in such an entry is this
+    # layer's own route metadata, at addresses a graph may have recorded, so the
+    # bucket binding below never evicts it.
+    _shared_4096_scratch: frozenset = field(default_factory=frozenset, repr=False)
 
     @classmethod
     def build(
@@ -520,6 +758,17 @@ class Sm12xNvfp4Experts:
         runner = api["SM12xNvfp4Runner"](config, device)
         runner.check_support()
         runner.build()
+        shared_4096 = frozenset()
+        pool = getattr(runner_config, SHARE_4096_STAMP, None)
+        if pool is not None:
+            shared_4096 = _install_shared_4096(
+                runner,
+                pool,
+                num_local_experts=num_local_experts,
+                top_k=top_k,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+            )
         if envs.SGLANG_PENNY_M16_BOTH.get():
             _install_m16_both(
                 runner,
@@ -535,7 +784,9 @@ class Sm12xNvfp4Experts:
             )
 
             instrument_packed_prefill(runner)
-        return cls(runner=runner, max_num_tokens=ceiling)
+        return cls(
+            runner=runner, max_num_tokens=ceiling, _shared_4096_scratch=shared_4096
+        )
 
     def prepare(
         self,
@@ -861,8 +1112,9 @@ class Sm12xNvfp4Experts:
 
         ponytail: per-layer scratch is the donor's rule (its persistent kernels
         keep private completion counters per layer), so the upgrade is a
-        capacity-independent scratch pool handed in by the caller, not sharing
-        mutable scratch across layers or streams here.
+        capacity-independent scratch pool handed in by the caller -- which is what
+        :data:`SHARE_4096_ENV` does for the 4096 intermediate pair, while the
+        counters and route metadata stay layer-private here.
         """
         from flashinfer.fused_moe.utils import map_to_hybrid_bucket
 
@@ -880,7 +1132,13 @@ class Sm12xNvfp4Experts:
                 del monolithic[held]
         for held in tuple(native):
             bucket = held[0] if isinstance(held, tuple) else held
-            if bucket != capacity and bucket not in self._captured_buckets:
+            if (
+                bucket != capacity
+                and bucket not in self._captured_buckets
+                and held not in self._shared_4096_scratch
+            ):
+                # A pooled entry keeps this layer's route metadata and the shared
+                # pointers, and giving it back would only re-allocate both.
                 del native[held]
 
     def _forward_rows(

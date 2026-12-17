@@ -2874,6 +2874,20 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def post_load_weights(self) -> None:
         """Install the final rowwise-FP8 head before draft head sharing."""
+        # Private 4096 packed-target intermediate pool.  This hook is the loader's
+        # last word before it post-processes the layers, so it is where the target
+        # model can still hand something to the runners the postprocess builds: one
+        # pool for the whole model, left on each of its own MoE layers'
+        # ``MoeRunnerConfig`` and picked up where the geometry already qualifies.
+        # The draft worker's layers are a different model and are never offered it.
+        # No-op (and no import cost worth naming) unless the switch is on; see
+        # ``Shared4096Intermediate`` in the SM12x runner wrapper for what is shared,
+        # what stays layer-private and how the lifetime is held.
+        from sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4 import (
+            stamp_shared_4096_scratch,
+        )
+
+        stamp_shared_4096_scratch(self)
         from sglang.srt.model_loader import ple_direct_reader
 
         # The second half of the early-read barrier: every weight has been placed,
