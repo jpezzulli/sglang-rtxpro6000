@@ -537,6 +537,8 @@ pub struct MmWorkItem {
     pub prefetched: Vec<Bytes>,
     /// See [`GenerateBody::mm_hashes`].
     pub mm_hashes: Vec<String>,
+    /// See [`MmData::image_slots`].
+    pub image_slots: Option<Vec<bool>>,
 }
 
 /// Whether an optional mm field counts as multimodal input, via the same
@@ -688,6 +690,12 @@ pub struct MmData {
     pub prefetched: Vec<bytes::Bytes>,
     /// See [`GenerateBody::mm_hashes`]; applied by the MM worker.
     pub mm_hashes: Vec<String>,
+    /// Per-occurrence mask of which image-placeholder tokens in `input_ids`
+    /// are real image slots (true) versus literal text tokens that merely
+    /// share the placeholder id (false); see
+    /// `sglang_mm::common::token_layout::layout_by_placeholder`. Internal:
+    /// set by chat/render, never a wire field.
+    pub image_slots: Option<Vec<bool>>,
 }
 
 impl GenerateRequest {
@@ -721,6 +729,7 @@ impl GenerateRequest {
             work.audio_data = m.audio_data.take();
             work.prefetched = std::mem::take(&mut m.prefetched);
             work.mm_hashes = std::mem::take(&mut m.mm_hashes);
+            work.image_slots = m.image_slots.take();
         }
         work
     }
