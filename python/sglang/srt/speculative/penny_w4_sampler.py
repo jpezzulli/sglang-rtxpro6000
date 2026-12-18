@@ -14,12 +14,14 @@
 """Private W4 verify sampler: the screened AIR top-p + chain verify kernels.
 
 Opt-in only. ``SGLANG_PENNY_W4_SAMPLER_DIR`` names the directory holding
-``compact_air.so`` and ``compact_chain.so``; unset, nothing here is even loaded
-and verify keeps using sgl_kernel's ``tree_speculative_sampling_target_only``.
+``compact_air.so`` and ``compact_chain.so``; the literal ``package`` resolves to
+the ``csrc`` beside this file, where the packaging step installs the pair into
+the selected SGLang package. Unset, nothing here is even loaded and verify keeps
+using sgl_kernel's ``tree_speculative_sampling_target_only``.
 
-Both libraries are the compiled builds of ``screened/compact_air.cu`` and
-``screened/compact_chain.cu`` and ``verify`` below reproduces their C signatures
-verbatim. It is call-compatible with the tree kernel, so eagle_utils' call site
+Both libraries are the compiled builds of the ``csrc/compact_air.cu`` and
+``csrc/compact_chain.cu`` sources beside this file, and ``verify`` below
+reproduces their C signatures verbatim. It is call-compatible with the tree kernel, so eagle_utils' call site
 is the same on both arms: ``pr_air_w4`` stands in for ``top_p_renorm_prob`` (its
 dense output is the same renormalized distribution, except that a request's rows
 with both top-p and top-k disabled keep the original pre-top-k softmax bits in
@@ -79,7 +81,7 @@ _SIGNATURES = (
 
 # (directory, device index) -> sampler, so each build is dlopened once. Only
 # function pointers and pr_air's positive grid width are cached; no tensors.
-_samplers: dict[tuple[str, int], "PennyW4Sampler"] = {}
+_samplers: dict[tuple[str, int], PennyW4Sampler] = {}
 _logged_batches: set[int] = set()
 
 
@@ -291,6 +293,20 @@ class PennyW4Sampler:
         del workspace, masks, pages, top_p
 
 
+def _directory() -> Optional[str]:
+    """The sampler directory the environment names, or None when it names nothing.
+
+    The literal ``package`` resolves beside this file, so an image selects the
+    pair its own packaging step installed into that package with no host path
+    in the environment; any other value names an explicit directory, which is
+    how a dev-tested build outside the package stays selectable.
+    """
+    value = os.environ.get(ENV_DIR)
+    if value == "package":
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc")
+    return value
+
+
 def plan(
     *,
     verify_input: Any,
@@ -306,7 +322,7 @@ def plan(
     W=4, V=248320, nonbranching (top-k=1 chain), one rank, CUDA, batch 1..7, and
     the batch must actually sample with both top-k and top-p and without min_p.
     """
-    directory = os.environ.get(ENV_DIR)
+    directory = _directory()
     if directory is None:
         return None
     device = torch.device(device)
