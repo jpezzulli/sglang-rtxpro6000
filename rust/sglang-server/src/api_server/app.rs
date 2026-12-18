@@ -49,9 +49,10 @@ pub async fn serve(
     // which point `serve` stops accepting and its in-flight handlers are
     // aborted with the api runtime.
     shutdown: flume::Receiver<()>,
-    // The `/metrics` renderer, built from the Python callable the scheduler hands
-    // over when `--enable-metrics` is set (see `lib.rs`). `None` — metrics off, or
-    // a standalone boot with no Python to ask — mounts no route at all.
+    // The `/metrics` provider: the multiprocess dir the native reader renders,
+    // and the request series this process owns, named by the scheduler when
+    // `--enable-metrics` is set (see `lib.rs`). `None` — metrics off, or a
+    // standalone boot with no dir to read — mounts no route at all.
     scrape: Option<metrics::Provider>,
     // The launch `--api-key`, handed over privately by `RustServer.launch` (it is
     // not a `ServerArgs` field, so it cannot reach `/server_info`). Unset — the
