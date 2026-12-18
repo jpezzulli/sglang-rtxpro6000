@@ -1,16 +1,16 @@
-"""C1-C6 selector: verified fused M8 FC1 at the qualified W4 buckets, else M16 base."""
+"""C1-C8 selector: verified fused M8 FC1 at the qualified W4 buckets, else M16 base."""
 import logging
 
 import torch
 
-import penny_m16_base
-import penny_m8_fc1
+from . import penny_m16_base, penny_m8_fc1
 
 _logger = logging.getLogger(__name__)
 _logged = set()
 
-# The physical launch buckets the M8 FC1 copy is qualified for, one per served row
-# count C1-C6 (4->4, 8->8, 12/16->16, 20/24->32); every other shape is the M16 base.
+# The physical launch buckets the M8 FC1 copy is qualified for, i.e. the buckets the
+# served C1-C8 row counts (4, 8, 12, 16, 20, 24, 28, 32) round up to (4->4, 8->8,
+# 12/16->16, 20/24/28/32->32); every other shape is the M16 base.
 M8_BUCKETS = (4, 8, 16, 32)
 
 

@@ -157,14 +157,16 @@ def _m16_both_kernel():
     global _M16_BOTH_KERNEL
     if _M16_BOTH_KERNEL is None:
         try:
-            from pennyroyal_m16_both import run_moe_w4a4
+            from sglang.srt.layers.moe.moe_runner.pennyroyal_m16_both import (
+                run_moe_w4a4,
+            )
         except ImportError as error:
             raise RuntimeError(
-                "SGLANG_PENNY_M16_BOTH is on, but the tested kernel module "
-                "pennyroyal_m16_both is not importable. Put the trial's module on "
-                "PYTHONPATH beside the pinned FlashInfer, or unset the switch: "
-                "without it this launch runs the stock flashinfer_sm12x_nvfp4 kernel "
-                "it was built for."
+                "SGLANG_PENNY_M16_BOTH is on, but "
+                "sglang.srt.layers.moe.moe_runner.pennyroyal_m16_both or one of "
+                "its dependencies is not importable. Unset the switch: without "
+                "it this launch runs the stock flashinfer_sm12x_nvfp4 kernel it "
+                "was built for."
             ) from error
         _M16_BOTH_KERNEL = run_moe_w4a4
     return _M16_BOTH_KERNEL

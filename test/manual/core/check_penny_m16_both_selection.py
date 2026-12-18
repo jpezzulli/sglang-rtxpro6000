@@ -1,4 +1,4 @@
-"""CPU-only checks for the private combined-M16 trial selection.
+"""CPU-only checks for the private M8/M16 routed-expert selection.
 
 The trial (``SGLANG_PENNY_M16_BOTH``) lets one Flash-Next packed-NVFP4 TP1 layer run
 its eight fixed-W4 target verifications -- C1 through C8 (4, 8, 12, 16, 20, 24, 28,
@@ -21,6 +21,11 @@ else:
 * that only the qualified layer gets a branch at all, that the trial module is
   resolved only once a layer qualifies and only on the switch-on path, and that a
   qualified layer missing it says so;
+* that the selector module reaches both kernel copies as packaged siblings, so on a
+  clean checkout with nothing on ``PYTHONPATH`` and no overlay it resolves through
+  the package and picks the M8 FC1 copy only at the four qualified launch buckets
+  under the verified fully-packed mask 28, and the M16 base at every other shape or
+  mask;
 * that the selection is reported once per logical shape and launch kind from host
   state only, in wording that names no tile (the tested module reports its own) and
   never after a launch that raised, and that the forward-scoped flag restores on the
@@ -49,8 +54,11 @@ from types import SimpleNamespace
 REPO = Path(__file__).resolve().parents[3]
 SRT = REPO / "python" / "sglang" / "srt"
 RUNNER_SOURCE = SRT / "layers/moe/moe_runner/flashinfer_sm12x_nvfp4.py"
+SELECTOR_SOURCE = SRT / "layers/moe/moe_runner/pennyroyal_m16_both.py"
 MODEL_SOURCE = SRT / "models/qwen4_exp.py"
-TRIAL_MODULE = "pennyroyal_m16_both"
+TRIAL_MODULE = "sglang.srt.layers.moe.moe_runner.pennyroyal_m16_both"
+PACKAGE = "sglang.srt.layers.moe.moe_runner"
+KERNEL_SIBLINGS = ("penny_m16_base", "penny_m8_fc1")
 
 #: Kept in step with ``sm12x_csf``, which is stubbed below: 4 down | 8 gate | 16 up.
 CSF_PACKED = {"csf": 28, "csf_verified": 28}
@@ -296,7 +304,8 @@ def check_qualified_layer_without_the_module_fails_clearly(trial):
         message = str(error)
     else:
         raise AssertionError("a missing trial module was not refused")
-    assert "SGLANG_PENNY_M16_BOTH" in message and "PYTHONPATH" in message
+    assert "SGLANG_PENNY_M16_BOTH" in message and "not importable" in message
+    assert "PYTHONPATH" not in message, "the failure tells you to fix up a search path"
     source = RUNNER_SOURCE.read_text()
     tree = ast.parse(source)
     imported = {
@@ -320,6 +329,62 @@ def check_qualified_layer_without_the_module_fails_clearly(trial):
     assert "SGLANG_PENNY_M16_BOTH = EnvBool(False)" in (
         SRT / "environ.py"
     ).read_text()
+
+
+def check_selector_resolves_its_kernels_as_packaged_siblings(trial):
+    """The selector reaches both kernels through the package, with no overlay.
+
+    The two kernel stubs are bound only under their packaged dotted names -- no
+    ``sys.path`` entry, no bare top-level modules -- so a PYTHONPATH-style
+    ``import penny_m8_fc1`` would raise here while a package-relative sibling
+    import resolves. The stubs stand in for the kernel files (which import CUDA
+    libraries at module level); what is under test is the selector's own import
+    and its M8/M16 dispatch table.
+    """
+    imports = [
+        node
+        for node in ast.parse(SELECTOR_SOURCE.read_text()).body
+        if isinstance(node, ast.ImportFrom)
+        and {alias.name for alias in node.names} & set(KERNEL_SIBLINGS)
+    ]
+    assert len(imports) == 1 and imports[0].level == 1, (
+        "the selector does not import its kernels as packaged siblings"
+    )
+    pkg = sys.modules[PACKAGE]
+    dotted = tuple(f"{PACKAGE}.{leaf}" for leaf in KERNEL_SIBLINGS)
+    originals = {name: sys.modules.get(name) for name in (TRIAL_MODULE, *dotted)}
+    for name, leaf in zip(dotted, KERNEL_SIBLINGS):
+        sys.modules[name] = SimpleNamespace(
+            __name__=name, run_moe_w4a4=lambda *_a, _n=leaf, **_k: _n
+        )
+    sys.modules.pop(TRIAL_MODULE, None)
+    try:
+        selector = _load(TRIAL_MODULE, SELECTOR_SOURCE)
+        for rows, csf, picked in (
+            (4, CSF_PACKED, "penny_m8_fc1"),
+            (8, CSF_PACKED, "penny_m8_fc1"),
+            (16, CSF_PACKED, "penny_m8_fc1"),
+            (32, CSF_PACKED, "penny_m8_fc1"),
+            (4, {}, "penny_m16_base"),
+            (16, {"csf": 24, "csf_verified": 24}, "penny_m16_base"),
+            (12, CSF_PACKED, "penny_m16_base"),
+            (60, CSF_PACKED, "penny_m16_base"),
+        ):
+            assert selector.run_moe_w4a4(_Rows(rows), **csf) == picked, (rows, csf)
+        for leaf in KERNEL_SIBLINGS:
+            assert leaf not in sys.modules, f"{leaf} resolved as a top-level module"
+    finally:
+        for name in dotted:
+            if hasattr(pkg, name.rpartition(".")[2]):
+                delattr(pkg, name.rpartition(".")[2])
+            if originals[name] is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = originals[name]
+        if originals[TRIAL_MODULE] is None:
+            sys.modules.pop(TRIAL_MODULE, None)
+        else:
+            sys.modules[TRIAL_MODULE] = originals[TRIAL_MODULE]
 
 
 def check_selection_is_reported_once_per_logical_shape_and_launch_kind(trial):
