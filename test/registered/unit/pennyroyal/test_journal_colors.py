@@ -38,12 +38,12 @@ PREFILL = (
     "Prefill batch, #new-seq: 1, #new-token: 64, #cached-token: 0, "
     "full token usage: 0.00, mamba usage: 0.08, #running-req: 0, "
     "#queue-req: 0, #pending-token: 0, cuda graph: False, "
-    "input throughput (token/s): 7.96"
+    "input throughput (token/s): 16008.33"
 )
 DECODE = (
     "Decode batch, #running-req: 1, #full token: 0, full token usage: 0.00, "
     "mamba num: 0, mamba usage: 0.00, accept len: 3.10, accept rate: 0.70, "
-    "cuda graph: True, gen throughput (token/s): 2.35, #queue-req: 0"
+    "cuda graph: True, gen throughput (token/s): 0.29, #queue-req: 0"
 )
 LEGACY = (
     "Decode batch, #running-req: 1, #token: 512, token usage: 0.25, "
@@ -91,29 +91,54 @@ def test_timestamp_prefix_untouched():
     assert "\x1b" not in head
 
 
-def test_prefill_label_cyan_fields_intact():
+def test_prefill_label_and_throughput_cyan_fields_intact():
     _, colored = _format_both(PREFILL)
     assert "\x1b[36mPrefill batch,\x1b[0m" in colored  # literal stays greppable
     assert "\x1b[33mfull token usage: 0.00\x1b[0m" in colored
+    # The whole input-throughput field (label, unit, colon, space, number) is
+    # one cyan span that resets right after the number (it is the last field).
+    assert "\x1b[36minput throughput (token/s): 16008.33\x1b[0m" in colored
+    assert colored.endswith("\x1b[36minput throughput (token/s): 16008.33\x1b[0m")
     for plain_field in (
         ", mamba usage: 0.08,",
         "#new-token: 64, #cached-token: 0,",
         "#running-req: 0, #queue-req: 0, #pending-token: 0,",
-        "input throughput (token/s): 7.96",
     ):
         assert plain_field in colored
 
 
-def test_decode_label_green_and_fields_intact():
+def test_decode_label_and_throughput_green_fields_intact():
     _, colored = _format_both(DECODE)
     assert "\x1b[32mDecode batch,\x1b[0m" in colored
     assert "\x1b[33mfull token usage: 0.00\x1b[0m" in colored
+    # The whole gen-throughput field is one green span, reset right after the
+    # number: the ", " separator and the following "#queue-req" stay plain
+    # (no bleed into the queue count or the trailing fields).
+    assert "\x1b[32mgen throughput (token/s): 0.29\x1b[0m, #queue-req: 0" in colored
+    assert "\x1b[32m#queue-req" not in colored
     for plain_field in (
         "mamba num: 0, mamba usage: 0.00,",
         "accept len: 3.10, accept rate: 0.70,",
-        "gen throughput (token/s): 2.35, #queue-req: 0",
     ):
         assert plain_field in colored
+
+
+def test_throughput_resets_before_optional_trailing_metric():
+    # Optional suffixes appended after the throughput number keep the colored
+    # span limited to label..number and stay plain themselves.
+    _, colored = _format_both(PREFILL + ", est. prefill TFLOPS/s (per GPU): 123.45")
+    assert (
+        "\x1b[36minput throughput (token/s): 16008.33\x1b[0m, est. prefill TFLOPS/s"
+        in colored
+    )
+
+    _, colored = _format_both(
+        DECODE.replace(
+            "gen throughput (token/s): 0.29",
+            "gen throughput (token/s): 0.29, est. read BW (GB/s per GPU): 40.00",
+        )
+    )
+    assert "\x1b[32mgen throughput (token/s): 0.29\x1b[0m, est. read BW" in colored
 
 
 def test_iter_suffix_and_plain_token_usage():

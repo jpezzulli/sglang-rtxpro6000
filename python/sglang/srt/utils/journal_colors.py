@@ -32,9 +32,15 @@ _RED = "\x1b[31m"
 _BATCH_LABEL = re.compile(r"^(Prefill batch|Decode batch)((?: \[\d+\])?,)")
 # KV usage field only: requires a ", " field separator (never a bare line
 # start) and the exact "token usage:" key, so mamba/swa/gpu/cpu usage,
-# "#full token:", throughputs and counts are left alone. The number itself
-# is kept verbatim inside the colored span.
+# "#full token:" and counts are left alone. The number itself is kept
+# verbatim inside the colored span.
 _KV_USAGE = re.compile(r"(?<=, )(?:full )?token usage: [0-9.]+")
+# Input/gen throughput fields, colored in the batch's own color (cyan on
+# prefill, green on decode): the whole "... throughput (token/s): <num>" run
+# is one contiguous span so the raw label stays greppable, and the match ends
+# at the number so the ", " separator and any following field or optional
+# suffix (queue count, est. TFLOPS/s, fwd occupancy) stay plain.
+_THROUGHPUT = re.compile(r"(?<=, )(?:input|gen) throughput \(token/s\): [0-9.]+")
 
 
 def _color_message(message: str, levelno: int) -> str:
@@ -48,7 +54,8 @@ def _color_message(message: str, levelno: int) -> str:
         return message
     color = _CYAN if label[1] == "Prefill batch" else _GREEN
     message = color + label[1] + label[2] + _RESET + message[label.end() :]
-    return _KV_USAGE.sub(lambda m: _YELLOW + m[0] + _RESET, message)
+    message = _KV_USAGE.sub(lambda m: _YELLOW + m[0] + _RESET, message)
+    return _THROUGHPUT.sub(lambda m: color + m[0] + _RESET, message)
 
 
 class JournalColorFormatter(logging.Formatter):
