@@ -15,7 +15,7 @@ Two kernel families, chosen per (N, K, M bucket) by a measured table:
   * "tile": an M-tiled kernel (one CTA per (M tile, N block), M tile fastest so CTAs sharing a weight
     tile run back to back and hit L2). No split-K, no scratch, nothing to prealloc, no stream hazard.
   * "splitk": Penny's own ``_w8a16_gemv_kernel`` (imported, unmodified) launched with M_PAD 32/64 and a
-    private split-K scratch sized for M_PAD 64 (two slots, honouring Penny's ``scratch_slot`` choice,
+    private split-K scratch sized from the table below (two slots, honouring Penny's ``scratch_slot`` choice,
     because the shared expert may run on an alternate stream). Must be prealloc'd before graph capture.
 Numerics in both: bf16 operands, fp32 accumulation, acc * scale[n] rounded to bf16 -- Penny's epilogue.
 """
@@ -123,7 +123,8 @@ def _launch_tile(x, w, s, y, cfg):
 # ----------------------------------------------------------------------------------------------
 # family "splitk": Penny's kernel, private scratch
 # ----------------------------------------------------------------------------------------------
-_WS_FLOATS = 1 << 22  # 16 MiB per slot
+# The partial buffer is sized from the plans below, not from a guess: see _WS_FLOATS
+# after TUNED. The counter array is one int32 per N block, whatever the plan.
 _WS_COUNTERS = 4096
 _WS = {}
 
@@ -151,11 +152,23 @@ def prealloc(device) -> None:
         _scratch(device, slot)
 
 
+def _splitk_need(N, bn, splits, m_pad):
+    """fp32 elements of split-K partials a launch with these tile settings writes.
+
+    One fixup CTA per (N block, K split) stores its accumulator at
+    ``pid_n * SPLITS * (M_PAD * BLOCK_N) + pid_k * (M_PAD * BLOCK_N)``
+    (w8a16_gemv.py:333), so the launch needs n_blocks x SPLITS x M_PAD x BLOCK_N, the
+    last N block rounded up to BLOCK_N. SPLITS == 1 stores ``y`` straight from the
+    accumulator and touches no partial at all, so it needs none of this storage. Only
+    the grid and the tile widths decide that: the family tag this launcher was handed
+    (a name, or the legacy index) says nothing about them.
+    """
+    return 0 if splits == 1 else triton.cdiv(N, bn) * splits * m_pad * bn
+
+
 def _splitk_fits(N, cfg):
-    _, bn, bk, splits, warps, stages, m_pad = cfg
-    nb = triton.cdiv(N, bn)
-    return splits == 1 or (
-        nb <= _WS_COUNTERS and nb * splits * m_pad * bn <= _WS_FLOATS
+    return _splitk_need(N, cfg[1], cfg[3], cfg[6]) <= _WS_FLOATS and (
+        cfg[3] == 1 or triton.cdiv(N, cfg[1]) <= _WS_COUNTERS
     )
 
 
@@ -166,7 +179,16 @@ def _launch_splitk(x, w, s, y, cfg):
     _, bn, bk, splits, warps, stages, m_pad = cfg
     M, K = x.shape
     N = w.shape[0]
-    assert M <= m_pad and _splitk_fits(N, cfg)
+    if M > m_pad or not _splitk_fits(N, cfg):
+        # A caller-supplied cfg may outgrow the table-sized scratch, and the scratch
+        # is exactly that size: refuse the launch instead of writing past it, and
+        # refuse it here, where a stripped ``assert`` under -O cannot skip the check.
+        # Measured off the unpacked tile settings, so a cfg that reached this launcher
+        # under some other family tag is no less bound by it.
+        raise ValueError(
+            f"wide W8A16 split-K launch out of range: M={M} N={N} cfg={cfg!r} needs "
+            f"{_splitk_need(N, bn, splits, m_pad)} fp32 partials of {_WS_FLOATS} prealloc'd"
+        )
     ws, cnt = _scratch(x.device, g._SLOT)
     g._w8a16_gemv_kernel[(triton.cdiv(N, bn), splits)](
         x,
@@ -291,6 +313,25 @@ TUNED = {
         3,
     ),  #                               3.8 us
 }
+
+# Split-K partial storage per slot: the widest multi-split plan this table can select,
+# today 2560x6144 at 64 rows and split 2 -> 80 n blocks x 2 splits x 64 rows x 32 wide
+# = 327680 fp32 = 1.25 MiB, where the flat 1 << 22 reserved 16 MiB. Only entries here
+# need the buffer: the tile family and the untuned fallback write no partials, a
+# single-split plan writes ``y`` directly, and a bucket-48 call runs the 64-row entry,
+# so every plan ``plan`` can return is covered by iterating the table. The family tag
+# filters the table here, and only here: what one of these launches needs is decided by
+# its tile settings alone (``_splitk_need``), so a cfg carried in under another tag is
+# measured the same way. A plan wider than this is a table change; an explicit cfg that
+# is simply too big is refused at launch.
+_WS_FLOATS = max(
+    (
+        _splitk_need(N, cfg[1], cfg[3], cfg[6])
+        for (N, _K, _mb), cfg in TUNED.items()
+        if cfg[0] == "splitk"
+    ),
+    default=0,
+)
 
 
 @functools.lru_cache(maxsize=256)
