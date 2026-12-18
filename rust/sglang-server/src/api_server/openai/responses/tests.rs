@@ -36,7 +36,7 @@ use tokio::task::JoinHandle;
 use tower::util::ServiceExt;
 
 use super::super::{AppState, routes};
-use super::tools::{declared_tools, replayed_identities};
+use super::tools::{custom_input_is_truncated, declared_tools, replayed_identities};
 use super::{
     ToolIdentities, chat_messages, decode_custom_tool_input, decode_custom_tool_input_prefix,
     encode_custom_tool_input, plan, response_events,
@@ -1188,6 +1188,28 @@ fn a_partial_custom_input_streams_only_fully_decodable_text() {
         decode_custom_tool_input(&encode_custom_tool_input(payload)),
         payload
     );
+
+    // A cap can end a call inside the object wrapper, or before any of it, while
+    // text that could never become that wrapper is the finished bare payload.
+    assert!(custom_input_is_truncated(r#"{"input":"hel"#));
+    assert!(custom_input_is_truncated("{"));
+    assert!(custom_input_is_truncated(""));
+    assert!(!custom_input_is_truncated(r#"{"input":"go"}"#));
+    for bare in [
+        "-",
+        "[",
+        "n",
+        "f",
+        "tr",
+        "t",
+        "{ this is a patch",
+        "*** Begin Patch",
+    ] {
+        assert!(
+            !custom_input_is_truncated(bare),
+            "{bare} never opened a wrapper"
+        );
+    }
 }
 
 /// A custom call streamed in fragments: each `custom_tool_call_input.delta` is
@@ -1923,6 +1945,317 @@ async fn an_ordinary_terminal_still_finalizes_the_open_call() {
         assert_eq!(output[1]["arguments"], r#"{"city":"Paris"}"#);
         assert_eq!(output[1]["call_id"], "fc");
     }
+}
+
+/// The cap can cut a custom call's shim envelope in half, and half an envelope is
+/// a call that never finished rather than one whose finished input contradicted
+/// what the client read: the payload already streamed stays streamed, the cut call
+/// gets no `done` and no output item to execute (the raw half-envelope is never
+/// invented as its input), the items that did finish keep their place, and the cap
+/// is the one and only terminal — `incomplete` on `max_output_tokens`.
+#[tokio::test]
+async fn a_length_stop_abandons_a_custom_call_it_cut_in_half() {
+    let request = json!({
+        "input": "patch",
+        "stream": true,
+        "tools": [
+            {"type": "function", "name": "get_weather", "parameters": {"type": "object"}},
+            {"type": "custom", "name": "edit"}
+        ],
+    });
+    let cases: [(&str, &[&str], &str); 4] = [
+        ("mid-payload", &[r#"{"input":"hel"#], "hel"),
+        ("mid-escape", &[r#"{"input":"hello"#, r#"\"#], "hello"),
+        (
+            "mid-unicode-escape",
+            &[r#"{"input":"hello"#, r#"\u00"#],
+            "hello",
+        ),
+        ("before-the-payload", &[r#"{"input":""#], ""),
+    ];
+    for (label, fragments, streamed) in cases {
+        let mut frames = vec![
+            json!({
+                "choices": [{"index": 0, "delta": {"content": "working"}}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+            })
+            .to_string(),
+            call_chunk(0, Some("keep"), Some("get_weather"), r#"{"city":"Paris"}"#).to_string(),
+            call_chunk(1, Some("done"), Some("edit"), r#"{"input":"go"}"#).to_string(),
+        ];
+        for (offset, fragment) in fragments.iter().enumerate() {
+            frames.push(
+                call_chunk(
+                    2,
+                    (offset == 0).then_some("cut"),
+                    (offset == 0).then_some("edit"),
+                    fragment,
+                )
+                .to_string(),
+            );
+        }
+        frames.push("[DONE]".to_owned());
+        let (seen, polled) = translate_frames(request.clone(), frames, Some("length")).await;
+        assert_eq!(polled, 4 + fragments.len(), "the stream is read to the end");
+        let kinds = kinds(&seen);
+        assert_eq!(
+            kinds.last().copied(),
+            Some("response.incomplete"),
+            "{label}: {kinds:?}"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| **kind == "response.incomplete")
+                .count(),
+            1,
+            "{label}: the cap is one terminal, {kinds:?}"
+        );
+        assert!(
+            !kinds.contains(&"response.failed") && !kinds.contains(&"response.completed"),
+            "{label}: a capped turn neither fails nor finishes: {kinds:?}"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| **kind == "response.output_item.done")
+                .count(),
+            3,
+            "{label}: the commentary and the two finished calls close, the cut one does not: {kinds:?}"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| **kind == "response.custom_tool_call_input.done")
+                .count(),
+            1,
+            "{label}: only the finished call reports an input: {kinds:?}"
+        );
+        let cut = seen
+            .iter()
+            .rev()
+            .find(|(kind, _)| kind == "response.output_item.added")
+            .unwrap()
+            .1["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let payload: String = seen
+            .iter()
+            .filter(|(kind, payload)| {
+                kind == "response.custom_tool_call_input.delta"
+                    && payload["item_id"].as_str() == Some(cut.as_str())
+            })
+            .map(|(_, payload)| payload["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            payload, *streamed,
+            "{label}: the partial input the client read is exactly what streamed"
+        );
+        let terminal = &seen.last().unwrap().1["response"];
+        assert_eq!(terminal["status"], "incomplete", "{label}");
+        assert_eq!(
+            terminal["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert!(
+            terminal["error"].is_null(),
+            "{label}: {}",
+            terminal["error"]
+        );
+        assert_eq!(
+            terminal["usage"]["total_tokens"], 6,
+            "{label}: usage is not lost"
+        );
+        let output = terminal["output"].as_array().unwrap();
+        assert_eq!(output.len(), 3, "{label}: {output:?}");
+        assert_eq!(output[0]["content"][0]["text"], "working", "{label}");
+        assert_eq!(output[1]["arguments"], r#"{"city":"Paris"}"#, "{label}");
+        assert_eq!(output[2]["call_id"], "done", "{label}");
+        assert_eq!(output[2]["input"], "go", "{label}");
+        assert!(
+            output.iter().all(|item| item["call_id"] != "cut"),
+            "{label}: a call cut mid-envelope is no one's executable item: {output:?}"
+        );
+    }
+
+    // The controls: a call whose last fragment closes the envelope, and ones whose
+    // model never meant the wrapper at all, are finished calls. They complete out
+    // of a turn the cap still ends incomplete — even text JSON reads as a value
+    // that merely stopped early (`-`, `[`, `tr`).
+    let controls: [(&str, &[&str], &str); 6] = [
+        (
+            "the envelope closes",
+            &[r#"{"input":"hel"#, r#"lo"}"#],
+            "hello",
+        ),
+        (
+            "the wrapper was never sent",
+            &["*** Begin Patch"],
+            "*** Begin Patch",
+        ),
+        (
+            "the wrapper was never meant",
+            &["{ this is a patch"],
+            "{ this is a patch",
+        ),
+        ("a lone minus", &["-"], "-"),
+        ("a lone bracket", &["["], "["),
+        ("half a literal", &["tr"], "tr"),
+    ];
+    for (label, fragments, input) in controls {
+        let mut frames = vec![call_chunk(0, Some("cut"), Some("edit"), fragments[0]).to_string()];
+        for fragment in &fragments[1..] {
+            frames.push(call_chunk(0, None, None, fragment).to_string());
+        }
+        let (seen, _) = translate_frames(request.clone(), frames, Some("length")).await;
+        let kinds = kinds(&seen);
+        assert!(
+            kinds.contains(&"response.custom_tool_call_input.done")
+                && kinds.contains(&"response.output_item.done"),
+            "{label}: a call the cap let finish does finish: {kinds:?}"
+        );
+        let terminal = &seen.last().unwrap().1["response"];
+        assert_eq!(terminal["status"], "incomplete", "{label}: {kinds:?}");
+        assert_eq!(terminal["output"][0]["input"], input, "{label}");
+        assert_eq!(terminal["output"][0]["call_id"], "cut", "{label}");
+    }
+}
+
+/// Only the call the cap cut in half goes missing. The calls opened behind it keep
+/// the indexes they were opened at and close as usual, and a call whose arguments
+/// never got past their opening fragment reports no empty input either.
+#[tokio::test]
+async fn a_cap_cut_omits_only_its_own_custom_call() {
+    let request = json!({
+        "input": "patch",
+        "stream": true,
+        "tools": [
+            {"type": "function", "name": "get_weather", "parameters": {"type": "object"}},
+            {"type": "custom", "name": "edit"}
+        ],
+    });
+    for (label, cut, kept, finished) in [
+        (
+            "half an envelope first",
+            call_chunk(0, Some("cut"), Some("edit"), r#"{"input":"hel"#),
+            call_chunk(1, Some("keep"), Some("edit"), r#"{"input":"go"}"#),
+            "go",
+        ),
+        (
+            "no envelope at all first",
+            call_chunk(0, Some("cut"), Some("edit"), ""),
+            call_chunk(1, Some("keep"), Some("get_weather"), r#"{"city":"Paris"}"#),
+            r#"{"city":"Paris"}"#,
+        ),
+    ] {
+        let (seen, _) = translate_frames(
+            request.clone(),
+            vec![cut.to_string(), kept.to_string(), "[DONE]".to_owned()],
+            Some("length"),
+        )
+        .await;
+        let kinds = kinds(&seen);
+        assert_eq!(
+            kinds.last().copied(),
+            Some("response.incomplete"),
+            "{label}: {kinds:?}"
+        );
+        assert!(
+            !kinds.contains(&"response.failed") && !kinds.contains(&"response.completed"),
+            "{label}: a capped turn neither fails nor finishes: {kinds:?}"
+        );
+        let added: Vec<&Value> = seen
+            .iter()
+            .filter(|(kind, _)| kind == "response.output_item.added")
+            .map(|(_, payload)| payload)
+            .collect();
+        let closed: Vec<&Value> = seen
+            .iter()
+            .filter(|(kind, _)| kind == "response.output_item.done")
+            .map(|(_, payload)| payload)
+            .collect();
+        assert_eq!(
+            closed.len(),
+            1,
+            "{label}: the call behind the cut closes: {kinds:?}"
+        );
+        assert_eq!(
+            closed[0]["output_index"], added[1]["output_index"],
+            "{label}: the kept call keeps the index it opened at: {added:?} {closed:?}"
+        );
+        let cut_id = added[0]["item"]["id"].as_str().unwrap();
+        assert_eq!(closed[0]["item"]["call_id"], "keep", "{label}");
+        assert_eq!(
+            closed[0]["item"]["input"]
+                .as_str()
+                .or(closed[0]["item"]["arguments"].as_str()),
+            Some(finished),
+            "{label}: {}",
+            closed[0]["item"]
+        );
+        assert!(
+            seen.iter().all(|(kind, payload)| {
+                kind != "response.custom_tool_call_input.done" || payload["item_id"] != cut_id
+            }),
+            "{label}: the cut call invents no input: {seen:?}"
+        );
+        let terminal = &seen.last().unwrap().1["response"];
+        assert_eq!(terminal["output"].as_array().unwrap().len(), 1, "{label}");
+        assert_eq!(
+            terminal["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+    }
+}
+
+/// A cap does not launder a real conflict: a custom call that finished with an
+/// input contradicting what the client already read still fails the turn, and the
+/// conflict — not the token cap — is why, exactly as at a stop.
+#[tokio::test]
+async fn a_conflicting_custom_input_still_fails_at_a_token_limit() {
+    let (seen, _) = translate_frames(
+        json!({
+            "input": "patch",
+            "stream": true,
+            "tools": [{"type": "custom", "name": "edit"}],
+        }),
+        vec![
+            // A duplicate key: the prefix streamed `hello`, the finished call is `other`.
+            call_chunk(
+                0,
+                Some("a"),
+                Some("edit"),
+                r#"{"input":"hello","input":"other"}"#,
+            )
+            .to_string(),
+            "[DONE]".to_owned(),
+        ],
+        Some("length"),
+    )
+    .await;
+    let kinds = kinds(&seen);
+    assert_eq!(
+        kinds.last().copied(),
+        Some("response.failed"),
+        "the conflict stays the reason: {kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&"response.incomplete"),
+        "a contradicted input is not reported as a capped answer: {kinds:?}"
+    );
+    let terminal = &seen.last().unwrap().1["response"];
+    assert_eq!(terminal["status"], "failed");
+    assert_eq!(
+        terminal["error"]["message"],
+        "Custom tool input conflicts with its streamed prefix."
+    );
+    assert!(
+        terminal["incomplete_details"].is_null(),
+        "an answer that failed carries no cap: {}",
+        terminal
+    );
+    assert_eq!(terminal["output"], json!([]), "nothing closed cleanly");
 }
 
 /// A call's arguments can be split by the very newline some detectors put between
