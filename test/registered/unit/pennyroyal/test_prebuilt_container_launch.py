@@ -12,6 +12,7 @@ import csv
 import itertools
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -74,6 +75,20 @@ CONTROLLED = (
     "SGLANG_PLE_EARLY_READ",
     "SGLANG_PLE_DIRECT_FILL",
     "SGLANG_SM12X_PACKED_SCALE_CACHE",
+    # The tested internal group of the qualified single-device FR-Spec launch:
+    # the checks below say what the one eligible launch defaults every name to
+    # and what every other launch leaves it, so none may leak in from a
+    # developer's shell.
+    "SGLANG_PENNY_M16_BOTH",
+    "SGLANG_PENNY_GDN_BA_C1",
+    "SGLANG_PENNY_GDN_BA_C2",
+    "SGLANG_PENNY_QSA_DIRECT",
+    "SGLANG_QSA_META_PAGE_PARALLEL",
+    "SGLANG_PENNY_SHARE_MOE_4096",
+    "SGLANG_PENNY_EARLY_DRAFT_SHARE",
+    "SGLANG_TRITON_PDL",
+    "SGLANG_ADAPTIVE_TARGET_AUTOTUNE",
+    "SGLANG_PENNY_W4_SAMPLER_DIR",
     "SERVED_MODEL_NAME",
     "QWEN_J_WIDE_FP8LIN",
     "QWEN_EP_HC_WIDE",
@@ -1238,6 +1253,22 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
     # The two-card evidence is community, not a Penny qualification.
     flags = ("wide_fp8lin", "hc_wide", "wide_lmhead", "mqa_grp")
     qualified = {name: "1" for name in flags}
+    # The tested internal group and the two report flags of the qualified
+    # single-device launch: they ride the one eligible selection -- TP1, the
+    # packed runner, the fixed-w4 width -- with it, and nothing reaches any
+    # other launch. The capacity and width pair moves with the same topology.
+    tested_group = (
+        "penny_m16_both",
+        "penny_gdn_ba_c1",
+        "penny_gdn_ba_c2",
+        "penny_qsa_direct",
+        "qsa_meta_page_parallel",
+        "penny_share_moe_4096",
+        "penny_early_draft_share",
+        "triton_pdl",
+        "adaptive_target_autotune",
+        "w4_sampler_dir",
+    )
 
     def frspec_routes(tp: str):
         """(label, launch kwargs) for TP1/TP2/TP3 across native, built-in, mounted."""
@@ -1279,18 +1310,98 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
                 qualified if tp in ("1", "2") else {name: "unset" for name in flags}
             )
             assert {name: server_env[name] for name in flags} == expect, (label, tp)
+            # The qualified single-device capacity and width, and the fallbacks
+            # every other topology has always carried.
+            single_device = tp == "1"
+            assert argv_after(argv, "--max-running-requests") == (
+                "7" if single_device else "4"
+            ), (label, tp)
+            assert argv_after(argv, "--max-mamba-cache-size") == (
+                "36" if single_device else "24"
+            ), (label, tp)
+            assert argv_after(argv, "--speculative-num-steps") == (
+                "3" if single_device else "7"
+            ), (label, tp)
+            assert argv_after(argv, "--speculative-num-draft-tokens") == (
+                "4" if single_device else "8"
+            ), (label, tp)
+            assert argv_after(argv, "--speculative-adaptive-config").endswith(
+                "adaptive-next-fixed-w4.json" if single_device else "adaptive-next.json"
+            ), (label, tp)
+            # The tested group and its report flags ride the eligible launch
+            # alone; every other launch leaves every name as it found it.
+            group = {name: "1" for name in tested_group} | {"w4_sampler_dir": "package"}
+            expect_group = (
+                group if single_device else dict.fromkeys(tested_group, "__unset__")
+            )
+            assert {name: server_env[name] for name in tested_group} == expect_group, (
+                label,
+                tp,
+                server_env,
+            )
+            for report_flag in ("--enable-strict-thinking", "--enable-cache-report"):
+                assert (report_flag in argv) == single_device, (label, tp, report_flag)
 
     # An operator opt-out on one lever is carried verbatim and never re-defaulted,
-    # while the untouched levers still take the qualified TP1 value.
+    # while the untouched levers still take the qualified TP1 value; the same is
+    # true of one tested-group name, whose opt-out does not touch eligibility.
     result, _, opted, _ = launch(
         tmp_path,
         RECIPES / "serve-flash-next-frspec.sh",
         through_entrypoint=False,
-        env=qualified_env(tmp_path, QWEN_J_WIDE_FP8LIN="0", QWEN_A_MQA_DEC_GRP="1"),
+        env=qualified_env(
+            tmp_path,
+            QWEN_J_WIDE_FP8LIN="0",
+            QWEN_A_MQA_DEC_GRP="1",
+            SGLANG_TRITON_PDL="0",
+            SGLANG_PENNY_W4_SAMPLER_DIR="/opt/w4-sampler",
+        ),
     )
     assert result.returncode == 0, result.stderr
     assert opted["wide_fp8lin"] == "0" and opted["mqa_grp"] == "1", opted
     assert opted["hc_wide"] == "1" and opted["wide_lmhead"] == "1", opted
+    assert (
+        opted["triton_pdl"] == "0" and opted["w4_sampler_dir"] == "/opt/w4-sampler"
+    ), opted
+    assert opted["penny_m16_both"] == "1", opted
+
+    # A width chosen against the qualified default, on either route and in either
+    # file form, is the launch that choice always was: the tiered widths, no
+    # report flags and no group. A default-scales runner at TP1 is the same
+    # opt-out by runner. The capacity default belongs to the topology, not to
+    # the width, and stays where the device qualified it.
+    tiered_mounted = (
+        prepared_config(tmp_path, "start-flash-next-frspec.sh", policy="tiered")
+        / "start-flash-next-frspec.sh"
+    )
+    for label, startup, kwargs, preset in (
+        (
+            "exported tiered",
+            RECIPES / "serve-flash-next-frspec.sh",
+            {"through_entrypoint": False},
+            {"PENNY_MTP_POLICY": "tiered"},
+        ),
+        ("mounted tiered", tiered_mounted, {}, {}),
+        (
+            "raw runner",
+            RECIPES / "serve-flash-next-frspec.sh",
+            {"through_entrypoint": False},
+            {"PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4"},
+        ),
+    ):
+        result, argv, server_env, _ = launch(
+            tmp_path, startup, env=qualified_env(tmp_path, **preset), **kwargs
+        )
+        assert result.returncode == 0, (label, result.stderr)
+        assert "--enable-strict-thinking" not in argv, label
+        assert "--enable-cache-report" not in argv, label
+        assert {name: server_env[name] for name in tested_group} == dict.fromkeys(
+            tested_group, "__unset__"
+        ), (label, server_env)
+        assert argv_after(argv, "--max-running-requests") == "7", label
+        assert argv_after(argv, "--max-mamba-cache-size") == "36", label
+        expected_steps = "7" if "tiered" in label else "3"
+        assert argv_after(argv, "--speculative-num-steps") == expected_steps, label
 
 
 def test_the_tp2_control_and_a_single_lever_opt_out_reach_the_server(tmp_path):
@@ -1928,6 +2039,19 @@ exec "$REPO_ROOT/.venv/bin/sglang" "${server[@]}"
         'printf "ple_early_read=%s\\n" "${SGLANG_PLE_EARLY_READ-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "ple_direct_fill=%s\\n" "${SGLANG_PLE_DIRECT_FILL-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "packed_scale_cache=%s\\n" "${SGLANG_SM12X_PACKED_SCALE_CACHE-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        # The tested internal group as the server receives it: the eligible
+        # launch defaults every name, and every other launch leaves every name
+        # exactly as it arrived, unset (__unset__) or explicitly blank.
+        'printf "penny_m16_both=%s\\n" "${SGLANG_PENNY_M16_BOTH-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "penny_gdn_ba_c1=%s\\n" "${SGLANG_PENNY_GDN_BA_C1-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "penny_gdn_ba_c2=%s\\n" "${SGLANG_PENNY_GDN_BA_C2-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "penny_qsa_direct=%s\\n" "${SGLANG_PENNY_QSA_DIRECT-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "qsa_meta_page_parallel=%s\\n" "${SGLANG_QSA_META_PAGE_PARALLEL-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "penny_share_moe_4096=%s\\n" "${SGLANG_PENNY_SHARE_MOE_4096-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "penny_early_draft_share=%s\\n" "${SGLANG_PENNY_EARLY_DRAFT_SHARE-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "triton_pdl=%s\\n" "${SGLANG_TRITON_PDL-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "adaptive_target_autotune=%s\\n" "${SGLANG_ADAPTIVE_TARGET_AUTOTUNE-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
+        'printf "w4_sampler_dir=%s\\n" "${SGLANG_PENNY_W4_SAMPLER_DIR-__unset__}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "tokenizers_parallelism=%s\\n" "${TOKENIZERS_PARALLELISM:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "alloc_alias=%s\\n" "${PYTORCH_ALLOC_CONF:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
     )
@@ -2046,9 +2170,15 @@ def prepared_config(
         if policy is not None:
             # The settings block, not the shell, is where a container operator
             # chooses the width policy: this is the edit ./configure-penny makes.
-            assert "PENNY_MTP_POLICY=tiered\n" in text, name
-            text = text.replace(
-                "PENNY_MTP_POLICY=tiered\n", f"PENNY_MTP_POLICY={policy}\n"
+            # The FR-Spec file ships the line blank (the image resolves it) and
+            # the plain file ships it as the tiered default; either way the one
+            # settings-block line is what gets written.
+            stated = re.search(r"(?m)^PENNY_MTP_POLICY=.*$", text)
+            assert stated, name
+            text = (
+                text[: stated.start()]
+                + f"PENNY_MTP_POLICY={policy}"
+                + text[stated.end() :]
             )
         assert f'TARGET_MODEL="{target}"' in text, name
         assert f"NIXL={nixl}\n" in text, name

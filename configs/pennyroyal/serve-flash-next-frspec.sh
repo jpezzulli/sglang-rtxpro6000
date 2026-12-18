@@ -79,6 +79,22 @@ if [[ ! "$HICACHE_SIZE_GB" =~ ^[1-9][0-9]*$ ]]; then
   echo "PENNY_HICACHE_SIZE_GB must be a positive integer number of GB, got '$HICACHE_SIZE_GB'" >&2
   exit 1
 fi
+# TP1 is the qualified default; TP_SIZE=2 opts into the two-GPU experimental
+# (not yet hardware-qualified) path: the NIXL namespace hashes tp_size, so
+# the two topologies can never share one cache root, and the FR-Spec
+# hot-vocab head is assembled across TP shards at startup (see
+# python/sglang/srt/speculative/hot_vocab.py). The topology is read and
+# validated here, ahead of every file whose answer it decides.
+TP_SIZE="${TP_SIZE:-1}"
+if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+  echo "TP_SIZE must be a positive integer" >&2
+  exit 1
+fi
+# Sourced here, before the capacity file and the policy selector, so the
+# single-device defaults exist when those files read the environment; the
+# call sites beside the launch line below are unchanged.
+source "$SCRIPT_DIR/qfn-execution.sh"
+pennyroyal_frspec_tp1_defaults "$TP_SIZE"
 source "$SCRIPT_DIR/chat-template.sh"
 source "$SCRIPT_DIR/request-capacity.sh"
 source "$SCRIPT_DIR/reasoning-effort.sh"
@@ -95,10 +111,11 @@ pennyroyal_version_banner
 # digest this file would have to keep current.
 TOKEN_MAP="$SCRIPT_DIR/frspec/flash-next-64k.pt"
 # The approved Next width policy ships as an ordinary --speculative-adaptive-config
-# file. PENNY_MTP_POLICY selects which policy that is — tiered (the default:
-# W8 = steps 7 at C1, W4 = steps 3 at every batch of two or more), adaptive (the
-# v3.0.2 policy, whose C1 candidates move under the existing hold and backoff)
-# or fixed-w4 (steps 3 everywhere) — and the same setting selects the launch
+# file. PENNY_MTP_POLICY selects which policy that is — tiered (W8 = steps 7 at
+# C1, W4 = steps 3 at every batch of two or more, the selector's own fallback),
+# adaptive (the v3.0.2 policy, whose C1 candidates move under the existing hold
+# and backoff) or fixed-w4 (steps 3 everywhere, this launch's single-device
+# default when nobody chooses) — and the same setting selects the launch
 # maximum that can carry it, because a candidate wider than the launch width is
 # refused, not resized, under captured graphs. The wider launch states keep the
 # BS1 decode bucket, which the default spec-decode capture list already keeps.
@@ -108,22 +125,11 @@ source "$SCRIPT_DIR/mtp-policy.sh"
 
 CONTEXT_LENGTH=524288
 PAGE_SIZE=64
-# TP1 is the qualified default; TP_SIZE=2 opts into the two-GPU experimental
-# (not yet hardware-qualified) path: the NIXL namespace hashes tp_size, so
-# the two topologies can never share one cache root, and the FR-Spec
-# hot-vocab head is assembled across TP shards at startup (see
-# python/sglang/srt/speculative/hot_vocab.py).
-TP_SIZE="${TP_SIZE:-1}"
-if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
-  echo "TP_SIZE must be a positive integer" >&2
-  exit 1
-fi
 # Select the qualified Flash-Next execution paths (TP-aware; see the helper). This
 # call site is the one the two-card report measured, so it names its profile: that
 # is what claims the TP2 SM12x runner, the four wide levers and the 0.94 fraction as
 # one set, and the plain NEXTN wrapper beside it passes nothing and keeps the policy
 # it always had.
-source "$SCRIPT_DIR/qfn-execution.sh"
 pennyroyal_select_wide_verify "$TP_SIZE" frspec
 # An image only carries the launch code it was built with, and the helper here is the
 # image's. An image published before the expert-scale selector resolves that selection
@@ -146,6 +152,11 @@ if [[ "$penny_moe_runner_requested" == flashinfer_sm12x_nvfp4_penny &&
   exit 1
 fi
 pennyroyal_frspec_mem_fraction "$TP_SIZE"
+# The tested internal group and the two extra arguments of the one eligible
+# selection (TP1, packed runner, fixed W4), decided after the selectors and
+# before the namespace fields and the launch line are built. Every other
+# selection exports nothing here and appends nothing below.
+pennyroyal_frspec_tested_settings "$TP_SIZE"
 COMPUTE_DTYPE=bfloat16
 KV_DTYPE=fp8_e4m3
 MAMBA_SSM_DTYPE=bfloat16
@@ -353,6 +364,8 @@ launch_args=(serve \
   --chat-template "$CHAT_TEMPLATE" --image-processor-backend "$IMAGE_PROCESSOR_BACKEND" \
   "${PENNY_MM_PREPROCESS_CACHE_ARGS[@]}" \
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+  # The thinking-filter and cache-report arguments of the tested selection only.
+  "${PENNY_FRSPEC_TESTED_ARGS[@]}" \
   --enable-request-time-stats-logging --enable-metrics \
   --default-chat-template-kwargs "$DEFAULT_CHAT_TEMPLATE_KWARGS" \
   --speculative-algorithm NEXTN --speculative-num-steps "$PENNY_MTP_SPEC_STEPS" \

@@ -556,6 +556,210 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
                 self.assertIn('pennyroyal_select_wide_verify "$TP_SIZE" frspec', text)
                 self.assertIn('pennyroyal_frspec_moe_runner "$TP_SIZE" frspec', text)
 
+    # The tested internal group of the qualified single-device FR-Spec launch:
+    # nine switches defaulting on, and the sampler directory defaulting to the
+    # shipped resolution, all selected by one helper for one eligible launch.
+    TESTED_NAMES = (
+        "SGLANG_PENNY_M16_BOTH",
+        "SGLANG_PENNY_GDN_BA_C1",
+        "SGLANG_PENNY_GDN_BA_C2",
+        "SGLANG_PENNY_QSA_DIRECT",
+        "SGLANG_QSA_META_PAGE_PARALLEL",
+        "SGLANG_PENNY_SHARE_MOE_4096",
+        "SGLANG_PENNY_EARLY_DRAFT_SHARE",
+        "SGLANG_TRITON_PDL",
+        "SGLANG_ADAPTIVE_TARGET_AUTOTUNE",
+        "SGLANG_PENNY_W4_SAMPLER_DIR",
+    )
+
+    def _tested_settings(
+        self, tp: str, preset: dict[str, str] = {}, policy: str | None = "fixed-w4"
+    ) -> tuple[dict[str, str], int]:
+        """The group and report-flag count one selection leaves behind.
+
+        The runner is resolved exactly as both FR-Spec entry points resolve it,
+        the policy is the caller's resolved value (None names nothing at all),
+        and the settings helper answers for the launch line. A name the helper
+        exported is reported as its value; one it left alone as __absent__.
+        """
+        import subprocess
+
+        helper = CONFIGS / "qfn-execution.sh"
+        controlled = self.TESTED_NAMES + (
+            "PENNY_MTP_POLICY",
+            "PENNY_MOE_RUNNER_BACKEND",
+        )
+        prelude = "; ".join(
+            [f"unset {name}" for name in controlled]
+            + [f"export {name}={shlex.quote(value)}" for name, value in preset.items()]
+            + (
+                []
+                if policy is None
+                else [f"export PENNY_MTP_POLICY={shlex.quote(policy)}"]
+            )
+        )
+        script = (
+            f'set -euo pipefail; {prelude}; source "{helper}"; '
+            f"pennyroyal_frspec_moe_runner {tp} frspec; "
+            f"pennyroyal_frspec_tested_settings {tp}; "
+            "for name in "
+            + " ".join(self.TESTED_NAMES)
+            + '; do printf "%s=%s " "$name" '
+            '"${!name-__absent__}"; done; '
+            'printf "flags=%s" "${#PENNY_FRSPEC_TESTED_ARGS[@]}"'
+        )
+        run = subprocess.run(
+            ["bash", "-c", script, "bash"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        resolved = dict(pair.split("=", 1) for pair in run.stdout.split())
+        group = {name: resolved[name] for name in self.TESTED_NAMES}
+        return group, int(resolved["flags"])
+
+    def _resolved_capacity(self, tp: str, preset: dict[str, str] = {}) -> str:
+        """Capacity and policy as a FR-Spec launch reads them after the defaults.
+
+        The shipped call order verbatim: the defaults first, then the real
+        request-capacity.sh and mtp-policy.sh, so this is the answer a launch
+        line and a cache namespace would be built from.
+        """
+        import subprocess
+
+        helper = CONFIGS / "qfn-execution.sh"
+        controlled = (
+            "MAX_RUNNING_REQUESTS",
+            "MAX_MAMBA_CACHE_SIZE",
+            "PENNY_MTP_POLICY",
+        )
+        prelude = "; ".join(
+            [f"unset {name}" for name in controlled]
+            + [f"export {name}={shlex.quote(value)}" for name, value in preset.items()]
+        )
+        script = (
+            f'set -euo pipefail; {prelude}; source "{helper}"; '
+            f"pennyroyal_frspec_tp1_defaults {tp}; "
+            f'source "{CONFIGS}/request-capacity.sh"; '
+            f'source "{CONFIGS}/mtp-policy.sh"; '
+            'printf "%s %s %s" "$MAX_RUNNING_REQUESTS" "$MAX_MAMBA_CACHE_SIZE" '
+            '"$PENNY_MTP_POLICY"'
+        )
+        run = subprocess.run(
+            ["bash", "-c", script, "bash"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
+    def test_the_single_device_capacity_and_width_default_once_per_topology(self):
+        # The pair and width this candidate qualified at on the single device,
+        # chosen before the capacity file and the policy selector so the launch
+        # line, the hashes and the NIXL identity are all derived from one
+        # decision. Every other topology keeps those files' own fallbacks -- TP2
+        # stays tiered 4/24 -- and an explicit value, blank or kept from a
+        # retained startup file, is never replaced by a default.
+        self.assertEqual(self._resolved_capacity("1"), "7 36 fixed-w4")
+        # The exported-blank form a Compose passthrough or a blank settings line
+        # produces: 'not chosen', exactly like an unset name.
+        self.assertEqual(
+            self._resolved_capacity(
+                "1",
+                {
+                    "MAX_RUNNING_REQUESTS": "",
+                    "MAX_MAMBA_CACHE_SIZE": "",
+                    "PENNY_MTP_POLICY": "",
+                },
+            ),
+            "7 36 fixed-w4",
+        )
+        self.assertEqual(
+            self._resolved_capacity(
+                "1",
+                {
+                    "MAX_RUNNING_REQUESTS": "4",
+                    "MAX_MAMBA_CACHE_SIZE": "24",
+                    "PENNY_MTP_POLICY": "adaptive",
+                },
+            ),
+            "4 24 adaptive",
+        )
+        for tp in ("2", "3", "8"):
+            with self.subTest(tp=tp):
+                self.assertEqual(self._resolved_capacity(tp), "4 24 tiered")
+        # And both FR-Spec entry points make that call ahead of both files.
+        for launcher in FRSPEC_LAUNCHERS:
+            text = self.text(launcher)
+            with self.subTest(launcher=str(launcher)):
+                self.assertLess(
+                    text.index("pennyroyal_frspec_tp1_defaults"),
+                    text.index("request-capacity.sh"),
+                )
+                self.assertLess(
+                    text.index("pennyroyal_frspec_tp1_defaults"),
+                    text.index("mtp-policy.sh"),
+                )
+
+    def test_the_tested_settings_follow_only_the_qualified_selection(self):
+        # One eligible launch: the single device, the packed runner and the
+        # fixed W4 width together. The nine names default on and the sampler
+        # directory defaults to the shipped resolution; every other selection --
+        # tiered or adaptive width, the default-scales runner, any wider TP --
+        # exports none of the group and adds neither report flag. An explicit
+        # developer value survives in either direction, and a blank is 'not
+        # chosen' like every other launch default here.
+        eligible = {name: "1" for name in self.TESTED_NAMES} | {
+            "SGLANG_PENNY_W4_SAMPLER_DIR": "package"
+        }
+        group, flags = self._tested_settings("1")
+        self.assertEqual(group, eligible)
+        self.assertEqual(flags, 2)
+        absent = {name: "__absent__" for name in self.TESTED_NAMES}
+        for label, args in {
+            "tiered": {"policy": "tiered"},
+            "adaptive": {"policy": "adaptive"},
+            "unset policy": {"policy": None},
+            "raw runner": {
+                "preset": {"PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4"}
+            },
+            "cutlass runner": {
+                "preset": {"PENNY_MOE_RUNNER_BACKEND": "flashinfer_cutlass"}
+            },
+        }.items():
+            with self.subTest(opt_out=label):
+                group, flags = self._tested_settings("1", **args)
+                self.assertEqual(group, absent, label)
+                self.assertEqual(flags, 0, label)
+        for tp in ("2", "3"):
+            with self.subTest(tp=tp):
+                # Wider than the single device the group was measured on: no
+                # export, whatever else the launch selects.
+                group, flags = self._tested_settings(tp, policy="tiered")
+                self.assertEqual(group, absent)
+                self.assertEqual(flags, 0)
+        opted_group, opted_flags = self._tested_settings(
+            "1",
+            {
+                "SGLANG_TRITON_PDL": "0",
+                "SGLANG_PENNY_W4_SAMPLER_DIR": "/opt/w4-sampler",
+            },
+        )
+        self.assertEqual(opted_group["SGLANG_TRITON_PDL"], "0")
+        self.assertEqual(opted_group["SGLANG_PENNY_W4_SAMPLER_DIR"], "/opt/w4-sampler")
+        self.assertEqual(opted_group["SGLANG_PENNY_M16_BOTH"], "1")
+        self.assertEqual(opted_flags, 2)
+        blank, _ = self._tested_settings("1", {"SGLANG_TRITON_PDL": ""})
+        self.assertEqual(blank["SGLANG_TRITON_PDL"], "1")
+        # The report flags ride the two entry points' launch lines through the
+        # one array the helper fills, so no route can carry one flag alone.
+        for launcher in FRSPEC_LAUNCHERS:
+            text = self.text(launcher)
+            with self.subTest(launcher=str(launcher)):
+                self.assertIn('"${PENNY_FRSPEC_TESTED_ARGS[@]}"', text)
+
     def test_the_two_rank_promotion_is_the_frspec_call_site_not_the_helper(self):
         # The plain NEXTN wrappers share this helper and share the levers, but they
         # keep their own 0.981 and were in no two-card report, so they must keep the

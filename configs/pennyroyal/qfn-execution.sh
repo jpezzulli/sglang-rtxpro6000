@@ -4,7 +4,9 @@
 # tensor-parallel-dependent choices the maintained launchers must make so a
 # distinct install on the supported platform reproduces them without a
 # host-specific wrapper, and so a topology with no measurement of its own keeps a
-# supported fallback rather than a default taken from a narrower launch. One
+# supported fallback rather than a default taken from a narrower launch. The
+# single-GPU FR-Spec launch adds two choices of its own below, at
+# pennyroyal_frspec_tp1_defaults and pennyroyal_frspec_tested_settings. One
 # further choice, topology-independent, is exported when the file is read: see the
 # bottom of this file.
 #
@@ -152,6 +154,55 @@ pennyroyal_frspec_mem_fraction() {
     profile_fraction=0.94
   fi
   export PENNY_MEM_FRACTION_STATIC="$profile_fraction"
+}
+
+# The single-GPU FR-Spec capacity and width defaults: seven requests, thirty-six
+# recurrent-state slots and the fixed W4 policy. Call this before sourcing
+# request-capacity.sh and mtp-policy.sh; those files keep their own fallbacks
+# for every other call and read unset and blank as 'not chosen', exactly as
+# this function does -- an exported or settings-block value is never replaced.
+# Every topology other than TP1 is untouched: the two-rank launch stays the
+# tiered 4/24 launch its field report measured, and the blanks an older image
+# cannot resolve fall back to 4/24 tiered on its own helpers.
+pennyroyal_frspec_tp1_defaults() {
+  local tp_size="${1:-1}"
+  case "$tp_size" in
+    1) ;;
+    *) return 0 ;;
+  esac
+  MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-7}"
+  MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-36}"
+  PENNY_MTP_POLICY="${PENNY_MTP_POLICY:-fixed-w4}"
+}
+
+# The tested internal group of the one launch this release is selected on:
+# TP1 with the packed SM12x runner and the fixed W4 policy, read from the
+# resolved values. Tiered or adaptive width, the default-scales runner and any
+# wider topology export none of the group and add no arguments. Each name is
+# defaulted only when unset or blank, so an explicit developer value -- the
+# sampler directory included -- reaches the runtime untouched; the sampler
+# default names the shipped resolution, not a path. --enable-strict-thinking
+# (which influences token filtering) and --enable-cache-report travel as one
+# array the entry points append to the launch line. None of these names is a
+# NIXL namespace field, and the helper runs before any argument, hash or cache
+# identity is derived.
+pennyroyal_frspec_tested_settings() {
+  local tp_size="${1:-1}"
+  PENNY_FRSPEC_TESTED_ARGS=()
+  if [[ "$tp_size" == 1 && "${PENNY_MTP_POLICY:-}" == fixed-w4 &&
+        "${PENNY_MOE_RUNNER_BACKEND:-}" == flashinfer_sm12x_nvfp4_penny ]]; then
+    export SGLANG_PENNY_M16_BOTH="${SGLANG_PENNY_M16_BOTH:-1}"
+    export SGLANG_PENNY_GDN_BA_C1="${SGLANG_PENNY_GDN_BA_C1:-1}"
+    export SGLANG_PENNY_GDN_BA_C2="${SGLANG_PENNY_GDN_BA_C2:-1}"
+    export SGLANG_PENNY_QSA_DIRECT="${SGLANG_PENNY_QSA_DIRECT:-1}"
+    export SGLANG_QSA_META_PAGE_PARALLEL="${SGLANG_QSA_META_PAGE_PARALLEL:-1}"
+    export SGLANG_PENNY_SHARE_MOE_4096="${SGLANG_PENNY_SHARE_MOE_4096:-1}"
+    export SGLANG_PENNY_EARLY_DRAFT_SHARE="${SGLANG_PENNY_EARLY_DRAFT_SHARE:-1}"
+    export SGLANG_TRITON_PDL="${SGLANG_TRITON_PDL:-1}"
+    export SGLANG_ADAPTIVE_TARGET_AUTOTUNE="${SGLANG_ADAPTIVE_TARGET_AUTOTUNE:-1}"
+    export SGLANG_PENNY_W4_SAMPLER_DIR="${SGLANG_PENNY_W4_SAMPLER_DIR:-package}"
+    PENNY_FRSPEC_TESTED_ARGS=(--enable-strict-thinking --enable-cache-report)
+  fi
 }
 
 # The serving path these recipes require, exported when this file is read rather
