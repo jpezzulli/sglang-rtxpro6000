@@ -56,7 +56,7 @@ BLOCK_SCALARS = {
     # variable and none of these capacity checks can build any argv at all.
     "PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4_penny",
     # Same for the static fraction the same helper selects from the topology.
-    "PENNY_MEM_FRACTION_STATIC": "0.975",
+    "PENNY_MEM_FRACTION_STATIC": "0.9733",
     "IMAGE_PROCESSOR_BACKEND": "pil",
     "CHAT_TEMPLATE": str(CONFIGS / "templates" / "froggeric-v22.5.jinja"),
     "TOKEN_MAP": str(CONFIGS / "frspec" / "flash-next-64k.pt"),

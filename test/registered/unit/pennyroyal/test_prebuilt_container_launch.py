@@ -656,7 +656,7 @@ def test_a_generated_frspec_launch_carries_the_qualified_load(tmp_path):
         tmp_path, startup, env=qualified_env(tmp_path)
     )
     assert result.returncode == 0, result.stderr
-    assert values_after(argv, "--mem-fraction-static") == ["0.975"], argv
+    assert values_after(argv, "--mem-fraction-static") == ["0.9733"], argv
     assert "--max-total-tokens" not in argv, argv
     assert server_env["bulk_load"] == "1", server_env
     assert server_env["bulk_page_cache"] == "1", server_env
@@ -1246,7 +1246,7 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
     # the prepared one on the two-rank
     # launch that report covered, the incumbent CUTLASS kernel above it because SM12x
     # admits no wider MoE shard), the four wide/grouped verify levers on at both of
-    # those topologies, and the static fraction the topology was measured at -- 0.975
+    # those topologies, and the static fraction the topology was measured at -- 0.9733
     # as the single device candidate default and 0.97 as the wider
     # answer it has carried, 0.94 exactly where the two-card report ran out of
     # memory at 0.97. A topology neither build carried keeps the runtime fallback.
@@ -1281,7 +1281,7 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
         ), edit
 
     for tp, runner, fraction, ranks in (
-        ("1", "flashinfer_sm12x_nvfp4_penny", "0.975", "1"),
+        ("1", "flashinfer_sm12x_nvfp4_penny", "0.9733", "1"),
         ("2", "flashinfer_sm12x_nvfp4", "0.94", "2"),
         ("3", "flashinfer_cutlass", "0.97", "3"),
     ):
