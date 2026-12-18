@@ -525,7 +525,8 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         )
 
     def test_the_frspec_static_fraction_follows_the_measured_topology(self):
-        # The FR-Spec launch defaults to 0.9682 on the single qualified device, and
+        # The FR-Spec launch defaults to 0.975, the candidate default for the
+        # single device, and
         # keeps the 0.97 it has carried on every wider launch. The two-rank recipe is
         # the exception the field report named: the same image at 0.97 died on the
         # rank with less headroom during a second cold prefill and ran the whole
@@ -535,8 +536,8 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         # and the wider launches, but still overridden by the two-rank 0.94. Only
         # those cases move, and only the FR-Spec launchers read the selection -- the
         # plain native-MTP recipe keeps its own 0.981.
-        self.assertEqual(self._resolve_fraction("1"), "0.9682")
-        self.assertEqual(self._resolve_fraction("1", profile_fraction=""), "0.9682")
+        self.assertEqual(self._resolve_fraction("1"), "0.975")
+        self.assertEqual(self._resolve_fraction("1", profile_fraction=""), "0.975")
         self.assertEqual(self._resolve_fraction("2"), "0.94")
         self.assertEqual(self._resolve_fraction("2", profile_fraction="0.961"), "0.94")
         self.assertEqual(self._resolve_fraction("1", profile_fraction="0.961"), "0.961")
@@ -1388,7 +1389,7 @@ class QualifiedRustServingPathTest(unittest.TestCase):
                     self.assertEqual(self._flag(argv, "--tp"), tp)
                     fraction = self._flag(argv, "--mem-fraction-static")
                     if launcher in FRSPEC_LAUNCHERS:
-                        self.assertEqual(fraction, {"1": "0.9682", "2": "0.94"}[tp])
+                        self.assertEqual(fraction, {"1": "0.975", "2": "0.94"}[tp])
                         self.assertEqual(
                             self._flag(argv, "--moe-runner-backend"),
                             (
