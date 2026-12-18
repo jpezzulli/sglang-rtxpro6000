@@ -224,12 +224,22 @@ impl MmFamilyProcessor for QwenVlProcessor {
         })
     }
 
-    fn layout(&self, input_ids: &[i32], items: &[Geometry]) -> Result<TokenLayout, String> {
+    fn layout(
+        &self,
+        input_ids: &[i32],
+        items: &[Geometry],
+        image_slots: Option<&[bool]>,
+    ) -> Result<TokenLayout, String> {
         let counts = items
             .iter()
             .map(|Geometry::Grid(grid)| self.tokens_per_image(grid))
             .collect::<Vec<_>>();
-        token_layout::layout_by_placeholder(input_ids, self.spec.image_token_id, &counts)
+        token_layout::layout_by_placeholder(
+            input_ids,
+            self.spec.image_token_id,
+            &counts,
+            image_slots,
+        )
     }
 
     fn positions(

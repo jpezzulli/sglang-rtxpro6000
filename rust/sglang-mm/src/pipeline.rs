@@ -133,7 +133,15 @@ pub trait MmFamilyProcessor: Send + Sync {
     /// Describe how the prompt expands around the processed items (in
     /// prompt order). Sees the full original prompt and all items, so
     /// structured schemes (tile markers, separators) are expressible.
-    fn layout(&self, input_ids: &[i32], items: &[Geometry]) -> Result<TokenLayout, String>;
+    /// `image_slots`, when present, marks which placeholder occurrences are
+    /// real images vs literal text tokens (see
+    /// [`crate::common::token_layout::layout_by_placeholder`]).
+    fn layout(
+        &self,
+        input_ids: &[i32],
+        items: &[Geometry],
+        image_slots: Option<&[bool]>,
+    ) -> Result<TokenLayout, String>;
 
     /// Positions for the expanded prompt. Families without a custom scheme
     /// keep the default.
