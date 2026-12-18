@@ -486,6 +486,20 @@ pub(super) fn decode_custom_tool_input(arguments: &str) -> String {
     }
 }
 
+/// Whether a custom call's arguments ran out before the shim wrapper's JSON
+/// reached its end. Only a buffer that could still become that wrapper counts, so
+/// text that never opened an object stays the finished bare payload
+/// `decode_custom_tool_input` reports.
+pub(super) fn custom_input_is_truncated(arguments: &str) -> bool {
+    if arguments.is_empty() {
+        // An explicit empty fragment: the wrapper never arrived, so there is no
+        // input here to report as a call.
+        return true;
+    }
+    arguments.trim_start().starts_with('{')
+        && serde_json::from_str::<Value>(arguments).is_err_and(|error| error.is_eof())
+}
+
 fn skip_space(buffer: &str, mut index: usize) -> usize {
     let bytes = buffer.as_bytes();
     while bytes
