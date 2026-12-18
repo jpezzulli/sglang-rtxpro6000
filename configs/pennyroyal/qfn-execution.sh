@@ -125,21 +125,30 @@ pennyroyal_frspec_qualified_load() {
 }
 
 # The static memory fraction of the FR-Spec launch line, which only that recipe
-# selects: 0.97 is the value it has carried since the retained-MTP configuration
-# update and stays the answer on the single qualified device and everywhere wider.
-# The two-rank launch is the exception the field report named: at 0.97 the second
+# selects: 0.9682 is the single-GPU (TP1) default this candidate qualified on, and
+# 0.97 stays the answer on every wider launch. A nonempty second argument is the
+# caller's own and still wins at any topology except the two-rank launch, and a
+# blank one falls back to the topology default exactly as an omitted one does. The
+# two-rank launch is the exception the field report named: at 0.97 the second
 # cold 24K prefill died on the rank that had less headroom, and the same launch
 # completed the whole bench at 0.94 with gigabytes to spare (#215), because the
 # promoted defaults above make the SM12x kernel and the wide verify paths resident
-# on both ranks. tp_size is already hashed into the namespace and the pool is
-# boot-time sizing rather than persisted representation, so the change needs no
-# cache identity change; the value lands on the launch line of whichever copy you
-# run, exactly as it did before, and the server still refuses a value it cannot
-# use. The plain NEXTN recipe is not a caller and keeps its own measured 0.981.
+# on both ranks; it holds at 0.94 even when that argument is passed. tp_size is
+# already hashed into the namespace and the pool is boot-time sizing rather than
+# persisted representation, so the change needs no cache identity change; the value
+# lands on the launch line of whichever copy you run, exactly as it did before, and
+# the server still refuses a value it cannot use. The plain NEXTN recipe is not a
+# caller and keeps its own measured 0.981.
 pennyroyal_frspec_mem_fraction() {
   local tp_size="${1:-1}"
-  local profile_fraction="${2:-0.97}"
-  if [[ "$tp_size" == 2 ]]; then
+  local profile_fraction="${2:-}"
+  if [[ -z "$profile_fraction" ]]; then
+    case "$tp_size" in
+      1) profile_fraction=0.9682 ;;
+      2) profile_fraction=0.94 ;;
+      *) profile_fraction=0.97 ;;
+    esac
+  elif [[ "$tp_size" == 2 ]]; then
     profile_fraction=0.94
   fi
   export PENNY_MEM_FRACTION_STATIC="$profile_fraction"

@@ -351,7 +351,11 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
     )
 
     def _execution_script(
-        self, tp: str, preset: dict[str, str], profile: str = "frspec"
+        self,
+        tp: str,
+        preset: dict[str, str],
+        profile: str = "frspec",
+        profile_fraction: str | None = None,
     ) -> str:
         helper = CONFIGS / "qfn-execution.sh"
         self.assertTrue(helper.is_file(), f"execution helper missing: {helper}")
@@ -370,11 +374,17 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         # caller's claim, and the empty form is the call the plain recipe and a
         # retained older FR-Spec copy make.
         claim = f" {profile}" if profile else ""
+        # The fraction argument is the caller's own claim: omitted is the single-arg
+        # call both FR-Spec entry points make, "" is a blank one that must fall back,
+        # and a number is an explicit profile fraction that must be honoured at TP1.
+        fraction_claim = ""
+        if profile_fraction is not None:
+            fraction_claim = f" {shlex.quote(profile_fraction)}"
         return (
             f'set -euo pipefail; {prelude}; source "{helper}"; '
             f"pennyroyal_select_wide_verify {tp}{claim}; "
             f"pennyroyal_frspec_moe_runner {tp}{claim}; "
-            f"pennyroyal_frspec_mem_fraction {tp}; "
+            f"pennyroyal_frspec_mem_fraction {tp}{fraction_claim}; "
             "for name in " + names + '; do printf "%s=%s " "$name" '
             '"${!name-__absent__}"; done; '
             'printf "runner=%s " "$PENNY_MOE_RUNNER_BACKEND"; '
@@ -406,13 +416,22 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         return result
 
     def _resolve_fraction(
-        self, tp: str, preset: dict[str, str] = {}, profile: str = "frspec"
+        self,
+        tp: str,
+        preset: dict[str, str] = {},
+        profile: str = "frspec",
+        profile_fraction: str | None = None,
     ) -> str:
         """The static memory fraction one topology selects, and nothing else."""
         import subprocess
 
         run = subprocess.run(
-            ["bash", "-c", self._execution_script(tp, preset, profile), "bash"],
+            [
+                "bash",
+                "-c",
+                self._execution_script(tp, preset, profile, profile_fraction),
+                "bash",
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -506,15 +525,22 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         )
 
     def test_the_frspec_static_fraction_follows_the_measured_topology(self):
-        # The retained-MTP recipe carries 0.97, and that is still the answer on the
-        # single qualified device and on every wider launch. The two-rank recipe is
+        # The FR-Spec launch defaults to 0.9682 on the single qualified device, and
+        # keeps the 0.97 it has carried on every wider launch. The two-rank recipe is
         # the exception the field report named: the same image at 0.97 died on the
         # rank with less headroom during a second cold prefill and ran the whole
         # bench at 0.94, once the SM12x runner and the wide levers became resident
-        # on both. Only that topology moves, and only the FR-Spec launchers read the
-        # selection -- the plain native-MTP recipe keeps its own 0.981.
-        self.assertEqual(self._resolve_fraction("1"), "0.97")
+        # on both. A blank argument falls back to that topology default exactly as an
+        # omitted one does, and a nonempty one is the caller's own -- honoured at TP1
+        # and the wider launches, but still overridden by the two-rank 0.94. Only
+        # those cases move, and only the FR-Spec launchers read the selection -- the
+        # plain native-MTP recipe keeps its own 0.981.
+        self.assertEqual(self._resolve_fraction("1"), "0.9682")
+        self.assertEqual(self._resolve_fraction("1", profile_fraction=""), "0.9682")
         self.assertEqual(self._resolve_fraction("2"), "0.94")
+        self.assertEqual(self._resolve_fraction("2", profile_fraction="0.961"), "0.94")
+        self.assertEqual(self._resolve_fraction("1", profile_fraction="0.961"), "0.961")
+        self.assertEqual(self._resolve_fraction("3", profile_fraction="0.961"), "0.961")
         for tp in ("3", "4", "8"):
             with self.subTest(tp=tp):
                 self.assertEqual(self._resolve_fraction(tp), "0.97")
@@ -529,9 +555,6 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
                 # The two-rank promotion is claimed by name, at both entry points.
                 self.assertIn('pennyroyal_select_wide_verify "$TP_SIZE" frspec', text)
                 self.assertIn('pennyroyal_frspec_moe_runner "$TP_SIZE" frspec', text)
-        helper = self.text(CONFIGS / "qfn-execution.sh")
-        self.assertIn("profile_fraction=0.94", helper)
-        self.assertIn('="${2:-0.97}"', helper)
 
     def test_the_two_rank_promotion_is_the_frspec_call_site_not_the_helper(self):
         # The plain NEXTN wrappers share this helper and share the levers, but they
@@ -1054,7 +1077,7 @@ class QualifiedRustServingPathTest(unittest.TestCase):
                 "  esac\n"
                 "  exit 0\n"
                 "fi\n"
-                'for name in ' + " ".join(self.NAMES) + "; do\n"
+                "for name in " + " ".join(self.NAMES) + "; do\n"
                 '  printf "%s=%s\\n" "$name" "${!name-__absent__}"\n'
                 "done >> " + shlex.quote(str(capture)) + "\n"
                 'printf "argv=%s\\n" "$@" >> ' + shlex.quote(str(capture)) + "\n"
@@ -1161,12 +1184,14 @@ class QualifiedRustServingPathTest(unittest.TestCase):
                     self.assertEqual(self._flag(argv, "--tp"), tp)
                     fraction = self._flag(argv, "--mem-fraction-static")
                     if launcher in FRSPEC_LAUNCHERS:
-                        self.assertEqual(fraction, "0.94" if tp == "2" else "0.97")
+                        self.assertEqual(fraction, {"1": "0.9682", "2": "0.94"}[tp])
                         self.assertEqual(
                             self._flag(argv, "--moe-runner-backend"),
-                            "flashinfer_sm12x_nvfp4"
-                            if tp == "2"
-                            else "flashinfer_sm12x_nvfp4_penny",
+                            (
+                                "flashinfer_sm12x_nvfp4"
+                                if tp == "2"
+                                else "flashinfer_sm12x_nvfp4_penny"
+                            ),
                         )
                     else:
                         self.assertEqual(fraction, "0.981")

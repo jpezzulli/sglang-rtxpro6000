@@ -452,7 +452,8 @@ launch_args=(serve \
   # way the qualified configs/pennyroyal/serve-flash-next-frspec.sh recipe does: the
   # SM12x NVFP4 CuTe-DSL kernel at TP1 and at TP2, the incumbent CUTLASS kernel
   # above TP2 or when explicitly selected at TP2. The static fraction comes
-  # from the same helper: 0.94 on the two-rank launch, 0.97 everywhere else. The
+  # from the same helper: 0.94 on the two-rank launch, 0.9682 on the single
+  # qualified device and 0.97 on every wider topology. The
   # unquantized NEXTN draft keeps flashinfer_cutlass through the runtime's own
   # default.
   --moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND" \
