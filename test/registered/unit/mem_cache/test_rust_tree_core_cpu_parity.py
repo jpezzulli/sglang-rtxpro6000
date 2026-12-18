@@ -844,6 +844,42 @@ class TestRustTreeCoreSelection(CustomTestCase):
                 RustUnifiedTreeCore(params)
             self.assertIn("does not support components", str(ctx.exception))
 
+    def test_rust_backend_refuses_buffer_only_host_memory_mode(self):
+        """buffer_only + the Rust core: the pipeline's node_by_id read is
+        unported, so init_hicache must reject the pair before mounting pools.
+
+        Runs without the extension: __init__ snapshots the selection and the
+        guard reads only that snapshot, so the env stays at its "python"
+        default here to prove init_hicache does not re-read it.
+        """
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        server_args = ServerArgs(
+            model_path="dummy",
+            page_size=PAGE,
+            hicache_host_memory_mode="buffer_only",
+        )
+        params = _init_params()
+        params.tree_components = (FULL,)
+        cache = _FakeCache(params)
+        cache._tree_core_backend = "rust"
+        with self.assertRaises(ValueError) as ctx:
+            UnifiedRadixCache.init_hicache(cache, server_args, params)
+        message = str(ctx.exception)
+        self.assertIn("buffer_only", message)
+        self.assertIn("SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=rust", message)
+        self.assertIn("cache", message)
+
+        # The component fence keeps precedence: a Mamba tree still gets the
+        # FULL/SWA-only refusal regardless of the selected backend.
+        params = _init_params()
+        params.tree_components = (FULL, MAMBA)
+        cache = _FakeCache(params)
+        cache._tree_core_backend = "rust"
+        with self.assertRaises(ValueError) as ctx:
+            UnifiedRadixCache.init_hicache(cache, server_args, params)
+        self.assertIn("supports only FULL/SWA", str(ctx.exception))
+
     @requires_extension
     def test_rust_backend_refuses_session_cache_and_overrides(self):
         from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
