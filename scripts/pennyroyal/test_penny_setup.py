@@ -613,6 +613,7 @@ class SetupSessionTests(FixtureMixin):
             "",  # capacity, slots and KV cap: recipe defaults
             "",
             "",
+            "",  # Grafana Live: blank destination, so no token file question
             "",  # TP ranks and build jobs: recipe defaults
             "",
             "/opt/nixl",  # the free-text paths below have no default to keep
@@ -717,6 +718,7 @@ class SetupSessionTests(FixtureMixin):
             "",
             "",
             "",  # capacity, slots, KV cap
+            "",  # Grafana Live destination: blank, so no token file question
             "",  # TP ranks
             "",  # build jobs
             "/opt/nixl",
@@ -784,6 +786,8 @@ class SetupSessionTests(FixtureMixin):
                 "",
                 "",
                 "",
+                "",
+                "",  # Grafana Live: a blank destination asks no token question
                 "",
                 "",  # capacity/TP/build jobs: Enter = blank
                 "/opt/nixl",  # advanced free-text paths below...
@@ -854,6 +858,7 @@ class SetupSessionTests(FixtureMixin):
             "",
             "",
             "",
+            "",  # Grafana Live: blank destination, no token file question
             "",
             "",
             "/opt/nixl",
@@ -1528,6 +1533,7 @@ class SetupSessionTests(FixtureMixin):
             "",
             "",
             "",  # capacity, slots, KV cap: recipe defaults
+            "",  # Grafana Live: blank destination, no token file question
             "",
             "",  # TP ranks and build jobs: recipe defaults
             "/opt/nixl",
@@ -1578,7 +1584,7 @@ class SetupSessionTests(FixtureMixin):
             + self.basics("")
             + ["y"]
             + [advanced[0], advanced[1], advanced[2], "none", "off"]
-            + advanced[6:]
+            + advanced[7:]
             + ["y"],
             existing=existing,
             config_path=self.base / "cache-cleared.env",
@@ -1600,6 +1606,395 @@ class SetupSessionTests(FixtureMixin):
         self.assertEqual(cleared.errors, [])
         self.assertEqual(cleared.env[pc.MM_CACHE_DIR_KEY], "")
         self.assertIn("image preprocessing cache: off", "\n".join(cleared.summary))
+
+    def run_labeled_setup(
+        self,
+        answers: dict[str, str],
+        existing: str | None = None,
+        environ: dict[str, str] | None = None,
+        config_path: Path | None = None,
+    ) -> tuple[int, str, Path]:
+        """One native session answered by the question printed, not by position.
+
+        The Grafana Live token path is only asked once a destination has been
+        named, so how many questions this session asks depends on the answer to
+        an earlier one; a positional answer list cannot describe it. Anything not
+        named here keeps the default the wizard offers, so the three values with
+        no default of their own are named, plus whatever a given test is probing.
+        """
+        path = config_path or self.config_path
+        if existing is not None:
+            path.write_text(existing)
+        given = {
+            "Your Python environment folder (the one with bin/sglang)": str(self.venv),
+            "Downloaded target model directory": str(self.next_model),
+            "Folder for the compiled and runtime caches": str(self.cache),
+            "Folder for the persistent NIXL cache on disk": str(self.nixl),
+            "Prepared NVMe PLE snapshot directory": "/ple-unused",
+            "Expert: where NIXL is installed": "/opt/nixl",
+            "Expert: the exact sglang program to run": str(
+                self.venv / "bin" / "sglang"
+            ),
+            "Expert: the exact python program to run": str(
+                self.venv / "bin" / "python"
+            ),
+            "Configure the advanced section": "yes",
+            **answers,
+        }
+        stream = io.StringIO()
+        code = ps.run_session(
+            "native",
+            path,
+            dict(environ or {}),
+            ps.Prompt(stdin=AnswersByLabel(stream, given), stdout=stream),
+            self.repo,
+            home=self.base / "isolated-home",
+        )
+        output = stream.getvalue()
+        return code, output, saved_settings(output) if code == 0 else path
+
+    def test_grafana_live_waits_for_the_advanced_section_and_saves_the_pair(self):
+        # A normal first run is not asked about monitoring: the pair lives in the
+        # advanced section, and declining it neither asks about it nor writes it.
+        code, output, path = self.run_labeled_setup(
+            {"Configure the advanced section": "no"}
+        )
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("Grafana Live push URL", output)
+        saved = pc.read_env_file(path)
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertNotIn(name, saved)
+
+        url = "wss://grafana.example.org/api/live/push/pennyroyal"
+        token_file = "/run/secrets/grafana-live.token"
+        code, output, path = self.run_labeled_setup(
+            {
+                "Grafana Live push URL": url,
+                "Grafana Live token file path": token_file,
+            }
+        )
+        self.assertEqual(code, 0, output)
+        saved = pc.read_env_file(path)
+        self.assertEqual(saved[pc.GRAFANA_LIVE_URL_KEY], url)
+        self.assertEqual(saved[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], token_file)
+        plan = pc.build_plan(
+            "native",
+            pc.load_config("native", path, {}, self.repo),
+            {},
+            repo_root=self.repo,
+        )
+        self.assertEqual(plan.errors, [])
+        self.assertIn(
+            f"Grafana Live: configured to push to {url}", "\n".join(plan.summary)
+        )
+        # Enter keeps a saved pair, so a rerun that answers nothing writes the
+        # same two lines instead of quietly dropping the destination.
+        code, output, path = self.run_labeled_setup(
+            {},
+            existing=(
+                f"{pc.PROFILE_KEY}=next\n"
+                f"TARGET_MODEL={pc.quote_value(str(self.next_model))}\n"
+                f"CACHE_BASE={pc.quote_value(str(self.cache))}\n"
+                f"NIXL_STORAGE_BASE={pc.quote_value(str(self.nixl))}\n"
+                f"{pc.GRAFANA_LIVE_URL_KEY}={url}\n"
+                f"{pc.GRAFANA_LIVE_TOKEN_FILE_KEY}={token_file}\n"
+            ),
+            config_path=self.base / "live-kept.env",
+        )
+        self.assertEqual(code, 0, output)
+        kept = pc.read_env_file(path)
+        self.assertEqual(kept[pc.GRAFANA_LIVE_URL_KEY], url)
+        self.assertEqual(kept[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], token_file)
+
+    def test_no_token_path_question_without_a_destination(self):
+        # Live is off, so the credential has nothing to name: the second question
+        # is never asked, and nothing about the pair reaches the file.
+        code, output, path = self.run_labeled_setup({})
+        self.assertEqual(code, 0, output)
+        self.assertIn("Grafana Live push URL", output)
+        self.assertNotIn("Grafana Live token file path", output)
+        saved = pc.read_env_file(path)
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertNotIn(name, saved)
+
+    def test_clearing_the_live_pair_beats_a_shell_that_still_carries_it(self):
+        # Enter keeps a saved answer, so `none` is the usable way back to off, and
+        # the explicit blank it writes has to beat the pair the caller's shell
+        # exports for a launch that was never asked to push anywhere.
+        url = "wss://grafana.example.org/api/live/push/pennyroyal"
+        token_file = "/run/secrets/grafana-live.token"
+        ambient = {
+            pc.GRAFANA_LIVE_URL_KEY: url,
+            pc.GRAFANA_LIVE_TOKEN_FILE_KEY: token_file,
+        }
+        code, output, path = self.run_labeled_setup(
+            {"Grafana Live push URL": "none"},
+            existing=(
+                f"{pc.PROFILE_KEY}=next\n"
+                f"TARGET_MODEL={pc.quote_value(str(self.next_model))}\n"
+                f"CACHE_BASE={pc.quote_value(str(self.cache))}\n"
+                f"NIXL_STORAGE_BASE={pc.quote_value(str(self.nixl))}\n"
+                f"{pc.GRAFANA_LIVE_URL_KEY}={url}\n"
+                f"{pc.GRAFANA_LIVE_TOKEN_FILE_KEY}={token_file}\n"
+            ),
+            environ=ambient,
+            config_path=self.base / "live-cleared.env",
+        )
+        self.assertEqual(code, 0, output)
+        # One word at the destination turns the pair off, and the credential goes
+        # with it without asking: both halves are written as the explicit blanks
+        # that beat the shell, rather than left unsaid for it to answer.
+        self.assertIn("Grafana Live push URL", output)
+        self.assertNotIn("Grafana Live token file path", output)
+        saved = pc.read_env_file(path)
+        self.assertEqual(saved[pc.GRAFANA_LIVE_URL_KEY], "")
+        self.assertEqual(saved[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], "")
+        plan = pc.build_plan(
+            "native",
+            pc.load_config("native", path, ambient, self.repo),
+            ambient,
+            repo_root=self.repo,
+        )
+        self.assertEqual(plan.errors, [])
+        self.assertEqual(plan.env[pc.GRAFANA_LIVE_URL_KEY], "")
+        self.assertEqual(plan.env[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], "")
+        self.assertIn("Grafana Live: off", "\n".join(plan.summary))
+
+    def test_a_destination_without_a_token_file_stops_the_save_by_name(self):
+        # Half a pair is not written on a maybe: the wizard names the missing
+        # setting and the menu row that repairs it, and cancelling the menu leaves
+        # no file behind at all.
+        url = "wss://grafana.example.org/api/live/push/pennyroyal"
+        code, output, path = self.run_labeled_setup(
+            {
+                "Grafana Live push URL": url,
+                "Fix one setting, save anyway, or cancel": "c",
+            },
+            config_path=self.base / "live-half.env",
+        )
+        self.assertEqual(code, 3, output)
+        self.assertIn(
+            f"{pc.GRAFANA_LIVE_URL_KEY} needs {pc.GRAFANA_LIVE_TOKEN_FILE_KEY}", output
+        )
+        self.assertIn(f"re-enter {pc.GRAFANA_LIVE_TOKEN_FILE_KEY}", output)
+        # Not a thing to save anyway: the folder this writes would be one that
+        # fails at the first push, so the wizard repairs it or writes nothing.
+        self.assertIn("Not saveable as-is", output)
+        self.assertNotIn("save despite these errors", output)
+        self.assertFalse(path.exists())
+
+    def test_a_refused_live_answer_is_never_printed_back(self):
+        # The wizard refuses a bad Live answer without repeating it, because the
+        # likely bad answer is the secret itself: the review listing, the refusal
+        # line and the written file all stay free of what was typed. Positional
+        # answers here, because a re-ask has to be answered with something else.
+        secret = "SENTINELtypedanswer"
+        advanced = [
+            "",  # PLE placement menu: Enter keeps ram
+            "/ple-unused",  # the snapshot path it asks for next
+            "",  # WSL2 host memory
+            "",  # image cache directory: blank leaves it off
+            "",  # image cache budget: blank keeps the runtime's own default
+            "",  # forward tools
+            "",  # MTP width policy: the qualified tiered
+            "",
+            "",
+            "",  # capacity, slots, KV cap: recipe defaults
+            f"wss://user:{secret}@host/api/live/push/pennyroyal",  # refused
+            "wss://grafana.example.org/api/live/push/pennyroyal",  # the answer
+            secret,  # a pasted token where the path belongs: refused
+            "/run/secrets/grafana-live.token",  # the answer
+            "",
+            "",  # TP ranks and build jobs: recipe defaults
+            "/opt/nixl",
+            str(self.venv / "bin" / "sglang"),
+            str(self.venv / "bin" / "python"),
+        ]
+        code, output, path = self.run_setup(
+            ["next"] + self.basics(str(self.next_model)) + ["y"] + advanced + ["y"]
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PENNY_GRAFANA_LIVE_URL must be a ws://", output)
+        self.assertIn(
+            "PENNY_GRAFANA_LIVE_TOKEN_FILE must be the absolute path", output
+        )
+        self.assertNotIn(secret, output)
+        saved = pc.read_env_file(path)
+        self.assertEqual(
+            saved[pc.GRAFANA_LIVE_URL_KEY],
+            "wss://grafana.example.org/api/live/push/pennyroyal",
+        )
+        self.assertEqual(
+            saved[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], "/run/secrets/grafana-live.token"
+        )
+        self.assertNotIn(secret, path.read_text())
+
+    def test_a_shell_value_the_plan_refused_is_not_offered_back_as_a_default(self):
+        # The repair menu re-asks with the current value as the default, and the
+        # current value may have come from the caller's shell, unvalidated, and may
+        # BE the secret: a refused one is not offered, and not printed. The refusal
+        # says which source it came from instead.
+        secret = "SENTINELinherited"
+        url = "wss://grafana.example.org/api/live/push/pennyroyal"
+        code, output, path = self.run_labeled_setup(
+            {"Fix one setting, save anyway, or cancel": "c"},
+            existing=(
+                f"{pc.PROFILE_KEY}=next\n"
+                f"TARGET_MODEL={pc.quote_value(str(self.next_model))}\n"
+                f"CACHE_BASE={pc.quote_value(str(self.cache))}\n"
+                f"NIXL_STORAGE_BASE={pc.quote_value(str(self.nixl))}\n"
+                f"{pc.GRAFANA_LIVE_URL_KEY}={url}\n"
+            ),
+            environ={pc.GRAFANA_LIVE_TOKEN_FILE_KEY: secret},
+            config_path=self.base / "live-inherited.env",
+        )
+        self.assertEqual(code, 3, output)
+        self.assertIn(
+            f"inherited environment: {pc.GRAFANA_LIVE_TOKEN_FILE_KEY}", output
+        )
+        self.assertNotIn(secret, output)
+        # And nothing was written: the file that came in is the file still there.
+        self.assertIn("nothing was written", output)
+        self.assertIn(f"{pc.GRAFANA_LIVE_URL_KEY}={url}", path.read_text())
+
+    def test_a_hand_edited_live_pair_is_refused_at_the_read(self):
+        # The saved file is the one input the wizard reads before it decides what
+        # to ask, and it copies an unanswered question straight from there into the
+        # review listing. An operator who edited in a URL with the credential in
+        # it, and pasted the token where the path belongs, has to be refused at the
+        # read — with neither value printed, in either section, and nothing written
+        # to the file they trusted.
+        secret = "SENTINELhandedited"
+        head = (
+            f"{pc.PROFILE_KEY}=next\n"
+            f"TARGET_MODEL={pc.quote_value(str(self.next_model))}\n"
+            f"VENV_PATH={pc.quote_value(str(self.venv))}\n"
+            f"CACHE_BASE={pc.quote_value(str(self.cache))}\n"
+            f"NIXL_STORAGE_BASE={pc.quote_value(str(self.nixl))}\n"
+        )
+        bad_pair = head + (
+            f"{pc.GRAFANA_LIVE_URL_KEY}=wss://user:{secret}@host/api/live/push/x\n"
+            f"{pc.GRAFANA_LIVE_TOKEN_FILE_KEY}={secret}\n"
+        )
+        bad_token = head + (
+            "wss://host/api/live/push/x\n".replace(
+                "wss://host", f"{pc.GRAFANA_LIVE_URL_KEY}=wss://host"
+            )
+            + f"{pc.GRAFANA_LIVE_TOKEN_FILE_KEY}={secret}\n"
+        )
+        for advanced, existing, named in (
+            ("no", bad_pair, pc.GRAFANA_LIVE_URL_KEY),
+            ("yes", bad_pair, pc.GRAFANA_LIVE_URL_KEY),
+            ("no", bad_token, pc.GRAFANA_LIVE_TOKEN_FILE_KEY),
+        ):
+            with self.subTest(advanced=advanced, key=named):
+                code, output, path = self.run_labeled_setup(
+                    {"Configure the advanced section": advanced},
+                    existing=existing,
+                    config_path=self.base / f"live-edited-{advanced}-{named}.env",
+                )
+                self.assertEqual(code, 2, output)
+                # Named, by the setting and by where the value came from, and the
+                # value itself nowhere; the wizard stops before the review listing
+                # rather than printing the secret it cannot use.
+                self.assertIn("the saved file", output)
+                self.assertIn(f"{named} must be", output)
+                self.assertNotIn(secret, output)
+                self.assertNotIn("Review", output)
+                self.assertEqual(path.read_text(), existing)
+
+    def test_the_repair_menu_clears_the_credential_with_the_destination(self):
+        # The refusal this save is offered over came out of the caller's shell, so
+        # the pair cannot be completed here and 'save anyway' cannot approve it.
+        # Clearing the destination at the repair menu has to clear the inherited
+        # path with it, the way the same word does at the question itself, or the
+        # save that means 'off' is refused by the value it is trying to drop.
+        secret = "SENTINELinheritedpath"
+        url = "wss://grafana.example.org/api/live/push/pennyroyal"
+        existing = (
+            f"{pc.PROFILE_KEY}=next\n"
+            f"TARGET_MODEL={pc.quote_value(str(self.next_model))}\n"
+            f"VENV_PATH={pc.quote_value(str(self.venv))}\n"
+            f"CACHE_BASE={pc.quote_value(str(self.cache))}\n"
+            f"NIXL_STORAGE_BASE={pc.quote_value(str(self.nixl))}\n"
+            f"{pc.GRAFANA_LIVE_URL_KEY}={url}\n"
+        )
+        advanced = [
+            "",  # PLE placement menu: Enter keeps ram
+            "/ple-unused",  # the snapshot path it asks for next
+            "",  # WSL2 host memory
+            "",  # image cache directory: blank leaves it off
+            "",  # image cache budget: blank keeps the runtime's own default
+            "",  # forward tools
+            "",  # MTP width policy: the qualified tiered
+            "",
+            "",
+            "",  # capacity, slots, KV cap: recipe defaults
+            "",  # Grafana Live destination: Enter keeps the saved URL
+            "",  # Grafana Live token file: blank, the shell has one
+            "",
+            "",  # TP ranks and build jobs: recipe defaults
+            "/opt/nixl",
+            str(self.venv / "bin" / "sglang"),
+            str(self.venv / "bin" / "python"),
+        ]
+        code, output, path = self.run_setup(
+            [""]
+            + self.basics(str(self.next_model))
+            + ["y"]
+            + advanced
+            # The menu names both halves; this row re-enters the destination, and
+            # the word on it clears the pair. Then the ordinary save gate.
+            + ["PENNY_GRAFANA_LIVE_URL", "none", "y"],
+            existing=existing,
+            environ={pc.GRAFANA_LIVE_TOKEN_FILE_KEY: secret},
+            config_path=self.base / "live-repair-cleared.env",
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("Not saveable as-is", output)
+        self.assertNotIn("save despite these errors", output)
+        self.assertNotIn(secret, output)
+        saved = pc.read_env_file(path)
+        self.assertEqual(saved[pc.GRAFANA_LIVE_URL_KEY], "")
+        self.assertEqual(saved[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], "")
+        self.assertNotIn(secret, path.read_text())
+
+    def test_an_untouched_live_pair_stays_unsaid_and_keeps_inheriting(self):
+        # Enter on an optional answer that was never saved is not a decision, so
+        # nothing is written and the exported pair keeps meaning what the
+        # documented precedence says it means. The container save still forwards
+        # what it saw, into the folder that has to start without this file.
+        url = "wss://grafana.example.org/api/live/push/pennyroyal"
+        token_file = "/run/secrets/grafana-live.token"
+        ambient = {
+            pc.GRAFANA_LIVE_URL_KEY: url,
+            pc.GRAFANA_LIVE_TOKEN_FILE_KEY: token_file,
+        }
+        code, output, path = self.run_labeled_setup({}, environ=ambient)
+        self.assertEqual(code, 0, output)
+        saved = pc.read_env_file(path)
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertNotIn(name, saved)
+        plan = pc.build_plan(
+            "native",
+            pc.load_config("native", path, ambient, self.repo),
+            ambient,
+            repo_root=self.repo,
+        )
+        self.assertEqual(plan.env[pc.GRAFANA_LIVE_URL_KEY], url)
+
+        for advanced in (None, self.container_advanced({})):
+            code, output, launch_dir, _ = self.run_container_setup(
+                environ=ambient, advanced=advanced
+            )
+            self.assertEqual(code, 0, output)
+            settings = pc.read_env_file(saved_settings(output))
+            for name in pc.GRAFANA_LIVE_KEYS:
+                self.assertNotIn(name, settings)
+            run_sh = (launch_dir / "run.sh").read_text()
+            self.assertIn(f"  -e {pc.GRAFANA_LIVE_URL_KEY}={url}", run_sh)
+            self.assertIn(f"  -e {pc.GRAFANA_LIVE_TOKEN_FILE_KEY}={token_file}", run_sh)
+            shutil.rmtree(launch_dir, ignore_errors=True)
 
     def run_pair_setup(
         self,
@@ -1624,6 +2019,7 @@ class SetupSessionTests(FixtureMixin):
             "",
             "",
             "",  # capacity, slots, KV cap: recipe defaults
+            "",  # Grafana Live: blank destination, no token file question
             "",
             "",  # TP ranks and build jobs: recipe defaults
             "/opt/nixl",
@@ -2275,6 +2671,7 @@ class SetupSessionTests(FixtureMixin):
                 "",
                 "",
                 "",  # capacity + TP + jobs
+                "",  # Grafana Live: blank destination, no token file question
                 "/opt/nixl",  # NIXL prefix
                 str(self.venv / "bin" / "sglang"),
                 str(self.venv / "bin" / "python"),
@@ -2641,6 +3038,7 @@ class SetupSessionTests(FixtureMixin):
                 "",  # image cache budget: blank keeps the runtime's own default
                 "true",  # unknown tools
                 "",  # max total tokens: blank = sized by the engine
+                "",  # Grafana Live: blank destination, no token file question
                 "",  # build jobs
                 "/opt/nixl",  # NIXL prefix
                 str(self.venv / "bin" / "sglang"),

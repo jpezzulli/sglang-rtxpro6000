@@ -287,6 +287,28 @@ class ParsingTests(unittest.TestCase):
         with self.assertRaises(pc.ConfigError):
             pc.parse_env_text("9BAD=1")
 
+    def test_a_malformed_line_is_refused_without_repeating_it(self):
+        # The line a settings file refuses may be a credential with its '=' left
+        # off, and a credential can sit left of the '=' too. The refusal keeps its
+        # source, its 1-based line number and its reason, and loses the text. A
+        # key the parser accepted is still named, because a name is not a secret.
+        secret = "SENTINELserviceaccounttoken"
+        for text, wanted in (
+            (f"REPO_ROOT=/r\n{secret}\n", "cfg:2: expected KEY=value"),
+            (f"REPO_ROOT=/r\n={secret}\n", "cfg:2: expected KEY=value"),
+            (f"REPO_ROOT=/r\n {secret} \n", "cfg:2: expected KEY=value"),
+            (f"REPO_ROOT=/r\n{secret}@=1\n", "cfg:2: invalid key"),
+            (f"REPO_ROOT=/r\n9BAD={secret}\n", "cfg:2: invalid key"),
+        ):
+            with self.subTest(wanted=wanted, text=text):
+                with self.assertRaises(pc.ConfigError) as caught:
+                    pc.parse_env_text(text, "cfg")
+                self.assertIn(wanted, str(caught.exception))
+                self.assertNotIn(secret, str(caught.exception))
+        with self.assertRaises(pc.ConfigError) as caught:
+            pc.parse_env_text(f"A={secret}\nA=1\n", "cfg")
+        self.assertIn("cfg:2: duplicate key: A", str(caught.exception))
+
     def test_quotes_and_dollars_survive_a_save_load_round_trip(self):
         values = {
             "SPACED_PATH": "/models/Flash Next [v1]",
@@ -882,6 +904,123 @@ class NativePlanTests(FixtureMixin):
             self.native_env(), environ={"SGLANG_SM120_ONLINE_MXFP8": "false"}
         )
         self.assertEqual(plan.env["SGLANG_SM120_ONLINE_MXFP8"], "false")
+
+    def test_the_optional_grafana_live_pair_is_carried_not_invented(self):
+        # Two settings nobody has to answer: absent exports neither, a saved pair
+        # travels whole to the recipe environment, and saved blanks are the way
+        # back to off even against a shell that still carries the pair. Neither
+        # half is ever opened here, so a destination with no credential file is
+        # refused by name instead of leaving the operator a 403 to interpret.
+        url = "wss://grafana.example.org/api/live/push/pennyroyal"
+        # A real file with a real-looking secret in it, so the check that the
+        # contents stay put has something to look for.
+        token = self.base / "grafana-live.token"
+        token.write_text("gglc_SENTINELcontents\n")
+        pair = {
+            pc.GRAFANA_LIVE_URL_KEY: url,
+            pc.GRAFANA_LIVE_TOKEN_FILE_KEY: str(token),
+        }
+
+        plain = self.native_plan(self.native_env())
+        self.assertEqual(plain.errors, [])
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertNotIn(name, plain.env)
+        self.assertIn("Grafana Live: off", "\n".join(plain.summary))
+
+        saved = self.native_plan({**self.native_env(), **pair})
+        self.assertEqual(saved.errors, [])
+        self.assertEqual(saved.env[pc.GRAFANA_LIVE_URL_KEY], url)
+        self.assertEqual(saved.env[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], str(token))
+        summary = "\n".join(saved.summary)
+        self.assertIn(f"Grafana Live: configured to push to {url}", summary)
+        self.assertIn("token itself stays out", summary)
+        # Carried, never read: the secret is nowhere in what this plan reports or
+        # exports, and a path with no file at all is still no error here (in a
+        # container the path is not even on this filesystem).
+        self.assertNotIn("SENTINELcontents", summary)
+        self.assertNotIn("SENTINELcontents", repr(saved.env))
+
+        # Round trip: the same bytes the save writes are what the launcher reads.
+        body = pc.serialize_env([("", sorted(pair.items()))])
+        self.assertIn(f"{pc.GRAFANA_LIVE_URL_KEY}={url}", body)
+        self.assertNotIn("SENTINELcontents", body)
+        self.assertEqual(pc.parse_env_text(body), pair)
+
+        inherited = self.native_plan(self.native_env(), environ=pair)
+        self.assertEqual(inherited.env[pc.GRAFANA_LIVE_URL_KEY], url)
+        self.assertEqual(inherited.env[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], str(token))
+        self.assertEqual(
+            inherited.origins[pc.GRAFANA_LIVE_URL_KEY], "inherited environment"
+        )
+
+        cleared = self.native_plan(
+            {
+                **self.native_env(),
+                pc.GRAFANA_LIVE_URL_KEY: "",
+                pc.GRAFANA_LIVE_TOKEN_FILE_KEY: "",
+            },
+            environ=pair,
+        )
+        self.assertEqual(cleared.errors, [])
+        self.assertEqual(cleared.env[pc.GRAFANA_LIVE_URL_KEY], "")
+        self.assertEqual(cleared.env[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], "")
+        self.assertIn("Grafana Live: off", "\n".join(cleared.summary))
+
+        half = self.native_plan({**self.native_env(), pc.GRAFANA_LIVE_URL_KEY: url})
+        self.assertIn(
+            f"{pc.GRAFANA_LIVE_URL_KEY} needs {pc.GRAFANA_LIVE_TOKEN_FILE_KEY}",
+            self.messages(half, "error"),
+        )
+        self.assertEqual(
+            [issue.key for issue in half.errors], [pc.GRAFANA_LIVE_TOKEN_FILE_KEY]
+        )
+        # Not something 'save anyway' can settle: the launch this describes fails
+        # at the first push, so the wizard has to repair it or write nothing.
+        self.assertEqual([issue.overridable for issue in half.errors], [False])
+        self.assertIn("refused, nothing forwarded", "\n".join(half.summary))
+        # The other half is dead weight rather than a broken launch: with no
+        # destination the publisher never starts, so it is a warning and a plan.
+        stray = self.native_plan({**self.native_env(), **pair})
+        self.assertEqual(stray.errors, [])
+        self.assertIn("Grafana Live: configured", "\n".join(stray.summary))
+        stray = self.native_plan(
+            {**self.native_env(), pc.GRAFANA_LIVE_TOKEN_FILE_KEY: str(token)}
+        )
+        self.assertEqual(stray.errors, [])
+        self.assertIn(
+            f"{pc.GRAFANA_LIVE_TOKEN_FILE_KEY} is set with no",
+            self.messages(stray, "warn"),
+        )
+        self.assertIn("Grafana Live: off", "\n".join(stray.summary))
+
+    def test_a_shell_value_that_was_never_validated_is_dropped_not_echoed(self):
+        # A saved value is refused when the file is read, but the caller's shell
+        # gets no such pass: the pair is checked again here, before the summary,
+        # before any generated file, and before anything is saved. And a value
+        # refused is never repeated, because the likely mistake is the secret.
+        secret = "SENTINELfromtheshell"
+        ambient = {
+            pc.GRAFANA_LIVE_URL_KEY: f"wss://user:{secret}@host/api/live/push/x",
+            pc.GRAFANA_LIVE_TOKEN_FILE_KEY: secret,
+        }
+        plan = self.native_plan(self.native_env(), environ=ambient)
+        self.assertEqual(
+            sorted(issue.key for issue in plan.errors), sorted(pc.GRAFANA_LIVE_KEYS)
+        )
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertEqual(plan.env[name], "")
+        text = self.messages(plan, "error") + "\n".join(plan.summary)
+        self.assertNotIn(secret, text)
+        self.assertIn("refused, nothing forwarded", "\n".join(plan.summary))
+        # And one good half with one refused half is a refusal, not a forward.
+        mixed = self.native_plan(
+            {**self.native_env(), pc.GRAFANA_LIVE_URL_KEY: "wss://h/api/live/push/x"},
+            environ={pc.GRAFANA_LIVE_TOKEN_FILE_KEY: secret},
+        )
+        self.assertEqual(
+            [issue.key for issue in mixed.errors], [pc.GRAFANA_LIVE_TOKEN_FILE_KEY]
+        )
+        self.assertNotIn(secret, self.messages(mixed, "error"))
 
     def test_saved_blank_quota_resets_to_the_documented_zero(self):
         # The runtime reads SGLANG_HICACHE_NIXL_MAX_CACHE_GB through an
@@ -3388,6 +3527,7 @@ class ContainerLaunchGenerationTests(FixtureMixin):
     container_plan = ContainerPlanTests.container_plan
     base_values = ContainerPlanTests.base_values
     generated = ContainerPlanTests.generated
+    regenerate = ContainerPlanTests.regenerate
     run_printed_command = ContainerPlanTests.run_printed_command
 
     def test_disk_tier_is_on_by_default_in_both_generated_files(self):
@@ -4063,6 +4203,95 @@ class ContainerLaunchGenerationTests(FixtureMixin):
             self.generated(blank_other)[self.base / "launch out" / "run.sh"],
         )
 
+    def test_an_existing_folder_is_inspected_as_it_was_generated(self):
+        # A generated folder publishes what its own run.sh forwards, so --check on
+        # an existing folder reads those two lines and nothing else: a folder made
+        # with Live off stays off however the shell looks today, and a folder made
+        # with the pair stays configured even after the export is gone.
+        url = "wss://grafana.example.org/api/live/push/pennyroyal"
+        # The shlex form is the one the launcher writes, not a shell word.
+        token_file = "/run/secrets/grafana-live token"
+        values = self.base_values()
+        off = self.regenerate(values)
+        reloaded = self.container_plan(values, environ={pc.GRAFANA_LIVE_URL_KEY: url})
+        self.assertEqual(reloaded.env[pc.GRAFANA_LIVE_URL_KEY], "")
+        self.assertIn("Grafana Live: off", "\n".join(reloaded.summary))
+        shutil.rmtree(off.launch_dir, ignore_errors=True)
+
+        with_pair = self.regenerate(
+            {
+                **values,
+                pc.GRAFANA_LIVE_URL_KEY: url,
+                pc.GRAFANA_LIVE_TOKEN_FILE_KEY: token_file,
+            }
+        )
+        run_sh = dict(pc.container_launch_files(with_pair))[
+            with_pair.launch_dir / "run.sh"
+        ]
+        self.assertIn("  -e PENNY_GRAFANA_LIVE_URL=" + url, run_sh)
+        self.assertIn(
+            "  -e 'PENNY_GRAFANA_LIVE_TOKEN_FILE=/run/secrets/grafana-live token'",
+            run_sh,
+        )
+        again = self.container_plan(values)
+        self.assertEqual(again.env[pc.GRAFANA_LIVE_URL_KEY], url)
+        self.assertEqual(again.env[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], token_file)
+        self.assertEqual(
+            again.origins[pc.GRAFANA_LIVE_URL_KEY], "generated launch files"
+        )
+        self.assertIn("Grafana Live: configured", "\n".join(again.summary))
+        # A new save is still judged on its own answers, not on the folder it is
+        # about to leave behind: the same settings name no destination here, while
+        # the check of the folder that exists above reports the pair frozen in it.
+        proposal = self.container_plan(values, adopt_generated=False)
+        self.assertNotIn(pc.GRAFANA_LIVE_URL_KEY, proposal.env)
+        self.assertIn("Grafana Live: off", "\n".join(proposal.summary))
+        shutil.rmtree(with_pair.launch_dir, ignore_errors=True)
+
+    def test_the_live_pair_reaches_the_generated_launch_and_compose_too(self):
+        # The container route is the same pass-through with one more hop: run.sh
+        # has to name both values, because nothing reads the settings file when
+        # the container starts. The secret is not one of them -- the file is
+        # mounted by the operator's own override, so this file grows no mount,
+        # no service and no port for it.
+        pair = {
+            pc.GRAFANA_LIVE_URL_KEY: (
+                "wss://grafana.example.org/api/live/push/pennyroyal"
+            ),
+            pc.GRAFANA_LIVE_TOKEN_FILE_KEY: "/run/secrets/grafana-live.token",
+        }
+        files = self.generated(self.container_plan({**self.base_values(), **pair}))
+        run_sh = files[self.base / "launch out" / "run.sh"]
+        self.assertIn(
+            f"  -e {pc.GRAFANA_LIVE_URL_KEY}={pair[pc.GRAFANA_LIVE_URL_KEY]}", run_sh
+        )
+        self.assertIn(
+            "  -e PENNY_GRAFANA_LIVE_TOKEN_FILE=/run/secrets/grafana-live.token", run_sh
+        )
+        # The mounted startup script never names the pair (the frontend reads it
+        # out of the container environment), so the file an operator edits is the
+        # file that shipped.
+        startup = files[
+            self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
+        ]
+        self.assertNotIn("GRAFANA_LIVE", startup)
+        # An ordinary save writes no Grafana-shaped argument at all.
+        plain = self.generated(self.container_plan(self.base_values()))[
+            self.base / "launch out" / "run.sh"
+        ]
+        self.assertNotIn("GRAFANA_LIVE", plain)
+        # The manual Compose route forwards both names, empty by default, and the
+        # native example file documents the pair commented out.
+        compose = (ROOT / pc.COMPOSE_RELPATH).read_text()
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertIn(f"{name}: ${{{name}:-}}", compose)
+        example = (
+            ROOT / "configs" / "pennyroyal" / "pennyroyal.env.example"
+        ).read_text()
+        self.assertIn("#PENNY_GRAFANA_LIVE_URL=wss://", example)
+        self.assertIn("#PENNY_GRAFANA_LIVE_TOKEN_FILE=/etc/", example)
+        self.assertIn("configs/pennyroyal/GRAFANA-LIVE.md", example)
+
     def test_a_saved_key_nothing_reads_is_named_not_promise(self):
         # plan.env carries unknown keys for the native launcher; in the
         # container they cannot silently become part of the launch.
@@ -4411,6 +4640,128 @@ class BuildEnvTests(unittest.TestCase):
         )
         values = dict(line.split("=", 1) for line in run.stdout.splitlines())
         self.assertEqual(values["TORCH_CUDA_ARCH_LIST"], "12.0")
+
+
+class GrafanaLiveValidationTests(unittest.TestCase):
+    """The two contract names, the rules the Rust publisher applies, and no echo."""
+
+    def check(self, name: str, value: str) -> str:
+        return pc.validate_value(pc.specs_for("native")[name], value, "test")
+
+    def refused(self, name: str, value: str) -> str:
+        with self.assertRaises(pc.ConfigError) as caught:
+            self.check(name, value)
+        return str(caught.exception)
+
+    def test_blank_means_off_and_is_not_a_refusal(self):
+        # Every one of these settings is optional: the empty value is the switch,
+        # not a mistake, and it normalizes to nothing at all.
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertEqual(self.check(name, ""), "")
+
+    def test_a_push_destination_is_a_plain_live_url(self):
+        for good in (
+            "wss://grafana.example.org/api/live/push/pennyroyal",
+            "ws://localhost:3000/api/live/push/pennyroyal",
+            # A reverse-proxy prefix in front of the fixed route is the operator's.
+            "wss://host.example:8443/grafana/api/live/push/pennyroyal",
+            "wss://[::1]:3000/api/live/push/stream-1",
+            # A link-local address with a percent-encoded zone id is a local one.
+            "ws://[fe80::1%25eth0]/api/live/push/a_b-C9",
+        ):
+            with self.subTest(value=good):
+                self.assertEqual(self.check(pc.GRAFANA_LIVE_URL_KEY, good), good)
+
+    def test_a_push_destination_carries_no_credential_and_no_junk(self):
+        for junk in (
+            # The two schemes a copy-paste from an address bar produces.
+            "https://grafana.example.org/api/live/push/pennyroyal",
+            "wss:/grafana.example.org/api/live/push/pennyroyal",
+            # The route, with an id and without one.
+            "wss://grafana.example.org/api/live/push",
+            "wss://grafana.example.org/api/live/push/",
+            # A credential in each of the three places it tends to land.
+            "wss://token:secret@host/api/live/push/pennyroyal",
+            "wss://host/api/live/push/pennyroyal?token=abc",
+            "wss://host/api/live/push/pennyroyal#abc",
+            # A stream id of letters, digits, '-' and '_' only: a dotted id and a
+            # second segment both die at the publisher, so they die here.
+            "wss://host/api/live/push/pennyroyal.prod",
+            "wss://host/api/live/push/a/b",
+            "wss://host/api/live/push/café",
+            # A port that is not a port: words, zero, a leading zero, too many digits.
+            "wss://host:port/api/live/push/pennyroyal",
+            "wss://host:0/api/live/push/pennyroyal",
+            "wss://host:08443/api/live/push/pennyroyal",
+            "wss://host:999999/api/live/push/pennyroyal",
+            # Not one address, the wrong route, an upper-cased scheme, padding.
+            "wss://host/api/live/push/a b",
+            "wss://host/other/path",
+            "http://[::1]",
+            "WSS://host/api/live/push/pennyroyal",
+            " wss://host/api/live/push/pennyroyal",
+            "   ",
+        ):
+            with self.subTest(value=junk):
+                self.assertRaises(
+                    pc.ConfigError, self.check, pc.GRAFANA_LIVE_URL_KEY, junk
+                )
+
+    def test_the_token_setting_names_a_file_and_not_the_token(self):
+        for good in (
+            "/run/secrets/grafana-live.token",
+            "/var/lib/pennyroyal/live token",
+        ):
+            with self.subTest(value=good):
+                self.assertEqual(
+                    self.check(pc.GRAFANA_LIVE_TOKEN_FILE_KEY, good), good
+                )
+        for junk in (
+            # The value pasted where the path belongs, in both shapes it ships in.
+            "gglc_1abcdef2345678",
+            "1:abcdef1234567890",
+            # A path the runtime would resolve against whatever directory it
+            # starts in, and a '~' no shell is going to expand for it.
+            "grafana-live.token",
+            "run/secrets/grafana-live.token",
+            "~/grafana-live.token",
+            # Padding is a different file than the one that was typed.
+            " /run/secrets/grafana-live.token ",
+            "two\nlines",
+        ):
+            with self.subTest(value=junk):
+                self.assertRaises(
+                    pc.ConfigError, self.check, pc.GRAFANA_LIVE_TOKEN_FILE_KEY, junk
+                )
+
+    def test_a_refusal_never_shows_the_value_it_refused(self):
+        # A refused Live value is likely to BE the secret, and the same words are
+        # printed to a terminal, written to a log and pasted into an issue.
+        secret = "SENTINELcredential"
+        for name, junk in (
+            (pc.GRAFANA_LIVE_URL_KEY, f"wss://user:{secret}@host/api/live/push/x"),
+            (pc.GRAFANA_LIVE_URL_KEY, f"wss://host/api/live/push/x?token={secret}"),
+            (pc.GRAFANA_LIVE_URL_KEY, f" wss://host/api/live/push/x {secret}"),
+            (pc.GRAFANA_LIVE_TOKEN_FILE_KEY, secret),
+            (pc.GRAFANA_LIVE_TOKEN_FILE_KEY, f"1:{secret}"),
+            (pc.GRAFANA_LIVE_TOKEN_FILE_KEY, f"/run/secrets/{secret} "),
+        ):
+            with self.subTest(name=name, value=junk):
+                self.assertNotIn(secret, self.refused(name, junk))
+
+    def test_both_names_are_named_in_their_own_refusal_without_a_default(self):
+        # Off by default is not a default this utility writes: nothing saved is
+        # nothing exported, and neither question belongs in a first run.
+        import penny_setup as ps
+
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertIn(name, self.refused(name, "nonsense"))
+            for mode in ("native", "container"):
+                spec = pc.specs_for(mode)[name]
+                self.assertTrue(spec.advanced, name)
+                self.assertEqual(spec.default, "", name)
+            self.assertNotIn(name, ps.ordered_names("native"))
+            self.assertNotIn(name, ps.ordered_names("container"))
 
 
 if __name__ == "__main__":

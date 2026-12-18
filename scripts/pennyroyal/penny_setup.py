@@ -193,6 +193,8 @@ _ADVANCED_ORDER = (
     "MAX_RUNNING_REQUESTS",
     "MAX_MAMBA_CACHE_SIZE",
     "MAX_TOTAL_TOKENS",
+    pc.GRAFANA_LIVE_URL_KEY,
+    pc.GRAFANA_LIVE_TOKEN_FILE_KEY,
     "TP_SIZE",
     "PENNY_BUILD_JOBS",
     "NIXL_PREFIX",
@@ -206,7 +208,12 @@ _PRIVATE_KEYS = frozenset({"SGLANG_SM120_ONLINE_MXFP8"})
 # already saved (that is what an empty answer means everywhere in this wizard), so
 # `none` is the usable way back to off: it saves the explicit blank line that
 # suppresses an inherited value instead of leaving the key unsaid.
-_DEFAULT_OFF_KEYS = (pc.MM_CACHE_DIR_KEY, pc.MM_CACHE_SIZE_KEY)
+_DEFAULT_OFF_KEYS = (
+    pc.MM_CACHE_DIR_KEY,
+    pc.MM_CACHE_SIZE_KEY,
+    pc.GRAFANA_LIVE_URL_KEY,
+    pc.GRAFANA_LIVE_TOKEN_FILE_KEY,
+)
 _CLEAR_ANSWERS = frozenset({"none", "off", "clear"})
 _ALWAYS_REQUIRED = (
     "TARGET_MODEL",
@@ -323,6 +330,17 @@ _EXPLANATIONS = {
     "uses the recipe default",
     "NIXL_PREFIX": "where NIXL is installed when that is outside the normal "
     "linker path",
+    pc.GRAFANA_LIVE_URL_KEY: "where the server pushes its short-term Grafana "
+    "Live frames; blank (the default) publishes nothing, and a destination "
+    "with no where to put the credential is refused before the launch rather "
+    "than at the first push. The path may carry a proxy prefix, and the "
+    "credential itself never belongs in this answer (or in any other "
+    "Pennyroyal file, or on a command line)",
+    pc.GRAFANA_LIVE_TOKEN_FILE_KEY: "the file the runtime reads the "
+    "Grafana-issued bearer token from -- the path, not the token, and the "
+    "runtime reads it while this setup only carries the name. Inside a "
+    "container it is the container's own path, which is where the operator's "
+    "read-only secret mount puts it",
     "USER_ID": "the numeric user that owns the writable folders inside the "
     "container",
     "GROUP_ID": "the numeric group that owns those folders",
@@ -340,7 +358,8 @@ _EXPLANATIONS = {
 _ADVANCED_NOTE = (
     "the paths of the sglang and python programs, the "
     "container image, the runtime user and group, the NIXL "
-    "install prefix, and the first-start compile jobs"
+    "install prefix, and the first-start compile jobs, plus "
+    "the optional Grafana Live push"
 )
 
 
@@ -425,6 +444,16 @@ def _ask_default_off(
         extra=f"variable {spec.name}; blank leaves it off, 'none' clears it even "
         "when the shell carries a value, and Enter keeps one",
     )
+    if default and spec.name in pc.GRAFANA_LIVE_KEYS:
+        # A value this session can offer back is a value it would save again. For
+        # the Grafana Live pair the one inherited from the shell may be one the
+        # plan has just refused -- and the likely reason is that it holds the
+        # secret, so it is not printed as a default either; Enter then keeps the
+        # key as unsaid as it was.
+        try:
+            pc.validate_value(spec, default, "the value offered back")
+        except pc.ConfigError:
+            default = ""
     label = spec.prompt or f"{spec.name} ({spec.description})"
     while True:
         # Read verbatim: ' /dev/shm/mm-cache ' is a different directory than the one
@@ -435,9 +464,15 @@ def _ask_default_off(
             cleared.add(spec.name)
             return ""
         if answer != answer.strip():
-            prompt.say(
-                f"  {spec.name} {pc.SPACE_RULE}, got {pc.quote_command_arg(answer)}"
+            # No value in this refusal either: for the Grafana Live pair the
+            # padded answer may be the token, and a typed mistake is not echoed
+            # into the terminal any more than into a file.
+            shown = (
+                ""
+                if spec.name in pc.GRAFANA_LIVE_KEYS
+                else f", got {pc.quote_command_arg(answer)}"
             )
+            prompt.say(f"  {spec.name} {pc.SPACE_RULE}{shown}")
             default = ""
             continue
         try:
@@ -445,6 +480,20 @@ def _ask_default_off(
         except pc.ConfigError as exc:
             prompt.say(f"  {exc}")
             default = ""
+
+
+def clear_grafana_live(answers: dict[str, str], cleared: set[str]) -> None:
+    """One clear of the Grafana Live destination is a clear of the whole pair.
+
+    A credential with nowhere to push it is a half-set pair that is refused again,
+    so the explicit blank has to cover both halves: that is what the next setup
+    reads as off and what a shell still exporting the path cannot undo. Used for
+    the advanced section and for the repair menu alike, so the two paths cannot
+    come to mean different things from the one word.
+    """
+    if pc.GRAFANA_LIVE_URL_KEY in cleared:
+        answers[pc.GRAFANA_LIVE_TOKEN_FILE_KEY] = ""
+        cleared.add(pc.GRAFANA_LIVE_TOKEN_FILE_KEY)
 
 
 def _ask_fixed(prompt: Prompt, spec: pc.KeySpec, default: str) -> str:
@@ -589,6 +638,16 @@ def run_session(
     if config_path.is_file():
         try:
             saved = pc.read_env_file(config_path)
+            # The two Grafana Live names are checked here, at the read, and not
+            # with the rest of the proposal: an unanswered question copies its
+            # saved value straight into the review listing, and the value an
+            # operator edited in by hand is likely to be the secret where the path
+            # belongs. Refused by name, without the value, before a default or a
+            # review line can repeat it, and with nothing written.
+            live_specs = pc.specs_for(mode)
+            for key, value in saved.items():
+                if key in pc.GRAFANA_LIVE_KEYS and value:
+                    pc.validate_value(live_specs[key], value, "the saved file")
         except pc.ConfigError as exc:
             prompt.say(f"Cannot read {config_path}: {exc}")
             return 2
@@ -743,6 +802,14 @@ def run_session(
                 continue
             spec = specs[name]
             default = saved.get(name, "") or spec.default
+            live_url = answers.get(
+                pc.GRAFANA_LIVE_URL_KEY, saved.get(pc.GRAFANA_LIVE_URL_KEY, "")
+            )
+            if name == pc.GRAFANA_LIVE_TOKEN_FILE_KEY and not live_url:
+                # Nothing to push to, so no credential path to name: the pair is
+                # off, and a path a previous setup saved stays as saved (or goes
+                # blank with the destination below, when this session cleared it).
+                continue
             if spec.kind in ("bool", "choice", "mm-device"):
                 answers[name] = _ask_fixed(prompt, spec, default)
                 continue
@@ -790,6 +857,14 @@ def run_session(
                 cleared.add(name)
         elif value != value.strip():
             answers[name] = value
+
+    # Clearing the Grafana Live destination turns the pair off, and the credential
+    # goes with it: an explicit blank on both halves is what keeps a value the
+    # caller's shell still exports from creeping back into the launch, and it is
+    # what the next setup reads as 'off' rather than as an unfinished pair. Enter
+    # is not a clear: an unsaved blank answer stays unsaid, so an exported pair
+    # keeps inheriting, exactly as the documented precedence says.
+    clear_grafana_live(answers, cleared)
 
     changed = {
         name: value for name, value in answers.items() if saved.get(name, "") != value
@@ -938,6 +1013,17 @@ def run_session(
                     + list(pc.MM_CACHE_KEYS)
                 )
             )
+        live_errors = [issue for issue in issues if issue.key in pc.GRAFANA_LIVE_KEYS]
+        if live_errors:
+            # Same for a half Grafana Live pair the caller's shell may have given
+            # this save without ever being asked about it: name both halves.
+            choices = list(
+                dict.fromkeys(
+                    choices
+                    + [issue.key for issue in live_errors]
+                    + list(pc.GRAFANA_LIVE_KEYS)
+                )
+            )
         options = [(key, f"re-enter {key}") for key in choices]
         # 'Save anyway' keeps its meaning for every other setting, but the image
         # cache pair is one decision: a settings file that cannot state it, and the
@@ -979,6 +1065,10 @@ def run_session(
                 default=current,
                 allow_empty=spec.kind == "positive-int",
             )
+        # A destination cleared at this menu clears the credential with it, the
+        # way clearing it at its own question does, or the inherited path this
+        # save was refused over is still in the answers one Enter later.
+        clear_grafana_live(answers, cleared)
 
     # Every save is a set of brand-new ordinary files. The existing settings
     # file is this session's input, never its target: nothing here overwrites,
