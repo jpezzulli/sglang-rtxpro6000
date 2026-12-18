@@ -251,8 +251,10 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         for path in ["/metrics", "/metrics/"] {
-            let response = get(scraping_app(), path, None).await;
+            let (app, dir) = scraping_app();
+            let response = get(app, path, None).await;
             assert_eq!(response.status(), StatusCode::OK, "{path}");
+            std::fs::remove_dir_all(dir).ok();
         }
         let response = ask(app(keyed()), Method::OPTIONS, "/v1/chat/completions", None, "").await;
         assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
@@ -324,17 +326,17 @@ mod tests {
         assert!(!format!("{:?}", RuntimeConfig::default()).contains("ApiKey(set)"));
     }
 
-    /// A `/metrics` router needs a provider, but not an interpreter.
-    fn scraping_app() -> Router {
-        build_app(
-            state(),
-            Some(Provider::new(|| {
-                Ok((
-                    b"# sglang test scrape\n".to_vec(),
-                    "text/plain; version=0.0.4; charset=utf-8".to_string(),
-                ))
-            })),
-            keyed(),
+    /// A `/metrics` router needs a provider, and the provider now needs
+    /// nothing but a multiprocess dir to read: a real, empty one stands in —
+    /// the valid zero-sample snapshot the reader answers with a bare 200 —
+    /// and it lives for the GET, cleaned by the caller. The dir comes back
+    /// with the router because "cleaned up after" cannot run while the
+    /// scrape still needs the path it was given.
+    fn scraping_app() -> (Router, std::path::PathBuf) {
+        let dir = crate::api_server::metrics::multiproc::test_support::temp_metrics_dir("auth-gate");
+        (
+            build_app(state(), Some(Provider::new(dir.clone())), keyed()),
+            dir,
         )
     }
 }
