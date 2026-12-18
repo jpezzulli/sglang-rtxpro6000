@@ -1,31 +1,38 @@
-"""CPU-only checks for the private C1 GDN B/A projection trial.
+"""CPU-only checks for the private C1/C2 GDN B/A projection trial.
 
-The trial (``SGLANG_PENNY_GDN_BA_C1``, off unless set, riding on the
-``SGLANG_PENNY_M16_BOTH=1`` the private launcher already sets) replaces exactly
-one dispatch -- the ``in_proj_ba(hidden_states)`` the CUDA dual-stream capture
-branch of ``Qwen3_5GatedDeltaNet._forward_input_proj`` already runs on the alt
-stream -- with the existing skinny BF16 GEMV ``w8a16_gemv.bf16_gemv``, and only
-for a qualified C1 fixed-W4 target verification: the ``penny_m16_both == 4``
-logical proof from ``qwen4_exp``, a real 4x2560 BF16 CUDA input, a dense
-bias-free 96x2560 BF16 projection, and TP1. What is held here:
+The trial (``SGLANG_PENNY_GDN_BA_C1`` / ``SGLANG_PENNY_GDN_BA_C2``, each off
+unless set, riding on the ``SGLANG_PENNY_M16_BOTH=1`` the private launcher
+already sets; the launcher enables both) replaces exactly one dispatch -- the
+``in_proj_ba(hidden_states)`` the CUDA dual-stream capture branch of
+``Qwen3_5GatedDeltaNet._forward_input_proj`` already runs on the alt stream --
+with the existing skinny BF16 GEMV ``w8a16_gemv.bf16_gemv``, and only for a
+qualified fixed-W4 target verification: the logical proof from ``qwen4_exp``
+(``penny_m16_both`` exactly 4 with a real 4x2560 BF16 CUDA input under C1,
+exactly 8 with 8x2560 under C2; proofs never mix and shape alone never
+qualifies), a dense bias-free 96x2560 BF16 projection, and TP1. 12/16-row
+proofs measured changed outputs and slower, so they stay ordinary; each switch
+selects only its own size, so C1 alone remains testable. What is held here:
 
-* an eligible C1 reaches the GEMV in place of ``in_proj_ba``, with the
+* an eligible C1 or C2 reaches the GEMV in place of ``in_proj_ba``, with the
   caller's hidden states and the layer's own weight (no copy, no scratch
   allocated here), and returns the tensor the GEMV returned;
-* ordinary routing (return ``None``, no GEMV call) for: the switch off (the
-  default), no forward proof, C2+ (proof 8), TP2, a compile trace (and there
-  the mutable forward flag is not even read), wrong geometry (3 or 5 rows,
-  wrong width, fp32 input, fp32 or transposed weight, non-CUDA input), a bias,
-  and a quantized method;
-* the report marker: an eager warmup call (the GEMV runs, ``model_capture_mode``
-  covers it too) neither logs nor consumes the marker; the first call under a
-  real stream capture logs once, process-wide, wording checked for the switch,
-  the kernel and the four-row shape and for claiming no completion or replay,
-  and a second capturing call stays silent;
+* ordinary routing (return ``None``, no GEMV call) for: the switches off (the
+  default), no forward proof, a switch off for its own proof (isolation),
+  TP2, a compile trace (and there the mutable forward flag is not even read),
+  crossed proof/physical-size pairs, an ordinary 8-row batch, 12/16-row
+  proofs whatever the shape, wrong geometry (3 or 5 rows, wrong width, fp32
+  input, fp32 or transposed weight, non-CUDA input), a bias, and a quantized
+  method;
+* the report markers: an eager warmup call of either size (the GEMV runs,
+  ``model_capture_mode`` covers it too) neither logs nor consumes a marker;
+  the first call under a real stream capture logs that size once,
+  process-wide, wording checked for its own switch, the kernel, its 4x2560
+  or 8x2560 shape, and for claiming no completion or replay, and a second
+  capturing call of either size stays silent; the C1 wording is unchanged;
 * the source shape: the one replaced site sits inside the existing alt-stream
   ``with`` between the two stream waits, every other ``in_proj_ba`` dispatch
   (CPU fusion, AMD fused-quant variant, ordinary path) is untouched, and the
-  marker is host state only -- no device tensor read, no sync.
+  markers are host state only -- no device tensor read, no sync.
 
 ``bf16_gemv`` numerics and CUDA-graph capture are qualified on the device and
 are not claimed by this file. Standalone, not pytest::
@@ -79,10 +86,14 @@ def load_dispatch():
         "torch": torch,
         "logger": SimpleNamespace(info=LOGS.append),
         "_gdn_ba_c1_logged": False,
+        "_gdn_ba_c2_logged": False,
         "envs": SimpleNamespace(
             SGLANG_PENNY_GDN_BA_C1=SimpleNamespace(
-                get=lambda: STATE.get("switch", False)
-            )
+                get=lambda: STATE.get("c1", False)
+            ),
+            SGLANG_PENNY_GDN_BA_C2=SimpleNamespace(
+                get=lambda: STATE.get("c2", False)
+            ),
         ),
         "get_forward": lambda: FORWARD_READS.__setitem__(
             "n", FORWARD_READS["n"] + 1
@@ -125,48 +136,98 @@ def run(dispatch, hs=None, ba=None, **state):
     GEMV_CALLS.clear()
     LOGS.clear()
     STATE.clear()
-    STATE.update(switch=True, proof=4, tp=1)
+    STATE.update(c1=True, proof=4, tp=1)
     STATE.update(state)
     return dispatch(ba if ba is not None else layer(),
                     hs if hs is not None else t((4, 2560)))
 
 
-def check_eligible_c1(dispatch):
+def check_eligible(dispatch):
     ba = layer()
-    hs = t((4, 2560))
-    assert run(dispatch, hs, ba) is SENTINEL, "eligible C1 did not return the GEMV tensor"
-    assert GEMV_CALLS == [(hs, ba.in_proj_ba.weight)], "GEMV did not get the live input/weight"
-    assert run(dispatch, hs, ba) is SENTINEL
-    print("  eligible C1: GEMV in place of in_proj_ba, own weight, tensor returned")
+    hs4 = t((4, 2560))
+    assert run(dispatch, hs4, ba) is SENTINEL, "eligible C1 did not return the GEMV tensor"
+    assert GEMV_CALLS == [(hs4, ba.in_proj_ba.weight)], "GEMV did not get the live input/weight"
+    assert run(dispatch, hs4, ba) is SENTINEL
+    hs8 = t((8, 2560))
+    assert run(dispatch, hs8, ba, proof=8, c1=False, c2=True) is SENTINEL, (
+        "eligible C2 did not return the GEMV tensor"
+    )
+    assert GEMV_CALLS == [(hs8, ba.in_proj_ba.weight)], "GEMV did not get the live input/weight"
+    assert run(dispatch, hs8, ba, proof=8, c2=True) is SENTINEL, (
+        "C2 with C1 also on did not reach the GEMV"
+    )
+    print("  eligible C1 and C2: GEMV in place of in_proj_ba, own weight, tensor returned")
 
 
 def check_marker(dispatch, ns):
     ba = layer()
-    hs = t((4, 2560))
-    run(dispatch, hs, ba)  # eager warmup: GEMV runs, capture flag off
-    assert GEMV_CALLS and not LOGS, "warmup logged the marker"
-    assert ns["_gdn_ba_c1_logged"] is False, "warmup consumed the marker"
-    run(dispatch, hs, ba, capturing=True)
-    assert len(LOGS) == 1, "first captured call did not log the marker"
-    msg = LOGS[0]
-    for need in ("SGLANG_PENNY_GDN_BA_C1", "bf16_gemv", "4x2560", "during graph capture"):
-        assert need in msg, f"marker wording lacks {need!r}: {msg}"
-    for claim in ("replay", "complete", "captured"):
-        assert claim not in msg, f"marker claims {claim!r}: {msg}"
-    run(dispatch, hs, ba, capturing=True)
-    assert not LOGS, "marker logged twice"
-    print("  marker: warmup silent and unspent, capture logs once, wording checked")
+    hs4, hs8 = t((4, 2560)), t((8, 2560))
+    run(dispatch, hs8, ba, proof=8, c2=True)  # eager warmups: GEMVs run, capture flag off
+    run(dispatch, hs4, ba)
+    assert GEMV_CALLS and not LOGS, "a warmup logged a marker"
+    assert ns["_gdn_ba_c1_logged"] is False, "warmup consumed the C1 marker"
+    assert ns["_gdn_ba_c2_logged"] is False, "warmup consumed the C2 marker"
+
+    def wording(msg, switch, shape):
+        for need in (switch, "bf16_gemv", shape, "during graph capture"):
+            assert need in msg, f"marker wording lacks {need!r}: {msg}"
+        for claim in ("replay", "complete", "captured"):
+            assert claim not in msg, f"marker claims {claim!r}: {msg}"
+
+    run(dispatch, hs8, ba, proof=8, c2=True, capturing=True)  # 8 captures before 4
+    assert len(LOGS) == 1, "first captured C2 call did not log its marker"
+    c2_log = LOGS[0]
+    wording(c2_log, "SGLANG_PENNY_GDN_BA_C2", "8x2560")
+    assert ns["_gdn_ba_c2_logged"] is True and ns["_gdn_ba_c1_logged"] is False, (
+        "C2 capture spent the wrong marker"
+    )
+    run(dispatch, hs4, ba, capturing=True)
+    assert len(LOGS) == 1, "first captured C1 call did not log its marker"
+    wording(LOGS[0], "SGLANG_PENNY_GDN_BA_C1", "4x2560")
+    assert LOGS[0] == (
+        "SGLANG_PENNY_GDN_BA_C1: in_proj_ba bf16_gemv (4x2560) issued "
+        "during graph capture"
+    ), "the C1 marker wording changed"
+    assert ns["_gdn_ba_c1_logged"] is True, "C1 capture did not spend its marker"
+    run(dispatch, hs8, ba, proof=8, c2=True, capturing=True)
+    assert not LOGS, "the C2 marker logged twice"
+    run(dispatch, hs4, ba, capturing=True)
+    assert not LOGS, "the C1 marker logged twice"
+    assert ns["_gdn_ba_c2_logged"] is True, "the C1 capture spent the wrong C2 marker"
+    print("  markers: warmups silent and unspent, capture logs 8 then 4 once each")
 
 
 def check_rejections(dispatch):
     ba_f32w = layer()
     ba_f32w.in_proj_ba.weight = t((96, 2560), torch.float32)
     rejections = {
-        "switch off (default)": dict(ba=layer(), hs=t((4, 2560)), switch=False),
-        "no forward proof (ordinary routing, incl. a plain 4-row batch)": dict(
-            ba=layer(), hs=t((4, 2560)), proof=False
+        "switches off (default)": dict(
+            ba=layer(), hs=t((4, 2560)), c1=False
         ),
-        "C2+ (proof 8)": dict(ba=layer(), hs=t((4, 2560)), proof=8),
+        "no forward proof (ordinary routing, incl. plain 4- and 8-row batches)": dict(
+            ba=layer(), hs=t((4, 2560)), proof=False, c2=True
+        ),
+        "ordinary 8-row input": dict(
+            ba=layer(), hs=t((8, 2560)), proof=False, c2=True
+        ),
+        "C2 proof with C2 switch off": dict(
+            ba=layer(), hs=t((8, 2560)), proof=8
+        ),
+        "C1 proof with only C2 on (isolation)": dict(
+            ba=layer(), hs=t((4, 2560)), c1=False, c2=True
+        ),
+        "crossed: C1 proof, 8 physical rows": dict(
+            ba=layer(), hs=t((8, 2560)), c2=True
+        ),
+        "crossed: C2 proof, 4 physical rows": dict(
+            ba=layer(), hs=t((4, 2560)), proof=8, c2=True
+        ),
+        "12-row proof with 12 physical rows": dict(
+            ba=layer(), hs=t((12, 2560)), proof=12, c2=True
+        ),
+        "16-row proof with 16 physical rows": dict(
+            ba=layer(), hs=t((16, 2560)), proof=16, c2=True
+        ),
         "TP2": dict(ba=layer(), hs=t((4, 2560)), tp=2),
         "compile trace": dict(ba=layer(), hs=t((4, 2560)), compiling=True),
         "3 input rows": dict(ba=layer(), hs=t((3, 2560))),
@@ -186,7 +247,7 @@ def check_rejections(dispatch):
     assert not LOGS, f"{name} logged the marker"
     # under a compile trace the mutable forward flag is never read
     FORWARD_READS["n"] = 0
-    run(dispatch, ba=layer(), hs=t((4, 2560)), compiling=True)
+    run(dispatch, ba=layer(), hs=t((4, 2560)), compiling=True, c2=True)
     assert FORWARD_READS["n"] == 0, "forward flag read under torch.compile"
     print(f"  {len(rejections)} rejections: ordinary routing, GEMV never launched")
 
@@ -223,18 +284,23 @@ def check_source_shape():
     assert not any(s in fn_src for s in (".item()", "synchronize(", ".cpu()")), (
         "the trial reads or syncs the device"
     )
-    # The switch is private, declared off, and notes its M16 dependency.
+    # Both switches are private, declared off, and note their M16 dependency.
     env_src = (SRT / "environ.py").read_text()
     assert "SGLANG_PENNY_GDN_BA_C1 = EnvBool(False)" in env_src
+    assert "SGLANG_PENNY_GDN_BA_C2 = EnvBool(False)" in env_src
     c1_block = env_src[env_src.index("Private dev trial: during the Flash-Next"):]
     assert "SGLANG_PENNY_M16_BOTH=1" in c1_block[:800], "M16 dependency not noted"
+    c2_at = env_src.index("SGLANG_PENNY_GDN_BA_C2 = EnvBool(False)")
+    c2_block = env_src[env_src.rindex("Private dev trial", 0, c2_at):c2_at]
+    assert "SGLANG_PENNY_M16_BOTH=1" in c2_block, "C2 M16 dependency not noted"
+    assert "launcher" in c2_block, "C2 launcher dependency not noted"
     print("  source: GEMV call sits in the alt-stream block, waits and splits untouched")
 
 
 def main():
     install_stubs()
     dispatch, ns = load_dispatch()
-    check_eligible_c1(dispatch)
+    check_eligible(dispatch)
     check_marker(dispatch, ns)
     check_rejections(dispatch)
     check_source_shape()
