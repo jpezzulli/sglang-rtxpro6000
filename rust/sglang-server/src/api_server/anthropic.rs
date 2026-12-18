@@ -1526,13 +1526,18 @@ impl StreamState {
         if usage.is_some() {
             self.final_usage = Some(usage_from_chat(usage, false));
         }
-        let Some(choice) = chunk.get("choices").and_then(|choices| choices.get(0)) else {
-            return events;
-        };
-        if let Some(finish) = choice.get("finish_reason").and_then(Value::as_str) {
+        // A frame with no choice can still carry the turn's measured usage — the
+        // usage-only terminal frame of a stream that produced no content — and
+        // that reading, not the empty delta, is what must open the message.
+        let choice = chunk.get("choices").and_then(|choices| choices.get(0));
+        if let Some(finish) = choice
+            .as_ref()
+            .and_then(|choice| choice.get("finish_reason"))
+            .and_then(Value::as_str)
+        {
             self.finish_reason = Some(finish.to_owned());
         }
-        let delta = choice.get("delta");
+        let delta = choice.as_ref().and_then(|choice| choice.get("delta"));
         // Content can ride the same chunk as the finish reason: returning on the
         // finish reason alone would drop the last fragment.
         let text = delta
@@ -1550,14 +1555,17 @@ impl StreamState {
             || reasoning.is_some()
             || calls.as_ref().is_some_and(|calls| !calls.is_empty())
             || usage.is_some();
-        // `message_start` waits for the first chunk that says something (or for
-        // the terminal one), so a role-only opening frame never fixes
-        // `input_tokens` at zero for the whole reply.
-        if (has_payload || self.finish_reason.is_some()) && !self.started {
+        // `message_start` waits for the first chunk that says something — a
+        // payload or a measured usage — so neither a role-only opener nor a
+        // finish-only frame (which carries no usage) fixes `input_tokens` at
+        // zero for the whole reply. An immediate EOS's choice-less usage frame
+        // therefore still opens the message with the prompt it measured; the
+        // finish reason it arrived beside rides `message_delta`.
+        if (has_payload || usage.is_some()) && !self.started {
             events.push(self.message_start(usage));
             self.started = true;
         }
-        if !has_payload {
+        if !has_payload || choice.is_none() {
             return events;
         }
         if let Some(reasoning) = reasoning {
