@@ -294,11 +294,6 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
 from sglang.srt.runtime_context import get_context, publish
-from sglang.srt.sampling.penalties import (
-    StepPenalties,
-    get_penalty_pool,
-    owned_by_penalty_pool,
-)
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.server_args import PortArgs, ServerArgs, compute_world_size
@@ -3835,29 +3830,6 @@ class Scheduler(
         # GenerationBatchResult.extra_keep_alive_refs after forward returns.
         self.batch_record_buf[self.batch_record_ct] = [batch, attr_snapshot]
 
-    def _step_penalties(self, batch: ScheduleBatch) -> Optional[StepPenalties]:
-        """This launch's penalty read of ``batch.reqs``, or None if nothing is penalized.
-
-        Only for the batches whose verify owns its history (see
-        sglang.srt.sampling.penalties). The host side of the step queues writes and
-        takes the row indices; the tables themselves are written, grown and read on the
-        sampling stream, so nothing here waits for the device.
-
-        A request takes its index at an extend admission -- every one of them, which is
-        what wipes a chunked prefill's discarded middle-chunk sample and what replays a
-        retracted request's retained output. A decode launch neither queues a reset nor
-        a replay: the tokens the previous round committed on device stay counted, which
-        is the whole point of counting them there.
-        """
-        if not owned_by_penalty_pool(batch):
-            return None
-        pool = get_penalty_pool(batch.sampling_info.vocab_size, batch.device)
-        pool.alloc(batch.reqs)
-        # `is_extend()` counts a target verify as an extend; this predicate does not.
-        if batch.forward_mode.is_extend_or_draft_extend_or_mixed():
-            pool.reset_history(batch.reqs)
-        return StepPenalties.build(batch.reqs, pool)
-
     @contextmanager
     def _forward_isolation(self, batch: ScheduleBatch, *, overlap: bool):
         """Make SB transactional across one forward (overlap and non-overlap).
@@ -3887,9 +3859,7 @@ class Scheduler(
 
         # 2. sampling_info substitute
         if sched_sampling_info is not None:
-            batch.sampling_info = sched_sampling_info.copy_for_forward(
-                step_penalties=self._step_penalties(batch)
-            )
+            batch.sampling_info = sched_sampling_info.copy_for_forward()
 
         # 3. pin for 2-iter tensor lifetime (overlap path only)
         if overlap:
