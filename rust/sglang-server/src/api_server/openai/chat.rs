@@ -222,8 +222,13 @@ async fn chat_completions(
     let tools = chat_tools(&request);
     let tools_slice = tools.as_deref().unwrap_or_default();
 
-    let (request, prompt) =
-        match prepare_chat_request_with_kwargs(&state, request, request_template_kwargs, raw_tools).await {
+    let (request, prompt, image_slots) = match render_chat_request(
+        &state,
+        request,
+        request_template_kwargs,
+        raw_tools,
+        images.len(),
+    ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
@@ -301,7 +306,7 @@ async fn chat_completions(
             skip_special_tokens: true,
             // The same `image_data` a native `/generate` call would carry, so the
             // request enters the pipeline through the one door that exists.
-            mm: image_data.as_ref().map(chat_mm),
+            mm: image_data.as_ref().map(|data| chat_mm(data, image_slots.as_deref())),
             sampling_params: sampling.clone(),
             stream,
             require_reasoning,
@@ -474,9 +479,10 @@ fn chat_image_payload(images: &[String]) -> Option<rmpv::Value> {
 
 /// One choice's copy of the packed sources — a text request's `mm` stays `None`,
 /// exactly as it was before images.
-fn chat_mm(image_data: &rmpv::Value) -> Box<MmData> {
+fn chat_mm(image_data: &rmpv::Value, image_slots: Option<&[bool]>) -> Box<MmData> {
     Box::new(MmData {
         image_data: Some(image_data.clone()),
+        image_slots: image_slots.map(<[bool]>::to_vec),
         ..Default::default()
     })
 }
@@ -507,10 +513,22 @@ pub(super) async fn prepare_chat_request(
 /// request value.
 pub(in crate::api_server) async fn prepare_chat_request_with_kwargs(
     state: &AppState,
-    mut request: CreateChatCompletionRequest,
+    request: CreateChatCompletionRequest,
     request_template_kwargs: Option<Map<String, Value>>,
     raw_tools: Option<Value>,
 ) -> Result<(CreateChatCompletionRequest, String), Response> {
+    let (request, prompt, _) =
+        render_chat_request(state, request, request_template_kwargs, raw_tools, 0)?;
+    Ok((request, prompt))
+}
+
+fn render_chat_request(
+    state: &AppState,
+    mut request: CreateChatCompletionRequest,
+    request_template_kwargs: Option<Map<String, Value>>,
+    raw_tools: Option<Value>,
+    image_count: usize,
+) -> Result<(CreateChatCompletionRequest, String, Option<Vec<bool>>), Response> {
     let Some(formatter) = state.chat_formatter.clone() else {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
@@ -538,21 +556,70 @@ pub(in crate::api_server) async fn prepare_chat_request_with_kwargs(
     // token-id stop cannot be merged into the string list (Python has no such
     // field), so it is kept alone.
     merge_template_stops(&mut request, &formatter);
-    let prompt = formatter
-        .render(&TemplatedChatRequest {
-            request: &request,
-            template_kwargs: template_kwargs.into_iter().collect(),
-            messages: history_messages,
-            tool_declarations: chat_template_tool_declarations(&request, raw_tools.as_ref()),
-        })
-        .map_err(|error| {
-            openai_error(
-                StatusCode::BAD_REQUEST,
-                format!("chat template render failed: {error}"),
-                false,
-            )
-        })?;
-    Ok((request, prompt))
+    let mut input = TemplatedChatRequest {
+        request: &request,
+        template_kwargs: template_kwargs.into_iter().collect(),
+        messages: history_messages,
+        tool_declarations: chat_template_tool_declarations(&request, raw_tools.as_ref()),
+    };
+    let prompt = formatter.render(&input).map_err(|error| {
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            format!("chat template render failed: {error}"),
+            false,
+        )
+    })?;
+    let slots = image_slot_mask(&formatter, &mut input, &prompt, image_count)
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    Ok((request, prompt, slots))
+}
+
+/// The template emits the same spelling that a code sample can quote. Only
+/// in that ambiguous case, render a second time with a tag after each typed
+/// image. The original, unmodified render is the only one ever tokenized.
+fn image_slot_mask(
+    formatter: &ChatFormatter,
+    input: &mut TemplatedChatRequest<'_>,
+    prompt: &str,
+    image_count: usize,
+) -> Result<Option<Vec<bool>>, String> {
+    const PAD: &str = "<|image_pad|>";
+    const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+    const AMBIGUOUS: &str = "cannot associate rendered image placeholders with image parts";
+    if image_count == 0 || prompt.matches(PAD).count() <= image_count {
+        return Ok(None);
+    }
+
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    for message in input.messages.as_array_mut().ok_or(AMBIGUOUS)? {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for i in (0..parts.len()).rev() {
+            let part = &parts[i];
+            if part.get("image_url").is_some() || part.get("image").is_some() {
+                parts.insert(i + 1, serde_json::json!({"type":"text", "text":tag}));
+            }
+        }
+    }
+    let probe = formatter.render(input).map_err(|_| AMBIGUOUS)?;
+    // Never guess from order if the template handles the added text differently.
+    if probe.replace(&tag, "") != prompt {
+        return Err(AMBIGUOUS.into());
+    }
+    let mut slots = Vec::new();
+    let mut rest = probe.as_str();
+    while let Some((before, after)) = rest.split_once(&tag) {
+        let text = before.strip_suffix(IMAGE).ok_or(AMBIGUOUS)?;
+        slots.extend(text.matches(PAD).map(|_| false));
+        slots.push(true);
+        rest = after;
+    }
+    slots.extend(rest.matches(PAD).map(|_| false));
+    if slots.iter().filter(|&&real| real).count() != image_count {
+        return Err(AMBIGUOUS.into());
+    }
+    Ok(Some(slots))
 }
 
 /// The request's function tools as Dynamo definitions — the shape the
@@ -2282,20 +2349,8 @@ mod tests {
         }
     }
 
-    /// The route lowering of a real typed Chat request: the rendered prompt
-    /// keeps the template's image placeholders — interleaved with the text
-    /// parts, in order, one per image — and the scheduler payload carries the
-    /// same sources in `image_data`, exactly as a native `/generate` body would
-    /// (not a text-only stand-in), with the earlier tool turn intact.
-    #[tokio::test]
-    async fn chat_route_submits_images_through_the_native_mm_path() {
+    async fn submit_image_chat(body: Value) -> Box<super::GenerateRequest> {
         let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
-        let jpeg = concat!(
-            "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQN",
-            "DAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEB",
-            "AREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAv/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
-        );
-        let png = PNG_1X1;
         let state = Arc::new(AppState {
             senders: Senders {
                 tok_manager_tx: tm_tx,
@@ -2308,18 +2363,6 @@ mod tests {
             chat_formatter: Some(vision_formatter()),
             tokenizer: None,
             response_activity: Default::default(),
-        });
-        let body = serde_json::json!({
-            "model": "model",
-            "messages": [
-                {"role": "tool", "tool_call_id": "c1", "content": "weather-tool said sunny"},
-                {"role": "user", "content": [
-                    {"type": "text", "text": "first: "},
-                    {"type": "image_url", "image_url": {"url": jpeg}},
-                    {"type": "text", "text": " then: "},
-                    {"type": "image_url", "image_url": {"url": png, "detail": "high"}}
-                ]}
-            ]
         });
         let task = tokio::spawn(post_json(
             routes().with_state(state),
@@ -2340,7 +2383,35 @@ mod tests {
         // Nothing answers the choice, so stop the handler now that the payload
         // is in hand.
         task.abort();
+        generated
+    }
 
+    /// The route lowering of a real typed Chat request: the rendered prompt
+    /// keeps the template's image placeholders — interleaved with the text
+    /// parts, in order, one per image — and the scheduler payload carries the
+    /// same sources in `image_data`, exactly as a native `/generate` body would
+    /// (not a text-only stand-in), with the earlier tool turn intact.
+    #[tokio::test]
+    async fn chat_route_submits_images_through_the_native_mm_path() {
+        let jpeg = concat!(
+            "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQN",
+            "DAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEB",
+            "AREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAv/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
+        );
+        let png = PNG_1X1;
+        let body = serde_json::json!({
+            "model": "model",
+            "messages": [
+                {"role": "tool", "tool_call_id": "c1", "content": "weather-tool said sunny"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "first: "},
+                    {"type": "image_url", "image_url": {"url": jpeg}},
+                    {"type": "text", "text": " then: "},
+                    {"type": "image_url", "image_url": {"url": png, "detail": "high"}}
+                ]}
+            ]
+        });
+        let generated = submit_image_chat(body).await;
         let prompt = generated.text.expect("a rendered prompt");
         assert!(prompt.contains("weather-tool said sunny"), "{prompt}");
         let markers: Vec<usize> = prompt
@@ -2356,6 +2427,7 @@ mod tests {
         );
 
         let mm = generated.mm.expect("images ride the mm path");
+        assert!(mm.image_slots.is_none());
         assert!(mm.video_data.is_none() && mm.audio_data.is_none());
         let image_data = mm.image_data.expect("image_data");
         let urls: Vec<&str> = image_data
@@ -2366,6 +2438,39 @@ mod tests {
             .collect();
         assert_eq!(urls, vec![jpeg, png], "ordered, unmodified data URLs");
         assert!(generated.skip_special_tokens, "the template owns specials");
+    }
+
+    #[tokio::test]
+    async fn chat_image_slots_preserve_quoted_markers() {
+        let marker = vision_placeholder();
+        let image = serde_json::json!({"type": "image_url", "image_url": {"url": PNG_1X1}});
+        let code = format!("literal = \"{marker}\"");
+        let mut req = submit_image_chat(serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": code}, image,
+                {"type": "text", "text": marker}, image,
+                {"type": "text", "text": "trailing <|image_pad|>"}
+            ]}]
+        })).await;
+        let work = req.take_mm_work();
+        let prompt = work.text.unwrap();
+        assert!(prompt.contains(&code));
+        assert!(prompt.contains("trailing <|image_pad|>"));
+        assert_eq!(prompt.matches(&marker).count(), 4);
+        assert_eq!(work.image_slots.unwrap(), [false, true, false, true, false]);
+
+        let mut history = submit_image_chat(serde_json::json!({
+            "model": "model",
+            "messages": [
+                {"role": "user", "content": code},
+                {"role": "assistant", "content": "Understood."},
+                {"role": "user", "content": [image, {"type": "text", "text": "Read it."}]}
+            ]
+        })).await;
+        let work = history.take_mm_work();
+        assert!(work.text.unwrap().contains(&code));
+        assert_eq!(work.image_slots.unwrap(), [false, true]);
     }
 
     /// A text model gets a 400, not a silent downgrade: the scheduler ignores
