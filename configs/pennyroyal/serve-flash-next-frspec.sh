@@ -351,7 +351,7 @@ launch_args=(serve \
   # SM12x NVFP4 CuTe-DSL kernel on the single qualified device and on the two-rank
   # launch the field report covers, and the incumbent CUTLASS kernel above TP2 or
   # when explicitly selected at TP2. The static fraction
-  # comes from the same helper: 0.94 on the two-rank launch, the recipe's 0.9733
+  # comes from the same helper: 0.94 on the two-rank launch, the recipe's 0.97
   # candidate default on the single device and 0.97 on every wider topology. The unquantized
   # NEXTN draft keeps flashinfer_cutlass through
   # the runtime's own default. Exactly one --moe-runner-backend reaches the server.

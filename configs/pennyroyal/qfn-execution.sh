@@ -127,7 +127,7 @@ pennyroyal_frspec_qualified_load() {
 }
 
 # The static memory fraction of the FR-Spec launch line, which only that recipe
-# selects: 0.9733 is the candidate default for the single-GPU (TP1) launch, and
+# selects: 0.97 is the candidate default for the single-GPU (TP1) launch, and
 # 0.97 stays the answer on every wider launch. A nonempty second argument is the
 # caller's own and still wins at any topology except the two-rank launch, and a
 # blank one falls back to the topology default exactly as an omitted one does. The
@@ -146,7 +146,7 @@ pennyroyal_frspec_mem_fraction() {
   local profile_fraction="${2:-}"
   if [[ -z "$profile_fraction" ]]; then
     case "$tp_size" in
-      1) profile_fraction=0.9733 ;;
+      1) profile_fraction=0.97 ;;
       2) profile_fraction=0.94 ;;
       *) profile_fraction=0.97 ;;
     esac
