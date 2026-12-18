@@ -16,6 +16,7 @@ from sglang.kernels.triton_pdl import pdl_at_exit
 from sglang.srt.layers.hc_mix2_triton import (
     _STATS_BLOCK,
     _STATS_WARPS,
+    _apply_prologue,
     _hc_branch_stats_kernel,
     _hc_down_kernel,
     _hc_up_kernel,
@@ -45,8 +46,25 @@ _SEEN = set()
 
 
 def hc_norm_mix2_wide(
-    x, norm_w, eps, w_down, w_up, s_down, s_up, hc=4, hs=2560, geom=None, use_pdl=False
+    x,
+    norm_w,
+    eps,
+    w_down,
+    w_up,
+    s_down,
+    s_up,
+    hc=4,
+    hs=2560,
+    geom=None,
+    use_pdl=False,
+    apply_inputs=None,
 ):
+    """The three MIX2 kernels for 17..64 rows; see this module's docstring.
+
+    `apply_inputs` is the resident launcher's, `(block_output, gate_partials)`
+    from `hc_combine_gate`: K0 folds that combine's apply into its own tile and
+    the return grows to `(mixed, normed, applied)`. Omitted, nothing here moves.
+    """
     rows, k = x.shape
     if rows not in _SEEN:
         _SEEN.add(rows)
@@ -63,6 +81,9 @@ def hc_norm_mix2_wide(
     bn, bk, bg, dw, ds = g["down"]
     bj, br, uw, us = g["up"]
     assert hs % (bk * bg) == 0 and lowrank % bn == 0
+    x_for_k0, apply_resid, apply_block, apply_part, fuse_apply, prev_splits, applied = (
+        _apply_prologue(apply_inputs, x, hs)
+    )
     mixed = torch.empty((rows, hs), dtype=x.dtype, device=x.device)
     normed = torch.empty_like(x)
     t_raw = torch.empty((rp, lowrank), dtype=torch.float32, device=x.device)
@@ -72,7 +93,7 @@ def hc_norm_mix2_wide(
     # caller did not ask for PDL at all.
     at_exit = use_pdl and pdl_at_exit(x.device)
     _hc_branch_stats_kernel[(num_tasks,)](
-        x,
+        x_for_k0,
         norm_w,
         normed,
         t_raw,
@@ -81,9 +102,14 @@ def hc_norm_mix2_wide(
         k,
         hs,
         eps,
+        apply_resid,
+        apply_block,
+        apply_part,
         HC=hc,
         BLOCK_S=_STATS_BLOCK,
         ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
+        FUSE_APPLY=fuse_apply,
+        PREV_SPLITS=prev_splits,
         USE_PDL=use_pdl,
         PDL_AT_EXIT=at_exit,
         launch_pdl=use_pdl,
@@ -128,4 +154,6 @@ def hc_norm_mix2_wide(
         launch_pdl=use_pdl,
         num_warps=uw,
     )
+    if apply_inputs is not None:
+        return mixed, normed, applied
     return mixed, normed

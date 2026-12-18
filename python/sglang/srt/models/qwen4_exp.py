@@ -1608,6 +1608,15 @@ class Qwen4ExpPLELayer(nn.Module):
 
 _ONLINE_ROWWISE_FP8_LOGGED_SIGNATURES = set()
 
+# Target-verify row counts the private fixed-W4 trial qualified (C1 through C7),
+# at which the intra-layer attention combine may fold its apply into the MLP
+# mix's K0: one boundary per layer, so 48 calls of a target-verify step. 4..16 is
+# the resident MIX2 launch; 20, 24 and 28 need lever E' on top, which
+# `hc_norm_mix2_supported` already refuses without it. Any other count, and every
+# forward the flag does not name (draft, prefill, idle, deterministic, TP > 1),
+# keeps the separate combine and mix calls it had before.
+_HC_APPLY_FUSED_ROWS = frozenset({4, 8, 12, 16, 20, 24, 28})
+
 
 class Qwen4ExpLayerExtensionMixin:
     def _init_qwen4_exp_layer_extensions(
@@ -1950,6 +1959,31 @@ class Qwen4ExpLayerExtensionMixin:
     ):
         if not forward_batch.forward_mode.is_idle():
             hidden_states = attn_tp_all_reduce(hidden_states)
+        # One launch instead of two at this boundary, for the private fixed-W4
+        # target this launch qualified and nothing else: the attention combine's
+        # apply becomes the MLP mix's K0 prologue (see
+        # `GatedResidual.combine_then_mix`). While a fragment is being traced
+        # neither the forward flag nor the parallel topology is read at all, so
+        # the compiled piece keeps the two adjacent calls rather than the value a
+        # knob happened to have mid-trace. Otherwise: the same flag the packed
+        # SM12x MoE selection matches against the launch shape, at the rows this
+        # call really carries, on one tensor-parallel rank -- the wide rows still
+        # need lever E', which `hc_norm_mix2_supported` itself refuses without,
+        # and that gate also excludes the deterministic run. It does open TP2 at
+        # 17..64 rows, and the flag's producer does not gate tensor parallelism
+        # either, so the rank count is checked here rather than assumed.
+        if not torch.compiler.is_compiling():
+            rows = get_forward().penny_m16_both
+            if (
+                rows in _HC_APPLY_FUSED_ROWS
+                and rows == hidden_states.shape[0]
+                and get_parallel().tp_size == 1
+            ):
+                fused = self.attn_hyper_connection.combine_then_mix(
+                    hidden_states, residual, self.mlp_hyper_connection
+                )
+                if fused is not None:
+                    return fused
         hidden_states = self.attn_hyper_connection.combine(hidden_states, residual)
         hidden_states, residual = self.mlp_hyper_connection.mix(hidden_states)
         return hidden_states, residual
