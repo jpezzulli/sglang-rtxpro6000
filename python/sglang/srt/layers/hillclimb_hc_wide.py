@@ -133,6 +133,9 @@ def hc_norm_mix2_wide(
         launch_pdl=use_pdl,
         num_warps=dw,
     )
+    # Same as the resident launcher: 8 warps beat 4 for K2 only on the
+    # fused-apply 32-row call (RTX PRO 6000 paired replay); geom override,
+    # the other buckets and the non-fused call keep their tuned uw.
     _hc_up_kernel[(triton.cdiv(hs, bj),)](
         normed,
         w_up,
@@ -152,7 +155,7 @@ def hc_norm_mix2_wide(
         USE_PDL=use_pdl,
         PDL_AT_EXIT=at_exit,
         launch_pdl=use_pdl,
-        num_warps=uw,
+        num_warps=8 if fuse_apply and geom is None and bucket == 32 else uw,
     )
     if apply_inputs is not None:
         return mixed, normed, applied

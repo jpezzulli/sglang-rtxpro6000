@@ -705,6 +705,8 @@ def hc_norm_mix2(
         launch_pdl=PDL,
         num_warps=_FP8_DOWN_WARPS,
     )
+    # K2 measured faster at 8 warps than 4 only when it folds the combine's
+    # apply (RTX PRO 6000 paired replay); the non-fused call keeps 4.
     _hc_up_kernel[(triton.cdiv(hs, _FP8_BLOCK_J),)](
         normed,
         w_up,
@@ -724,7 +726,7 @@ def hc_norm_mix2(
         USE_PDL=PDL,
         PDL_AT_EXIT=pdl_at_exit(device),
         launch_pdl=PDL,
-        num_warps=_FP8_UP_WARPS,
+        num_warps=8 if fuse_apply else _FP8_UP_WARPS,
     )
     if apply_inputs is not None:
         return mixed, normed, applied
