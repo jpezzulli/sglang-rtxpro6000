@@ -7,6 +7,13 @@ head on RTX PRO 6000 Blackwell. Choose a [fresh install](#fresh-install) or
 Install Penny Royal 3.2.2 from the `pennyroyal-v3.2.2` ref used below.
 [Release notes](RELEASE_NOTES_3.2.2.md) · [Release record](release-3.2.2.json)
 
+Users already building the 3.3 development source stay on their chosen ref and
+skip the release ref selection below. Export `SGLANG_BUILD_RUST_EXTS=_server`
+before the first editable `uv pip install` in either flow, so that install
+builds the Rust HTTP extension exactly once. Complete
+[Native extensions for the development checkout](#native-extensions-for-the-development-checkout)
+after the FlashInfer setup and before any restart.
+
 For a prebuilt environment, use the
 [Penny Royal container guide](docker/pennyroyal/README.md). Its GitHub
 Actions-built image includes the toolchain and NIXL POSIX plugin; models and
@@ -73,6 +80,10 @@ It compiles once per environment, needs the CUDA 13.3 compiler and Ninja, and
 uses the shared job budget below. Users of the prebuilt image run nothing: the
 image contains the module its own build compiled from these sources.
 
+On a 3.3 checkout, also complete
+[Native extensions for the development checkout](#native-extensions-for-the-development-checkout)
+after this FlashInfer setup and before starting the server.
+
 Next, complete [NIXL POSIX](#nixl-posix) if you use the disk tier and it is not
 already installed, [download your checkpoints](#reference-and-measured-checkpoints),
 then follow [RUN.md](RUN.md#configure-and-run) to save your settings and start the
@@ -85,7 +96,7 @@ that; compiler paths can also be overridden.
 Use these instructions for 3.2.1, 3.2.0 or 3.1.7. For older releases,
 [start with a fresh environment](#fresh-install).
 
-Stop the server using this checkout and save any local edits before switching. The commands assume the public remote is named `origin`. Run the common steps below, then follow the section for your installed release.
+Stop the server using this checkout and save any local edits before switching. The commands assume the public remote is named `origin`. Run the common steps below, then follow the section for your installed release. On the 3.3 development source, also complete [Native extensions for the development checkout](#native-extensions-for-the-development-checkout) after the FlashInfer step.
 
 ```bash
 cd /path/to/pennyroyal
@@ -140,6 +151,32 @@ uv pip install 'nvidia-cutlass-dsl[cu13]==4.8.0' 'nvidia-cudnn-frontend>=1.32,<1
 This upgrade retains the 3.1.7 PyTorch, SGLang kernel and NIXL packages. It aligns FlashInfer and its JIT provider, FastSafetensors, CuTe DSL and cuDNN frontend with the 3.2 runtime. The SM12x target uses CuTe kernels. The native NEXTN head uses the SM120f provider and the package-local CUTLASS module. The optional `flashinfer-cubin` wheel is absent from the tested stack.
 
 Run `scripts/pennyroyal/flashinfer/install.py --check` with the environment’s Python after packaging to verify the installed family and local module.
+
+### Native extensions for the development checkout
+
+The 3.3 development source carries two installers for the parts a plain
+editable build does not cover. Run them on a fresh install and on an update
+alike, after the FlashInfer setup and before any restart, on the checkout
+only. The editable install already built the Rust HTTP module when
+`SGLANG_BUILD_RUST_EXTS=_server` was exported before it, and these scripts
+build the Rust tree core and the packaged W4 sampler that the single-GPU
+FR-Spec launch defaults to. A tagged 3.2.2 build runs neither.
+
+```bash
+# mem_cache.so, then compact_air.so and compact_chain.so.
+.venv/bin/python scripts/pennyroyal/rust_tree/install.py
+.venv/bin/python scripts/pennyroyal/w4_sampler/install.py
+
+# Both installers check the same way.
+.venv/bin/python scripts/pennyroyal/rust_tree/install.py --check
+.venv/bin/python scripts/pennyroyal/w4_sampler/install.py --check
+```
+
+The 3.3 line keeps the pinned FlashInfer `0.7.5.post1` family above. Its
+native measurements were taken on CUDA 13.4 and no numerical parity with
+CUDA 13.3 is claimed.
+
+Continue with [Restart Penny](#restart-penny).
 
 ### Restart Penny
 
