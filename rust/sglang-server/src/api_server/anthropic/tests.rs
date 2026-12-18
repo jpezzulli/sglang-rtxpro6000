@@ -16,6 +16,7 @@
 //! usage a turn reports (its prompt, its cached split, where each is stated), and
 //! the Anthropic error envelope.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -941,6 +942,286 @@ async fn count_tokens_counts_the_prompt_a_turn_would_submit() {
     );
 }
 
+// --- count_tokens offload: the encode runs on the blocking pool, bounded ------
+
+/// Long enough that a correct, token-driven test never waits on it, yet a
+/// stranded encode (a regression: the encode ran on the async worker, or was
+/// never released) unwinds on its own instead of hanging the suite.
+const SETTLE: Duration = Duration::from_secs(8);
+
+/// How long a test waits for an encode entry it expects NOT to arrive. A held
+/// slot (the bound, or an in-flight orphan encode) keeps the entry from ever
+/// appearing, so the wait simply expires; an over-admitted or leaked slot lets
+/// the entry appear within milliseconds. This bounds a negative check so it
+/// cannot hang — it is not a performance threshold.
+const HELD: Duration = Duration::from_millis(750);
+
+/// A tokenizer that blocks inside `encode` — the way a real one does, on
+/// whatever thread `count` handed the work to — until a release token arrives,
+/// and records how many encodes were inside at once. It lets a test hold a real
+/// `/v1/messages/count_tokens` open, watch unrelated async work proceed while it
+/// is open, and observe the concurrency the route actually permits. Every wait is
+/// bounded so a regression fails an assertion rather than hanging the suite.
+struct Gated {
+    entered: tokio::sync::mpsc::UnboundedSender<usize>,
+    hold: Mutex<std::sync::mpsc::Receiver<()>>,
+    inflight: AtomicUsize,
+    peak: AtomicUsize,
+    encoded: Mutex<Vec<String>>,
+}
+
+impl Gated {
+    /// `(handle, entered, release)`. `entered` reports the in-flight count at
+    /// each encode entry (so a test can synchronise before it acts); `release`
+    /// unblocks one held encode per token.
+    fn new() -> (
+        Arc<Self>,
+        tokio::sync::mpsc::UnboundedReceiver<usize>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gated = Arc::new(Gated {
+            entered: entered_tx,
+            hold: Mutex::new(release_rx),
+            inflight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            encoded: Mutex::new(Vec::new()),
+        });
+        (gated, entered_rx, release_tx)
+    }
+
+    fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+
+    fn encoded(&self) -> Vec<String> {
+        self.encoded.lock().unwrap().clone()
+    }
+}
+
+impl TextTokenizer for Gated {
+    fn encode(&self, text: &str) -> Result<TokenIds, Error> {
+        let inside = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(inside, Ordering::SeqCst);
+        let _ = self.entered.send(inside);
+        // Block exactly as the real encode does — synchronously, on whatever
+        // thread `count` handed the work to — until released. The timeout only
+        // bounds the failure case, never the passing path.
+        let released = self
+            .hold
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(4))
+            .is_ok();
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        if !released {
+            return Err(Error::Tokenize("encode was never released".into()));
+        }
+        self.encoded.lock().unwrap().push(text.to_owned());
+        Ok(std::iter::once(BOS)
+            .chain(
+                text.chars()
+                    .map(|character| i32::try_from(character as u32).unwrap_or(0) + 1),
+            )
+            .collect())
+    }
+
+    fn auto_specials(&self) -> Vec<i32> {
+        vec![BOS]
+    }
+}
+
+/// `POST /v1/messages/count_tokens` in flight, so a test can watch and drive the
+/// tokenizer while the handler is still awaiting its (offloaded) encode.
+fn spawn_count(app: Router<()>, body: Value) -> JoinHandle<Response> {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/messages/count_tokens")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    tokio::spawn(async move { app.oneshot(request).await.unwrap() })
+}
+
+/// Await an in-flight count to completion and return the JSON body it wrote.
+async fn count_response(handle: JoinHandle<Response>) -> Value {
+    let response = tokio::time::timeout(SETTLE, handle)
+        .await
+        .expect("a count hung")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    body_json(response).await
+}
+
+/// Wait for the next encode entry, asserting none arrives while `reason` holds
+/// (a held slot or a bounded bound). A breach shows up well inside `HELD`.
+async fn no_encode_enters(entered: &mut tokio::sync::mpsc::UnboundedReceiver<usize>, reason: &str) {
+    assert!(
+        tokio::time::timeout(HELD, entered.recv()).await.is_err(),
+        "{reason}"
+    );
+}
+
+/// The offload the fix is for: a single-threaded runtime has one worker, so if
+/// the encode ran there it would be stuck for the encode's whole life and
+/// nothing else could move. Because it runs on the blocking pool instead, the
+/// worker stays free to drive other work while a count is open, and the count
+/// still returns the exact number for the rendered prompt.
+#[tokio::test]
+async fn unrelated_async_work_progresses_while_a_count_blocks() {
+    let (senders, _mock) = mock_scheduler();
+    let (gated, mut entered, release) = Gated::new();
+    let app = app(
+        senders,
+        Some(gated.clone() as Arc<dyn TextTokenizer>),
+        None,
+        None,
+    );
+    let counted = spawn_count(app, turn(&[]));
+
+    // Drive the handler to its blocking encode, then hand the worker back.
+    tokio::time::timeout(SETTLE, entered.recv())
+        .await
+        .expect("the count reached the tokenizer")
+        .expect("the tokenizer is alive");
+
+    // Do real async work on the same worker while that encode is still open.
+    let tick = async {
+        let mut ticks = 0u32;
+        for _ in 0..64 {
+            ticks += 1;
+            tokio::task::yield_now().await;
+        }
+        ticks
+    };
+    let ticks = tokio::time::timeout(SETTLE, tick)
+        .await
+        .expect("the async worker stalled behind a synchronous count");
+    assert!(
+        ticks > 0,
+        "no async progress was made while the count was blocked"
+    );
+
+    // Only now release: the encode was still open, and completes with the exact
+    // count of the prompt the render produced (one id per char, BOS stripped).
+    release.send(()).unwrap();
+    let value = count_response(counted).await;
+    let encoded = gated.encoded();
+    assert_eq!(encoded.len(), 1, "the encode ran exactly once");
+    assert_eq!(
+        value["input_tokens"],
+        u64::try_from(encoded[0].chars().count()).unwrap(),
+        "{value}"
+    );
+}
+
+/// A flood of large prompts must never occupy more encodes than the shared
+/// bound. Fire three counts — one over the bound of two — and hold them open:
+/// exactly two get inside, and a third does not enter until a slot is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_counts_share_a_bound_of_two_encodes() {
+    let (senders, _mock) = mock_scheduler();
+    let (gated, mut entered, release) = Gated::new();
+    let app = app(
+        senders,
+        Some(gated.clone() as Arc<dyn TextTokenizer>),
+        None,
+        None,
+    );
+    let body = turn(&[]);
+    let counts: Vec<_> = (0..3)
+        .map(|_| spawn_count(app.clone(), body.clone()))
+        .collect();
+
+    // Two encodes enter and hold a slot each; a third cannot, because nothing
+    // has been released and the bound is two — not scheduling.
+    for _ in 0..2 {
+        let inside = tokio::time::timeout(SETTLE, entered.recv())
+            .await
+            .expect("an encode entered")
+            .expect("the tokenizer is alive");
+        assert!(inside <= 2, "never more than the bound inside: {inside}");
+    }
+    assert_eq!(gated.peak(), 2, "both slots are in use");
+    no_encode_enters(
+        &mut entered,
+        "a third encode entered before a slot freed: the bound is wider than two",
+    )
+    .await;
+
+    // Release the two; the queued count gets its turn, so all three complete.
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(SETTLE, entered.recv())
+        .await
+        .expect("the queued count entered once a slot freed");
+    release.send(()).unwrap();
+
+    let expected = u64::try_from(gated.encoded()[0].chars().count()).unwrap();
+    assert_eq!(gated.peak(), 2, "the bound is the peak, never more");
+    for handle in counts {
+        let value = count_response(handle).await;
+        assert_eq!(value["input_tokens"], expected, "{value}");
+    }
+}
+
+/// Dropping a count's client must not free its slot before its encode is done:
+/// the encode owns the permit once it starts, so an aborted handler keeps the
+/// slot occupied until the work it handed to the blocking pool actually finishes.
+/// A third count may only enter after that, never the instant the handler dies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_cancelled_count_holds_its_slot_until_the_encode_finishes() {
+    let (senders, _mock) = mock_scheduler();
+    let (gated, mut entered, release) = Gated::new();
+    let app = app(
+        senders,
+        Some(gated.clone() as Arc<dyn TextTokenizer>),
+        None,
+        None,
+    );
+    let body = turn(&[]);
+
+    // Two counts fill the bound and park inside the tokenizer; a third queues.
+    let cancelled = spawn_count(app.clone(), body.clone());
+    let survivor = spawn_count(app.clone(), body.clone());
+    for _ in 0..2 {
+        tokio::time::timeout(SETTLE, entered.recv())
+            .await
+            .expect("the two counts entered")
+            .expect("the tokenizer is alive");
+    }
+    assert_eq!(gated.peak(), 2, "the bound is full");
+    let queued = spawn_count(app.clone(), body.clone());
+
+    // Drop the first client. Its encode already owns the permit and is still
+    // running, so the queued count must not slip in.
+    cancelled.abort();
+    no_encode_enters(
+        &mut entered,
+        "cancelling a count freed its slot before its encode finished",
+    )
+    .await;
+
+    // Release the survivor and the orphan; only then may the queued count in.
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(SETTLE, entered.recv())
+        .await
+        .expect("the queued count entered once the orphan encode finished");
+    assert_eq!(gated.peak(), 2, "the bound held across the cancellation");
+    release.send(()).unwrap();
+
+    let survivor = count_response(survivor).await;
+    let late = count_response(queued).await;
+    assert!(
+        matches!(tokio::time::timeout(SETTLE, cancelled).await, Ok(Err(_))),
+        "the aborted handler reports as cancelled"
+    );
+    let expected = u64::try_from(gated.encoded()[0].chars().count()).unwrap();
+    assert_eq!(survivor["input_tokens"], expected, "{survivor}");
+    assert_eq!(late["input_tokens"], expected, "{late}");
+}
 /// The `thinking` switch reaches the shared render, and the count tracks it: both
 /// modes count as many tokens as the prompt the turn submits, and the two
 /// prompts are not the same prompt.
