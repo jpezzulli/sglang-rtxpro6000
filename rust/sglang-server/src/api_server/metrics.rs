@@ -203,6 +203,12 @@ pub(crate) struct Accountant {
     /// the launch mode (`unified` for every server that is not a PD node).
     model_name: String,
     engine_type: &'static str,
+    /// The launch mode itself, kept alongside the label it derives: Python's
+    /// manager records TTFT on every mode EXCEPT prefill (the prefill node
+    /// handoff is not a client-visible first token —
+    /// `tokenizer_manager.py:collect_metrics`), and `record` needs the mode,
+    /// not its label, to apply the same exclusion.
+    disagg_mode: DisaggregationMode,
     state: Mutex<Accum>,
 }
 
@@ -313,7 +319,10 @@ impl Tracker {
     /// final frame rather than to the client having read it, TTFT to the first
     /// token-bearing one, and both from `start` (see
     /// [`Request::start`](crate::message::request::Request::start) for what the
-    /// clock does not cover here).
+    /// clock does not cover here). TTFT is booked on every launch mode except
+    /// prefill, exactly as Python's `collect_metrics` gates it on
+    /// `disaggregation_mode != PREFILL`; the counters, E2E and ITL book on
+    /// every mode.
     pub(crate) fn record(self, acc: &Accountant, at: Instant) {
         let e2e = at.saturating_duration_since(self.start).as_secs_f64();
         let stream = usize::from(self.streaming);
@@ -323,7 +332,9 @@ impl Tracker {
         a.prompt_tokens[stream] += self.prompt_tokens;
         a.generation_tokens[stream] += self.output_tokens;
         a.cached_tokens += self.cached_tokens;
-        if let Some(ttft) = self.ttft {
+        if let Some(ttft) = self.ttft
+            && acc.disagg_mode != DisaggregationMode::Prefill
+        {
             a.ttft[stream].observe(ttft);
         }
         a.e2e[stream].observe(e2e);
@@ -449,6 +460,7 @@ impl Accountant {
                 DisaggregationMode::Prefill => "prefill",
                 DisaggregationMode::Decode => "decode",
             },
+            disagg_mode: args.disaggregation_mode,
             state: Mutex::new(Accum::new()),
         }
     }
@@ -957,8 +969,14 @@ mod tests {
     /// An accountant for a server serving `model` — the one label every series here
     /// carries besides `engine_type`.
     fn accountant_for(model: &str) -> Accountant {
+        accountant_in(model, DisaggregationMode::Null)
+    }
+
+    /// The same, for a server launched in a given PD role.
+    fn accountant_in(model: &str, mode: DisaggregationMode) -> Accountant {
         Accountant::new(&ServerArgs {
             served_model_name: model.into(),
+            disaggregation_mode: mode,
             ..Default::default()
         })
     }
@@ -1185,6 +1203,67 @@ mod tests {
                     .contains(&format!("engine_type=\"{want}\"")),
                 "engine_type must say {want}"
             );
+        }
+    }
+
+    /// Python's `collect_metrics` records TTFT on every mode EXCEPT prefill —
+    /// a prefill node's first token is the KV handoff, not a client-visible
+    /// first token. The counters, E2E and ITL must book identically on every
+    /// mode; only the TTFT fold may differ.
+    #[test]
+    fn prefill_never_books_ttft_like_the_python_manager() {
+        // The same request on a prefill node and on a unified / decode server:
+        // one streamed token at +0.5s, two more at +1.5s.
+        let request = |mode: DisaggregationMode| {
+            let acc = accountant_in("m", mode);
+            book(&acc, true, 10, 4, &[(1, 0.5), (2, 1.5)]);
+            lines_of(&acc)
+        };
+        let value_of = |lines: &[String], prefix: &str| -> String {
+            lines
+                .iter()
+                .find(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no {prefix} line in {lines:#?}"))
+                .rsplit(' ')
+                .next()
+                .expect("a sample line")
+                .to_string()
+        };
+        let ttft_count = r##"sglang:time_to_first_token_seconds_count{engine_type="prefill",is_streaming="true",model_name="m"} "##;
+        assert!(
+            request(DisaggregationMode::Prefill)
+                .iter()
+                .any(|l| l.starts_with(ttft_count) && l.ends_with("0.0")),
+            "the prefill node booked a first token it never delivered"
+        );
+
+        let prefill = request(DisaggregationMode::Prefill);
+        for (mode, engine_label) in [
+            (DisaggregationMode::Null, "unified"),
+            (DisaggregationMode::Decode, "decode"),
+        ] {
+            let engine = request(mode);
+            assert!(
+                engine.iter().any(|l| l
+                    == &format!(r##"sglang:time_to_first_token_seconds_count{{engine_type="{engine_label}",is_streaming="true",model_name="m"}} 1.0"##)),
+                "{mode:?} must still book TTFT: {engine:#?}"
+            );
+            // Everything but the TTFT fold is the same bookkeeping on every
+            // mode: the same values, down to the label-swapped engine type.
+            for prefix in [
+                r##"sglang:num_requests_total{engine_type="prefill",is_streaming="true",model_name="m"} "##,
+                r##"sglang:prompt_tokens_total{engine_type="prefill",is_streaming="true",model_name="m"} "##,
+                r##"sglang:generation_tokens_total{engine_type="prefill",is_streaming="true",model_name="m"} "##,
+                r##"sglang:cached_tokens_total{cache_source="total",engine_type="prefill",model_name="m"} "##,
+                r##"sglang:e2e_request_latency_seconds_count{engine_type="prefill",is_streaming="true",model_name="m"} "##,
+                r##"sglang:inter_token_latency_seconds_count{engine_type="prefill",model_name="m"} "##,
+            ] {
+                assert_eq!(
+                    value_of(&prefill, prefix),
+                    value_of(&engine, &prefix.replace("prefill", engine_label),),
+                    "{prefix:?} differs between modes"
+                );
+            }
         }
     }
 
