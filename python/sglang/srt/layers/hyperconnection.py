@@ -5,7 +5,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.srt.layers.hc_mix2_triton import hc_norm_mix2, hc_norm_mix2_supported
+from sglang.srt.layers.hc_mix2_triton import (
+    _effective_deterministic_inference,
+    hc_apply_norm_mix2_supported,
+    hc_norm_mix2,
+    hc_norm_mix2_supported,
+)
 from sglang.srt.layers.hc_mix_triton import fused_hc_mix, fused_hc_mix_supported
 
 
@@ -394,6 +399,90 @@ class GatedResidual(HyperConnectionBase):
             self.hidden_size,
         ).to(self.params_dtype)
         return updated_residuals
+
+    def combine_then_mix(
+        self, block_output: torch.Tensor, residuals, next_hc: "GatedResidual"
+    ) -> Optional[tuple]:
+        """This boundary's combine apply, absorbed into `next_hc`'s mix K0.
+
+        The donor's layer-boundary fold (`combine_then_mix`,
+        aiueo52/sglang-rtxpro6000@5105985116eb00dea8e6138aabeb5363387cb9de)
+        reached without its early gate: the split gate runs here, where the
+        combine ran, and the very next launch on this stream consumes its
+        partials, so the apply kernel and the residual's round trip through
+        memory go away while the gate's values, the launch order and the PDL
+        pair stay what they were. Returns what `mix` returns -- ``(mixed,
+        (applied, normed))``, the same residual pair the two separate calls
+        hand on -- or None, having launched nothing, for this boundary to keep
+        its `combine` + `mix` pair.
+        """
+        hyper_input, hyper_input_normed = residuals
+        inject_weight = self.block_inject_weight.weight.data
+        w_down = next_hc.input_mix_weight_down.weight
+        w_up = next_hc.input_mix_weight_up.weight
+        dtype = hyper_input.dtype
+        operands = (hyper_input, hyper_input_normed, block_output, inject_weight)
+        if not (
+            # The split gate is the split pair's own first launch, so it is
+            # offered exactly where the split pair is: `_split_combine_ok` is the
+            # switch the operator set (`SGLANG_HC_COMBINE_SPLIT=0` keeps the
+            # boundary as two calls) plus the geometry both halves need. The
+            # eight-CTA-per-warp split replays the 256-thread reference's own
+            # accumulation order, so this gate is bit-identical to the one
+            # `combine` runs today.
+            self._split_combine_ok
+            # The mix's own gate refuses a deterministic run on the raw switch,
+            # which resolution can leave False (`--rl-on-policy-target fsdp`
+            # declares the field true without it), and K1's split-K atomic order
+            # is exactly what that promise covers. So the fold -- and only the
+            # fold, not ordinary MIX2 -- asks the resolved value here, before
+            # anything is launched. It fails closed: no published exec bag means
+            # no fold.
+            and not _effective_deterministic_inference()
+            and self.hc_count == next_hc.hc_count
+            and self.hidden_size == next_hc.hidden_size
+            and hyper_input.is_cuda
+            and hyper_input.dim() == 2
+            and dtype in (torch.bfloat16, torch.float16)
+            and all(t.dtype == dtype for t in operands)
+            and block_output.dtype == next_hc.params_dtype
+            and hyper_input_normed.shape == hyper_input.shape
+            and block_output.shape == (hyper_input.shape[0], self.hidden_size)
+            and all(t.device == hyper_input.device for t in operands)
+            and all(t.is_contiguous() for t in operands)
+            and hc_apply_norm_mix2_supported(next_hc.hidden_size)
+            # Tensor parallelism, exact SM120, the swept shapes and the resident
+            # FP8 pair are the mix's own gate's business; its determinism refusal
+            # reads the raw switch, which is why the fold asks the resolved one.
+            and hc_norm_mix2_supported(
+                hyper_input,
+                next_hc.hc_norm.weight,
+                w_down,
+                w_up,
+                next_hc.hc_count,
+                next_hc.hidden_size,
+            )
+        ):
+            return None
+        from sglang.kernels.ops.elementwise.hc_combine import hc_combine_gate
+
+        gate_partials = hc_combine_gate(
+            hyper_input_normed,
+            inject_weight,
+            self.hc_count,
+            self.hidden_size,
+        )
+        mixed, normed, applied = hc_norm_mix2(
+            hyper_input,
+            next_hc.hc_norm.weight,
+            next_hc.hc_norm.variance_epsilon,
+            w_down,
+            w_up,
+            next_hc.hc_count,
+            next_hc.hidden_size,
+            apply_inputs=(block_output, gate_partials),
+        )
+        return mixed.to(next_hc.params_dtype), (applied, normed)
 
 
 HYPERCONNECTION_CLASS_DICT = {
