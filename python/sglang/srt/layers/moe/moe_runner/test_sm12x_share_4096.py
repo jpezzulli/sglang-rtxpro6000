@@ -1,33 +1,52 @@
-"""Offline checks for the private 4096 packed-target intermediate pool.
+"""Offline checks for the private packed-target intermediate pool.
 
 Runs on a CPU build of torch with no FlashInfer: the runner wrapper is loaded
 from this file's own directory with stubs for the imports this path does not use,
 and the donor's ``SM12xNvfp4Runner`` is stood up by :class:`FakeRunner`, which
-caches scratch the way ``_native_workspace`` does (one tuple per ``(bucket,
-hidden, m64)`` key for the life of the layer, a fresh metadata object with
-``torch.empty`` ``q`` and zero-initialised ``sf`` on a miss, an M64 FC1 tile only
-for the packed default at the qualified shape, and a refusal to allocate during
-capture).  The two ``torch.cuda`` reads the pool makes -- the stream identity and
+caches scratch the way the installed ``_native_workspace`` does (one tuple per
+``(physical rows, hidden, packed and _packed_fc1_m64(x))`` key for the life of
+the layer -- so at every smaller bucket the packed and the raw dispatch share one
+slot -- a fresh metadata object with ``torch.empty`` ``q`` and zero-init ``sf``
+on a miss, an M64 FC1 tile only for the packed default at 4096 and M32 elsewhere,
+and the warm-first refusal to allocate during capture).  The pool caches its
+tuples in that same dict under ``(rows, hidden, "penny_packed_pool", stream)``:
+every admitted stream gets its own entry and its own fresh route metadata, the
+raw slot is only ever borrowed (popped for the donor call and restored in
+``finally``), and a cold capture of an eligible bucket refuses before anything
+allocates.  The ``torch.cuda`` reads the pool makes -- the stream identity and
 the capture flag -- are stood up by :class:`Cuda`.
 
-What has to hold: 48 fixture layers of the qualified geometry come to one pair of
-bytes; the route metadata stays layer-private and the pool holds nothing but that
-pair, so the output each call gets is still the buffer the donor allocated for it;
-a shape change does not disturb any of that; capture reuses the pointers its
-warmup bound; and every control -- another bucket, the uncompressed dispatch, a
-layer of another geometry, a second model (the draft worker), the switch off --
-still owns its own scratch.
+What has to hold: 48 fixture layers of the qualified geometry come to one
+full-size pair of bytes; the smaller modular packed buckets (1792, 2048, 2560,
+3072, 3584) launch on leading-row views of that same pair -- storage, not view
+identity -- in any order and mixed across layers, the backing sized full on the
+first eligible call even when that call is small, and packed-only traffic
+retains no active donor pair per layer.  A stream's warmup never retires
+another's entry: after a capture on one stream, warming another keeps the
+captured tuple and its metadata alive (weakref), and the same-stream recapture
+still works at both sizes.  Raw keeps the donor's slot in both directions --
+stable pointers, no re-zeroing, captured references kept across packed round
+trips -- and raw-first leaves three distinct metadata objects for raw, stream
+11 and stream 22, which a cold capture cannot steal.  Route metadata stays
+layer- and stream-private, smaller pooled entries evict with the bucket ladder
+and rebuild without a second backing, the 4096 pooled entries of every admitted
+stream are pinned, over-cap streams keep their own donor scratch, and every
+control -- an unpooled bucket, the uncompressed dispatch, a layer of another
+geometry, a second model (the draft worker), the switch off -- still owns its
+own scratch.
 
 Run with ``python test_sm12x_share_4096.py``, or pytest.
 """
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import math
 import os
 import sys
 import types
+import weakref
 from unittest import mock
 
 import torch
@@ -39,29 +58,56 @@ MODEL_FILE = os.path.normpath(
 
 # --- the exact bytes this is about -------------------------------------------
 HIDDEN, INTER, EXPERTS, TOP_K = 2560, 640, 512, 10
-ROWS = 4096
-ROWS_WITH_ROUTING = ROWS * TOP_K  # padded routed rows in one 4096 bucket
-#: flashinfer .../moe_fp4_fc1_act_q1.py::out_sf_shape, i.e.
-#: ``compute_padded_offset(rows * top_k, experts, 128)`` rounded rows and one
-#: E4M3 byte per 16-column group rounded up to the donor's 4-column scale tile:
-#: ``(40960 + 512 * 127) // 128 * 128`` rows by ``ceil(40 / 4) * 4`` columns.
-SF_SHAPE = (
-    (ROWS_WITH_ROUTING + EXPERTS * (128 - 1)) // 128 * 128,
-    math.ceil(math.ceil(INTER / 16) / 4) * 4,
-)
-Q_BYTES = ROWS_WITH_ROUTING * (INTER // 2)
-SF_BYTES = SF_SHAPE[0] * SF_SHAPE[1]
+FULL_ROWS = 4096
+SMALL_ROWS = (1792, 2048, 2560, 3072, 3584)
+BUCKETS = SMALL_ROWS + (FULL_ROWS,)
+FULL_ROUTED = FULL_ROWS * TOP_K  # padded routed rows in one full bucket
+
+
+def q_shape(rows):
+    """The donor's Q1 output for a physical bucket: FP4-packed routed rows."""
+    return (rows * TOP_K, INTER // 2)
+
+
+def sf_shape(rows):
+    """The donor's block-scale buffer: ``compute_padded_offset``-rounded rows by
+    one E4M3 byte per 16-column group rounded up to the 4-column scale tile."""
+    return (
+        (rows * TOP_K + EXPERTS * (128 - 1)) // 128 * 128,
+        math.ceil(math.ceil(INTER / 16) / 4) * 4,
+    )
+
+
+def pooled_key(rows, stream=11):
+    return (rows, HIDDEN, "penny_packed_pool", stream)
+
+
+def donor_key(rows, m64):
+    return (rows, HIDDEN, m64)
+
+
+SF_COLS = sf_shape(FULL_ROWS)[1]
+Q_BYTES = FULL_ROUTED * (INTER // 2)
+SF_BYTES = sf_shape(FULL_ROWS)[0] * SF_COLS
 PAIR_BYTES = Q_BYTES + SF_BYTES
-ROUTE_META_BYTES = ROWS_WITH_ROUTING * 4 * 4  # 4 int32/fp32 maps of the routed rows
+ROUTE_META_BYTES = FULL_ROUTED * 4 * 4  # 4 int32/fp32 maps of the routed rows
 LAYERS = 48
 
-# (q, sf, pair) bytes of the one dispatch this pools, as the launch reports them.
-assert (Q_BYTES, SF_BYTES, PAIR_BYTES, SF_SHAPE) == (
+# (q, sf, pair) bytes of the pooled dispatch at the full bucket, as the launch
+# reports them, and the padded scale rows of the first smaller bucket tried.
+assert (Q_BYTES, SF_BYTES, PAIR_BYTES, sf_shape(FULL_ROWS)) == (
     13107200,
     4239360,
     17346560,
     (105984, 40),
-), (Q_BYTES, SF_BYTES, PAIR_BYTES, SF_SHAPE)
+), (Q_BYTES, SF_BYTES, PAIR_BYTES, sf_shape(FULL_ROWS))
+assert sf_shape(3584) == (100864, 40) and q_shape(3584) == (35840, 320)
+assert all(sf_shape(r)[0] < 105984 for r in SMALL_ROWS)
+
+
+def shares(a, b):
+    """Whether two tensors are bytes of one allocation (storage, not identity)."""
+    return a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
 
 
 class Cuda:
@@ -78,9 +124,7 @@ class Cuda:
     def __enter__(self):
         here = self
         self._patches = [
-            mock.patch.object(
-                torch.cuda, "current_stream", lambda device=None: here
-            ),
+            mock.patch.object(torch.cuda, "current_stream", lambda device=None: here),
             mock.patch.object(
                 torch.cuda,
                 "is_current_stream_capturing",
@@ -194,6 +238,7 @@ def _load_wrapper():
 
 
 MOD, CONFIG_CLS = _load_wrapper()
+assert MOD.SHARE_4096_POOLED == "penny_packed_pool"
 
 
 class FakeRouteMeta:
@@ -209,7 +254,15 @@ class FakeRouteMeta:
 
 
 class FakeRunner:
-    """The donor's ``_native_workspace`` caching rule, with no kernel behind it."""
+    """The installed ``_native_workspace`` caching rule, with no kernel behind it.
+
+    Key ``(rows, hidden, packed and _packed_fc1_m64(x))``, q ``(rows*top_k,
+    inter//2)``, zero-init sf at the padded shape, M64 only for the packed
+    default at 4096 and M32 otherwise -- so at every smaller bucket the packed
+    and the raw dispatch read and write this one dict entry, exactly as under
+    the real package.  The wrapper adds its stream-keyed pooled entries to this
+    same dict; nothing here knows that key.
+    """
 
     def __init__(self, tag):
         self._workspaces: dict = {}
@@ -217,13 +270,7 @@ class FakeRunner:
         self.tag = tag
 
     def _packed_fc1_m64(self, x):
-        return tuple(x.shape) + (INTER, EXPERTS, TOP_K) == (
-            ROWS,
-            HIDDEN,
-            INTER,
-            EXPERTS,
-            TOP_K,
-        )
+        return tuple(x.shape) == (FULL_ROWS, HIDDEN)
 
     def _native_workspace(self, x, ids, packed=False):
         m64 = bool(packed and self._packed_fc1_m64(x))
@@ -233,10 +280,18 @@ class FakeRunner:
             return scratch
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(f"native workspace for {key} must be warmed first")
-        q = torch.empty(ids.numel(), INTER // 2, dtype=torch.uint8)
-        sf = torch.zeros(SF_SHAPE, dtype=torch.uint8)
+        rows = key[0]
+        q = torch.empty(*q_shape(rows), dtype=torch.uint8)
+        sf = torch.zeros(*sf_shape(rows), dtype=torch.uint8)
         fc1_tile = (64 if m64 else 32, 128, 128)
-        scratch = (FakeRouteMeta(self.tag, key[0]), q, sf, fc1_tile, (128, 128, 128), None)
+        scratch = (
+            FakeRouteMeta(self.tag, rows),
+            q,
+            sf,
+            fc1_tile,
+            (128, 128, 128),
+            None,
+        )
         self._native_workspaces[key] = scratch
         return scratch
 
@@ -289,16 +344,39 @@ def _bound_experts(pool, layers=LAYERS):
     return experts
 
 
+def _pooled_model():
+    """A stamped model of ``LAYERS`` qualified layers and its bound experts."""
+    model = _model()
+    os.environ[MOD.SHARE_4096_ENV] = "1"
+    assert MOD.stamp_shared_4096_scratch(model) == LAYERS
+    pool = model._penny_moe_4096_scratch
+    experts = _bound_experts(pool)
+    assert pool.bound == LAYERS
+    return model, pool, experts
+
+
+def _pool_holds(pool, t):
+    return any(shares(t, block) for pair in pool._pairs.values() for block in pair)
+
+
+def _assert_pooled_view(scratch, bucket, backing):
+    """One launch's pair is the leading ``bucket`` rows of the pool's one backing."""
+    q, sf = scratch[1], scratch[2]
+    assert tuple(q.shape) == q_shape(bucket) and tuple(sf.shape) == sf_shape(bucket)
+    assert q.dtype is torch.uint8 and sf.dtype is torch.uint8
+    assert q.is_contiguous() and sf.is_contiguous()
+    # A leading-row view keeps the full pair's pointers, so a graph recording
+    # this launch replays onto the same bytes no matter which bucket came first.
+    assert q.data_ptr() == backing[0].data_ptr()
+    assert sf.data_ptr() == backing[1].data_ptr()
+    assert shares(q, backing[0]) and shares(sf, backing[1])
+
+
 def test_sharing_across_48_layers():
     with Cuda() as cuda:
-        model = _model()
-        os.environ[MOD.SHARE_4096_ENV] = "1"
-        assert MOD.stamp_shared_4096_scratch(model) == LAYERS
-        pool = model._penny_moe_4096_scratch
-        experts = _bound_experts(pool)
-        assert pool.bound == LAYERS
+        _, pool, experts = _pooled_model()
 
-        scratches = [_launch(expert, ROWS) for expert in experts]
+        scratches = [_launch(expert, FULL_ROWS) for expert in experts]
         assert {id(scratch[1]) for scratch in scratches} == {id(scratches[0][1])}
         assert {id(scratch[2]) for scratch in scratches} == {id(scratches[0][2])}
 
@@ -306,24 +384,28 @@ def test_sharing_across_48_layers():
         # metadata, so a layer cannot hand another its state.
         assert list(pool._pairs) == [cuda.stream] and len(pool._pairs[cuda.stream]) == 2
         q, sf = pool._pairs[cuda.stream]
-        assert q.dtype is torch.uint8 and tuple(q.shape) == (ROWS_WITH_ROUTING, INTER // 2)
-        assert sf.dtype is torch.uint8 and tuple(sf.shape) == SF_SHAPE
+        assert q.dtype is torch.uint8 and tuple(q.shape) == (FULL_ROUTED, INTER // 2)
+        assert sf.dtype is torch.uint8 and tuple(sf.shape) == sf_shape(FULL_ROWS)
         assert q.is_contiguous() and sf.is_contiguous()
         assert q.numel() == Q_BYTES and sf.numel() == SF_BYTES
         # The padded scale slots are the reason the donor zeroes its own.
         assert int(sf.byte().sum()) == 0
         assert q.data_ptr() % 16 == 0 and sf.data_ptr() % 16 == 0
 
-        # Layer-private: its own route metadata for the bucket, its own tiles, and
-        # the bytes the metadata costs are still there after pooling.
+        # Layer-private: its own route metadata for the bucket, its own tiles,
+        # the pooled entry under the stream's own key, the donor's slot given
+        # straight back (packed-only traffic retains no active donor pair per
+        # layer), and the bytes the metadata costs are still there after pooling.
         metas = {id(scratch[0]) for scratch in scratches}
         assert len(metas) == LAYERS
         pooled = [t for pair in pool._pairs.values() for t in pair]
-        assert all(scratch[0] not in pooled for scratch in scratches), (
-            "nothing but q and sf is shared: the metadata and the output are not"
-        )
+        assert all(
+            scratch[0] not in pooled for scratch in scratches
+        ), "nothing but q and sf is shared: the metadata and the output are not"
         for expert, scratch in zip(experts, scratches):
-            assert expert.runner._native_workspaces[(ROWS, HIDDEN, True)] is scratch
+            native = expert.runner._native_workspaces
+            assert native[pooled_key(FULL_ROWS)] is scratch
+            assert donor_key(FULL_ROWS, True) not in native
             assert scratch[0].tag == expert.runner.tag
             assert scratch[3:] == ((64, 128, 128), (128, 128, 128), None)
             assert scratch[0].bytes.numel() == ROUTE_META_BYTES
@@ -332,93 +414,253 @@ def test_sharing_across_48_layers():
         )
 
 
-def test_shape_change_and_capture():
+def test_smaller_buckets_one_backing_any_order():
+    """3584 first, then 4096, then 3072, then mixed: one pair, views of it."""
     with Cuda() as cuda:
-        model = _model()
-        os.environ[MOD.SHARE_4096_ENV] = "1"
-        MOD.stamp_shared_4096_scratch(model)
-        experts = _bound_experts(model._penny_moe_4096_scratch)
-        pool = model._penny_moe_4096_scratch
-        shared = [_launch(expert, ROWS) for expert in experts]
-        pair_11, meta_before = shared[0][1], {
-            id(expert): scratch[0] for expert, scratch in zip(experts, shared)
-        }
+        _, pool, experts = _pooled_model()
 
-        # A narrower forward on the same layers: the bucket binding retires other
-        # buckets and leaves the pooled entry, whose rest is this layer's metadata.
+        # First eligible call is a smaller bucket's size: the backing is already
+        # sized for the full pair even though nothing bigger ran yet.
+        small = [_launch(expert, 3584) for expert in experts]
+        assert len(pool._pairs) == 1
+        backing = pool._pairs[cuda.stream]
+        assert tuple(backing[0].shape) == (FULL_ROUTED, INTER // 2)
+        assert tuple(backing[1].shape) == sf_shape(FULL_ROWS)
+        assert backing[0].numel() + backing[1].numel() == PAIR_BYTES
+        for expert, scratch in zip(experts, small):
+            _assert_pooled_view(scratch, 3584, backing)
+            native = expert.runner._native_workspaces
+            assert native[pooled_key(3584)] is scratch
+            assert not [
+                k for k in native if k[-1] is False
+            ], "the donor's transient pair went straight back, not left per layer"
+        # One pair per stream, not one pair per bucket.
+        assert sum(t.numel() for t in backing) == PAIR_BYTES
+
+        # Then the full bucket: the same dispatch kind the pool started with, on
+        # the same bytes -- and here the launch's tensors ARE the backing.
+        full = [_launch(expert, FULL_ROWS) for expert in experts]
+        for scratch in full:
+            assert scratch[1] is backing[0] and scratch[2] is backing[1]
+            assert scratch[3] == (64, 128, 128)
+
+        # Then 3072, then every bucket interleaved across layers: storage is
+        # shared even though each view is one reused Python object per stream.
+        mid = [_launch(expert, 3072) for expert in experts]
+        for scratch in mid:
+            _assert_pooled_view(scratch, 3072, backing)
+        for index, expert in enumerate(experts):
+            bucket = BUCKETS[index % len(BUCKETS)]
+            _assert_pooled_view(_launch(expert, bucket), bucket, backing)
+        assert len(pool._pairs) == 1
+        assert {scratch[1].untyped_storage().data_ptr() for scratch in mid} == {
+            backing[0].untyped_storage().data_ptr()
+        }
+        # Still zero-initialised once: no pooled launch re-zeroes anything.
+        assert int(backing[1].byte().sum()) == 0
+
+
+def test_raw_round_trip_is_the_donors():
+    with Cuda() as cuda:
+        _, pool, experts = _pooled_model()
+        pooled = _launch(experts[0], 3584)
+        backing = pool._pairs[cuda.stream]
+        native = experts[0].runner._native_workspaces
+
+        # A raw launch of the smaller bucket takes the donor's slot, not a
+        # pooled entry: its own pair, at the donor's key, cached like any donor
+        # scratch -- and a packed launch after it borrows that key and gives it
+        # back, never replacing the raw owner's pointers.
+        raw = _launch(experts[0], 3584, packed=False)
+        assert tuple(raw[1].shape) == q_shape(3584) and tuple(raw[2].shape) == sf_shape(
+            3584
+        )
+        assert not _pool_holds(pool, raw[1]) and not _pool_holds(pool, raw[2])
+        assert native[donor_key(3584, False)] is raw
+        assert _pool_holds(pool, pooled[1]), "the pooled entry stays the pool's"
+
+        # Repeats are stable: same pointer, no re-zeroing -- a sentinel byte
+        # survives every round trip with the packed dispatch.
+        raw[2][0][0] = 7
+        assert _launch(experts[0], 3584) is pooled
+        again = _launch(experts[0], 3584, packed=False)
+        assert again is raw and again[1].data_ptr() == raw[1].data_ptr()
+        assert int(raw[2][0][0]) == 7, "the raw pair is reused, not re-zeroed"
+        assert _launch(experts[0], 3584, packed=False) is raw
+
+        # A captured raw launch pins its bucket, and the bucket-bound eviction
+        # of every other bucket cannot give that reference back.
+        cuda.capturing = True
+        assert _launch(experts[0], 3584, packed=False) is raw
+        assert _launch(experts[0], 3584) is pooled  # warm packed capture too
+        cuda.capturing = False
+        _launch(experts[0], 3072)  # a narrower forward retires other buckets
+        assert native[donor_key(3584, False)] is raw, "the captured raw pair stays"
+        assert native[pooled_key(3584)] is pooled, "and so does the captured entry"
+        assert _launch(experts[0], 3584, packed=False) is raw
+
+
+def test_entries_and_metadata_are_per_stream():
+    """One stream's warmup never retires another's tuple, metadata or capture."""
+    with Cuda() as cuda:
+        pool = MOD.Shared4096Intermediate()
+        expert = _bound_experts(pool, 1)[0]
+        native = expert.runner._native_workspaces
+
+        # Raw first on 3584, then packed on two admitted streams: three
+        # distinct metadata objects -- mutable counters must not serve two
+        # streams -- and the raw slot keeps its own owner's pointers.
+        raw = _launch(expert, 3584, packed=False)
+        packed_11 = _launch(expert, 3584)
+        cuda.stream = 22
+        packed_22 = _launch(expert, 3584)
+        assert (
+            len({id(t[0]) for t in (raw, packed_11, packed_22)}) == 3
+        ), "raw, stream 11 and stream 22 each own their route metadata"
+        assert native[donor_key(3584, False)] is raw
+        assert not shares(packed_11[1], packed_22[1]), "and each stream its own bytes"
+
+        # A cold capture of an eligible pooled key cannot steal the raw slot:
+        # it refuses, allocates nothing and replaces nothing.
+        cuda.stream = 33
+        cuda.capturing = True
+        try:
+            _launch(expert, 3584)
+            raise AssertionError("cold capture must refuse")
+        except RuntimeError as error:
+            assert "warmed first" in str(error)
+        cuda.capturing = False
+        cuda.stream = 22
+        assert list(pool._pairs) == [11, 22], "the refusal allocated no backing"
+        assert native[donor_key(3584, False)] is raw
+
+        # Capture on 11 while holding only weakrefs to that tuple's metadata,
+        # warm the same layer and bucket on 22, and 11's entire original tuple
+        # is still alive for the graph that recorded it -- and recapturing on
+        # 11 works.  At both sizes.
+        for rows in (3584, FULL_ROWS):
+            cuda.stream = 11
+            held = _launch(expert, rows)
+            # Tuples take no weakref; the reviewer's probe is on the metadata
+            # object, and the dict identity below proves the tuple standing.
+            meta_ref = weakref.ref(held[0])
+            cuda.capturing = True
+            assert _launch(expert, rows) is held  # warm capture: direct hit
+            cuda.capturing = False
+            cuda.stream = 22
+            _launch(expert, rows)  # its own entry, its own metadata
+            gc.collect()
+            assert (
+                meta_ref() is held[0]
+            ), "the second stream's warmup retired nothing of the first's"
+            assert native[pooled_key(rows, 11)] is held
+            cuda.stream = 11
+            cuda.capturing = True
+            assert _launch(expert, rows) is held, "recapture on 11 still works"
+            cuda.capturing = False
+
+
+def test_stream_isolation_capture_and_cap():
+    with Cuda() as cuda:
+        _, pool, experts = _pooled_model()
+        [_launch(expert, 3584) for expert in experts]  # stream 11 warms every layer
+
+        # A cold capture on an unwarmed stream fails warm-first at 3584 and at
+        # 4096 alike, allocating nothing.
+        cuda.stream = 22
+        cuda.capturing = True
+        for rows in (3584, FULL_ROWS):
+            try:
+                _launch(experts[1], rows)
+                raise AssertionError(f"cold capture at {rows} must refuse")
+            except RuntimeError as error:
+                assert "warmed first" in str(error)
+        cuda.capturing = False
+        assert list(pool._pairs) == [11], "the refusals allocated nothing"
+
+        # An admitted second stream warms and captures on its OWN entry; the
+        # first stream's launches keep theirs; no donor pair is left behind.
+        warmed = _launch(experts[0], 3584)  # this stream's own eager warmup
+        assert len(pool._pairs) == 2
+        assert not shares(warmed[1], pool._pairs[11][0]), "no foreign pair is ever lent"
+        cuda.capturing = True
+        assert _launch(experts[0], 3584) is warmed
+        cuda.capturing = False
+        assert warmed[1].data_ptr() == pool._pairs[22][0].data_ptr()
+        cuda.stream = 11
+        assert _launch(experts[0], 3584)[1].data_ptr() == pool._pairs[11][0].data_ptr()
+        assert donor_key(3584, False) not in experts[0].runner._native_workspaces
+
+        # Past the cap the cache stops growing: a fifth stream launches on its
+        # own donor scratch -- stable, warm-capturable, never the fourth's
+        # pair -- and creates no pooled entry of its own.
+        for handle in (44, 55):
+            cuda.stream = handle
+            _launch(experts[0], 3584)
+        assert len(pool._pairs) == MOD.SHARE_4096_MAX_STREAMS
+        cuda.stream = 66
+        sixth = _launch(experts[0], 3584)
+        assert not _pool_holds(pool, sixth[1]) and not _pool_holds(pool, sixth[2])
+        assert _launch(experts[0], 3584) is sixth, "its own donor pair, stable"
+        cuda.capturing = True
+        assert (
+            _launch(experts[0], 3584) is sixth
+        ), "a warmed over-cap capture is its own"
+        cuda.capturing = False
+        assert pooled_key(3584, 66) not in experts[0].runner._native_workspaces
+        cuda.stream = 77
+        assert not _pool_holds(pool, _launch(experts[3], 3584)[1])
+
+        # A bucket change evicts every smaller entry -- pooled and raw alike, so
+        # no bucket ladder accumulates a holder per bucket -- while the 4096
+        # pooled entries stay pinned for every admitted stream.
+        cuda.stream = 11
+        ptrs = {p[0].data_ptr() for p in pool._pairs.values()}
         for expert in experts:
+            _launch(expert, FULL_ROWS)
             _launch(expert, 64)
         for expert in experts:
             native = expert.runner._native_workspaces
+            assert pooled_key(FULL_ROWS, 11) in native, "the 4096 pooled key is pinned"
             assert (64, HIDDEN, False) in native
-            assert not [
-                key
-                for key in native
-                if key not in ((ROWS, HIDDEN, True), (64, HIDDEN, False))
-                and key[0] not in expert._captured_buckets
-            ]
-            pooled = native[(ROWS, HIDDEN, True)]
-            assert pooled[1] is pair_11 and pooled[2] is shared[0][2]
-            assert pooled[0] is meta_before[id(expert)], (
-                "the layer keeps its own route metadata for the pooled bucket"
-            )
+            for key in native:
+                assert key[0] in expert._captured_buckets | {64, FULL_ROWS}, (
+                    "no holder survives except the current bucket, a captured "
+                    "one, or a pooled 4096 entry"
+                )
+                if key[0] == FULL_ROWS:
+                    assert (
+                        len(key) == 4
+                    ), "and at 4096 only the pooled entry stays uncaptured"
 
-        # A second stream's launch takes its own pair, so neither stream can be
-        # overwriting what the other is still reading.
-        cuda.stream = 22
-        second = [_launch(expert, ROWS) for expert in experts[:3]]
-        assert {scratch[1] for scratch in second} == {pool._pairs[22][0]}
-        assert pool._pairs[22][0] is not pair_11
-        assert len(pool._pairs) == 2
-        cuda.stream = 11
-        assert _launch(experts[0], ROWS)[1] is pair_11
-
-        # Capture on a warmed stream records the pair that stream already had.
-        cuda.capturing = True
-        assert _launch(experts[0], ROWS)[1] is pair_11
-        # Capture on a stream with no pair cannot allocate one, and keeps the pair
-        # its own warmup bound rather than bytes from the graph's private pool.
-        cuda.stream = 33
-        entry = experts[1].runner._native_workspaces[(ROWS, HIDDEN, True)]
-        assert _launch(experts[1], ROWS) is entry
-        assert len(pool._pairs) == 2, "capture must not allocate a pair"
-
-        # The cap bounds how many pairs one model holds.  A layer whose entry
-        # already carries a pair keeps launching on it, and a layer that warms
-        # after the cap is full falls back to the donor's scratch it has today.
-        cuda.capturing = False
-        for handle in (44, 55):
-            cuda.stream = handle
-            _launch(experts[0], ROWS)
-        assert len(pool._pairs) == MOD.SHARE_4096_MAX_STREAMS
-        cuda.stream = 66
-        assert _launch(experts[0], ROWS)[1] is pool._pairs[55][0]
-        cuda.stream = 77
-        assert _launch(experts[3], ROWS)[1] is pair_11
-        cold = _bound_experts(pool, layers=1)[0]
-        own = _launch(cold, ROWS)
-        assert own[1] is not pair_11 and own[2] is not shared[0][2]
-        assert cold.runner._native_workspaces[(ROWS, HIDDEN, True)] is own
-        assert len(pool._pairs) == MOD.SHARE_4096_MAX_STREAMS
+        # Rebuilding an evicted smaller bucket is host-side agains the SAME
+        # backing: no new allocation, no donor pair left, cap unchanged.
+        rebuilt = _launch(experts[2], 3584)
+        _assert_pooled_view(rebuilt, 3584, pool._pairs[11])
+        assert rebuilt[1].data_ptr() in ptrs and len(pool._pairs) == (
+            MOD.SHARE_4096_MAX_STREAMS
+        )
+        native = experts[2].runner._native_workspaces
+        assert native[pooled_key(3584, 11)] is rebuilt
+        assert not [k for k in native if k[-1] is False and k[0] != 64]
 
 
 def test_controls_keep_their_own_scratch():
     with Cuda() as cuda:
-        model = _model()
-        os.environ[MOD.SHARE_4096_ENV] = "1"
-        MOD.stamp_shared_4096_scratch(model)
-        pool = model._penny_moe_4096_scratch
-        experts = _bound_experts(pool)
-        pooled = _launch(experts[0], ROWS)
+        model, pool, experts = _pooled_model()
+        pooled = _launch(experts[0], FULL_ROWS)
         assert pool._pairs[cuda.stream][0] is pooled[1]
 
-        # Another bucket, and the uncompressed dispatch of the qualified bucket.
-        for rows, packed in ((64, True), (2048, True), (8192, True), (ROWS, False)):
+        # An unpooled bucket, and the uncompressed dispatch of a pooled one:
+        # both stay the donor's, in the donor's own slot and its own pair.
+        for rows, packed in ((64, True), (1024, True), (8192, True), (3072, False)):
             scratch = _launch(experts[0], rows, packed=packed)
-            if (rows, packed) != (ROWS, False):
-                assert scratch[1] is not pooled[1]
-            assert scratch[3][0] != 64, "only the packed M64 dispatch is pooled"
-        assert _launch(experts[0], ROWS)[1] is pooled[1]
+            assert not _pool_holds(pool, scratch[1]), f"bucket {rows} packed={packed}"
+            assert scratch[3][0] != 64, "only the packed default at 4096 shows M64"
+        assert experts[0].runner._native_workspaces[donor_key(3072, False)][1] is (
+            scratch[1]
+        ), "the raw launch's pair stayed cached for its next call"
+        assert _launch(experts[0], FULL_ROWS)[1] is pooled[1]
         assert len(pool._pairs) == 1
 
         # A layer of another geometry declines, and keeps what it allocated.
@@ -437,7 +679,7 @@ def test_controls_keep_their_own_scratch():
         )
         assert other._shared_4096_scratch == frozenset()
         assert other.runner._native_workspace.__name__ == "_native_workspace"
-        assert _launch(other, ROWS)[1] is not pooled[1]
+        assert _launch(other, FULL_ROWS)[1] is not pooled[1]
         assert len(pool._pairs) == 1
 
         # A second model of the same geometry (the draft worker) is never offered
@@ -451,7 +693,7 @@ def test_controls_keep_their_own_scratch():
         draft_pool = draft._penny_moe_4096_scratch
         assert draft_pool is not pool
         draft_experts = _bound_experts(draft_pool, layers=1)
-        assert _launch(draft_experts[0], ROWS)[1] is not pooled[1]
+        assert _launch(draft_experts[0], FULL_ROWS)[1] is not pooled[1]
         assert len(draft_pool._pairs) == 1 and len(pool._pairs) == 1
 
         # Switch off: nothing is stamped, so no runner is offered a pool at all.
@@ -459,8 +701,7 @@ def test_controls_keep_their_own_scratch():
         off = _model()
         assert MOD.stamp_shared_4096_scratch(off) == 0
         assert (
-            getattr(off.layers[0].moe_runner_config, MOD.SHARE_4096_STAMP, None)
-            is None
+            getattr(off.layers[0].moe_runner_config, MOD.SHARE_4096_STAMP, None) is None
         )
 
         # A reload re-stamps the same model and reuses its pool, so one model never
@@ -470,23 +711,53 @@ def test_controls_keep_their_own_scratch():
         assert model._penny_moe_4096_scratch is pool
 
 
+def test_journal_says_sharing_not_launches():
+    with Cuda(), mock.patch.object(MOD.logger, "info") as info:
+        _, pool, experts = _pooled_model()
+        _launch(experts[0], 3584)
+        _launch(experts[1], 3584)
+        _launch(experts[2], 3072)
+        smaller = [
+            call.args[0] % call.args[1:]
+            for call in info.call_args_list
+            if "reusing shared" in call.args[0]
+        ]
+        assert smaller == [
+            "SGLANG_PENNY_SHARE_MOE_4096: packed MoE %d rows reusing shared "
+            "4096-row Q/SF storage" % bucket
+            for bucket in (3584, 3072)
+        ], "once per smaller bucket, storage only, no prelaunch success claims"
+        _launch(experts[3], 3584)
+        assert (
+            sum("reusing shared" in call.args[0] for call in info.call_args_list) == 2
+        ), "once only"
+
+
 def test_hot_path_and_model_wiring():
     import inspect
 
     hot = inspect.getsource(MOD.Shared4096Intermediate) + inspect.getsource(
         MOD._install_shared_4096
     )
-    for forbidden in ("synchronize", "record_stream", "Event(", ".cpu()", ".item()"):
+    for forbidden in (
+        "synchronize",
+        "record_stream",
+        "Event(",
+        ".cpu()",
+        ".item()",
+        "zeros_like",  # nothing but the pool's one allocation is ever zeroed
+        "empty_like",
+    ):
         assert forbidden not in hot, forbidden
-    assert hot.count("torch.zeros_like") == 1, "sf is zero-initialised once, per stream"
+    assert hot.count("torch.zeros(") == 1, "sf is zero-initialised once, per stream"
 
     source = open(MODEL_FILE).read()
     hook = source[source.index("def post_load_weights") :]
     assert "stamp_shared_4096_scratch(self)" in hook
     stamp = hook.index("stamp_shared_4096_scratch(self)")
-    assert stamp < hook.index("if not online_fp8_enabled()"), (
-        "the stamp must survive this hook's online-FP8 early return"
-    )
+    assert stamp < hook.index(
+        "if not online_fp8_enabled()"
+    ), "the stamp must survive this hook's online-FP8 early return"
     assert hook[:stamp].count("def ") == 1, "the stamp is the first thing the hook does"
 
 
@@ -496,9 +767,10 @@ def main():
             globals()[name]()
             print(f"ok  {name}")
     print(
-        f"\n{LAYERS} layers x {PAIR_BYTES} B of intermediate = {LAYERS * PAIR_BYTES} B "
-        f"retained before, {PAIR_BYTES} B per stream after; "
-        f"{LAYERS * ROUTE_META_BYTES} B of route metadata stays layer-private"
+        f"\n{LAYERS} layers x {len(BUCKETS)} buckets of donor pair, pooled to "
+        f"{PAIR_BYTES} B (the full pair) per stream; every smaller bucket "
+        f"(smallest donor pair {q_shape(1792)[0] * (INTER // 2) + sf_shape(1792)[0] * SF_COLS} B) "
+        f"a view of it; {LAYERS * ROUTE_META_BYTES} B of route metadata stays layer-private"
     )
 
 
