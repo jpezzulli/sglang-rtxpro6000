@@ -124,6 +124,18 @@ services:
       MAX_RUNNING_REQUESTS: ${MAX_RUNNING_REQUESTS:-}
       MAX_MAMBA_CACHE_SIZE: ${MAX_MAMBA_CACHE_SIZE:-}
       MAX_TOTAL_TOKENS: ${MAX_TOTAL_TOKENS:-}
+      # Optional Grafana Live push, off by default: the destination the Rust
+      # frontend pushes to, and the path of the file holding the Grafana-issued
+      # bearer token (the path, never the token: no Pennyroyal file and no command
+      # line carries the secret itself). Blank or unset on either line means no
+      # publisher. The path is the container's own and this file adds no mount, no
+      # service and no port for it, so the token file arrives on your own read-only
+      # bind -- and point PENNYROYAL_IMAGE at a Live-capable 3.3 image, since an
+      # image without the publisher just publishes nothing. A generated launch
+      # folder ignores this file: its run.sh forwards the same two names and takes
+      # the bind as one --volume line of its own. See configs/pennyroyal/GRAFANA-LIVE.md.
+      PENNY_GRAFANA_LIVE_URL: ${PENNY_GRAFANA_LIVE_URL:-}
+      PENNY_GRAFANA_LIVE_TOKEN_FILE: ${PENNY_GRAFANA_LIVE_TOKEN_FILE:-}
     volumes:
       - type: bind
         source: ${HOST_MODELS_ROOT:-./models}
