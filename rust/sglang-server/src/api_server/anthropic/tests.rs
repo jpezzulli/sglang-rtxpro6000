@@ -1542,6 +1542,51 @@ async fn a_streamed_turn_states_its_prompt_usage_at_message_start() {
     }
 }
 
+/// A stream whose message is empty: on immediate EOS the chat wire has no
+/// content frame, so its finish-only chunk carries no usage and its measured
+/// usage arrives on the separate choice-less frame. That reading must not open
+/// the message with `input_tokens: 0` — the prompt the scheduler measured rides
+/// `message_start` (split by the cache-report flag exactly as a content frame's
+/// snapshot would), the output-only `message_delta` still carries the stop
+/// reason, and the sequence closes once.
+#[tokio::test]
+async fn an_immediate_eos_states_its_usage_at_message_start() {
+    for report in [false, true] {
+        let (senders, mock) = mock_scheduler();
+        let served = post(
+            routes().with_state(state_with(senders, None, None, None, report)),
+            turn(&[("stream", json!(true))]),
+        )
+        .await;
+        let (rid, sink, _) = take_generate(&mock).await;
+        // The scheduler's last word on an empty completion: no text.
+        sink.try_send(chunk_counted(rid.as_str(), "", true, 2, 0))
+            .unwrap();
+
+        let events = events(&read_all(served.await.unwrap()).await);
+        let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["message_start", "message_delta", "message_stop"],
+            "an empty message opens with its measured prompt and closes once: {events:?}"
+        );
+        let start = &events[0].1["message"]["usage"];
+        // The same five-token prompt, two of them a hit, that a content frame's
+        // snapshot states — never the zero the finish-only frame said nothing about.
+        assert_eq!(start["input_tokens"], if report { 3 } else { 5 }, "{start}");
+        assert_eq!(
+            start["cache_read_input_tokens"].as_u64(),
+            report.then_some(2),
+            "{start}"
+        );
+        assert_eq!(start["output_tokens"], 0, "{start}");
+        let delta = &events[1].1;
+        assert_eq!(delta["delta"]["stop_reason"], "end_turn", "{delta}");
+        // The one output token the empty message still billed.
+        assert_eq!(delta["usage"], json!({ "output_tokens": 1 }), "{delta}");
+    }
+}
+
 /// A call the chat route's own parser finds in the reply: one `tool_use` block,
 /// its id, its arguments as an object, and the stop reason for a call.
 #[tokio::test]
