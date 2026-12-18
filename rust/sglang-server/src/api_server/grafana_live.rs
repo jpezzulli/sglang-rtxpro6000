@@ -37,6 +37,7 @@
 //! one easy way to end up sending a Bearer token somewhere the operator did not
 //! point it.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -546,61 +547,161 @@ async fn push_once(snapshot: &Snapshot, prefill: &mut Prefill) -> Option<String>
     ))
 }
 
-/// The selected numbers of one snapshot, or `None` when none of the families this
-/// channel reads appeared in it. That is the guard against the false idle server:
+/// The selected numbers of one snapshot, or `None` when it carried none of the
+/// families this channel reads as a usable total. That is the guard against the
+/// false idle server:
 /// an exposition that was empty, undecodable, all-other-families or all-other-ranks
 /// says nothing about this scheduler, and ten zeros fabricated from it would read
 /// as one that was healthy and doing nothing. Undecodable bytes are only ever a
 /// model name's problem, never a number's.
+///
+/// A snapshot can carry one series per independent data-parallel replica, so each
+/// field is aggregated across the distinct `dp_rank` values it appears under,
+/// counting every replica once and letting the exposition's ordering decide nothing:
+/// additive gauges and the prefill-compute counter are summed, and the two
+/// speculative-decoding numbers are averaged over the replicas that report them
+/// (see [`Values`]). A series with no `dp_rank` label is the ordinary one-replica
+/// case and forms a single group on its own, which reproduces the old
+/// take-one-value result exactly.
 fn select(bytes: &[u8]) -> Option<Values> {
-    let mut out = Values::default();
-    let mut matched = false;
+    // The first value seen for each `(field, dp_rank)`: one number per field per
+    // independent replica, so a duplicated label set cannot be counted twice while
+    // the order the replicas were emitted in decides nothing. The absent `dp_rank`
+    // is the empty key, the single-replica group.
+    let mut per_rank: HashMap<(Field, String), f64> = HashMap::new();
+    // The `priority` a replica's own scalar reports — its base. A nonempty value
+    // here is an operator's `--extra-metric-labels`, not a breakdown level, so a
+    // queue total carrying that same value is a total too. Absent means unrecorded.
+    let mut base: HashMap<String, String> = HashMap::new();
+    // Queue totals whose nonempty `priority` could not be matched yet because this
+    // replica's scalar had not been read when the line came first.
+    let mut deferred: Vec<(Field, String, f64, String)> = Vec::new();
     for line in String::from_utf8_lossy(bytes).lines() {
         let Some((name, labels, value)) = parse(line) else {
             continue;
         };
         if !owning_rank(&labels) || !value.is_finite() {
-            // A rank other than zero is another replica's number, and
-            // `NaN`/`±Inf` have no spelling in line protocol: publishing one
-            // would take the whole frame down with it.
+            // A `tp_rank`/`pp_rank` other than zero is another replica's number,
+            // and `NaN`/`±Inf` have no spelling in line protocol: publishing one
+            // would take the whole frame down with it. `dp_rank` is the opposite:
+            // every data-parallel rank is a real replica whose number belongs in
+            // the aggregate, so it is not filtered here but grouped on below.
             continue;
         }
         let field = match name {
-            "sglang:gen_throughput" => &mut out.gen_tps,
-            "sglang:num_running_reqs" => &mut out.running,
-            "sglang:num_queue_reqs" => &mut out.queued,
-            "sglang:kv_used_tokens" => &mut out.kv_used,
-            "sglang:max_total_num_tokens" => &mut out.kv_capacity,
-            "sglang:hicache_host_used_tokens" => &mut out.hicache_used,
-            "sglang:hicache_host_total_tokens" => &mut out.hicache_capacity,
-            "sglang:spec_accept_rate" => &mut out.accept_rate,
-            "sglang:spec_accept_length" => &mut out.accept_length,
+            "sglang:gen_throughput" => Field::GenTps,
+            "sglang:num_running_reqs" => Field::Running,
+            "sglang:num_queue_reqs" => Field::Queued,
+            "sglang:kv_used_tokens" => Field::KvUsed,
+            "sglang:max_total_num_tokens" => Field::KvCapacity,
+            "sglang:hicache_host_used_tokens" => Field::HiCacheUsed,
+            "sglang:hicache_host_total_tokens" => Field::HiCacheCapacity,
+            "sglang:spec_accept_rate" => Field::AcceptRate,
+            "sglang:spec_accept_length" => Field::AcceptLength,
             // The exact name and the exact mode:
             // `sglang:dp_cooperation_realtime_tokens_total` is a different family
             // whose name merely ends in this one, and this family's `decode` and
             // `prefill_cache` children are not prefill compute.
             "sglang:realtime_tokens_total" if label(&labels, "mode") == "prefill_compute" => {
-                &mut out.prefill_total
+                Field::Prefill
             }
             _ => continue,
         };
-        matched = true;
-        // One line per label set is what the reader emits for these families; if
-        // a dir ever holds two, the first is the one that counted.
-        if field.is_none() {
-            *field = Some(value);
+        let rank = label(&labels, "dp_rank");
+        let priority = label(&labels, "priority");
+        // Only the two queue families split into a total (`priority` absent or
+        // empty) plus a breakdown per priority level, so a nonempty priority is
+        // meaningless for them UNLESS it equals this replica's own base — an
+        // operator may stamp every series with `priority`, and the queue total then
+        // carries that too. A scalar has no such breakdown, so it is kept whatever
+        // its `priority` says, and it is what reveals that base. A nonempty queue
+        // priority that is neither matched nor matchable is a real breakdown, and a
+        // snapshot that reported nothing but one is still the no-data it was, not
+        // ten zeros.
+        let matched_base = base.get(rank).is_some_and(|was| was == priority);
+        if priority.is_empty() || !matches!(field, Field::Running | Field::Queued) {
+            if !priority.is_empty() {
+                base.entry(rank.to_owned())
+                    .or_insert_with(|| priority.to_owned());
+            }
+            per_rank.entry((field, rank.to_owned())).or_insert(value);
+        } else if matched_base {
+            per_rank.entry((field, rank.to_owned())).or_insert(value);
+        } else {
+            deferred.push((field, rank.to_owned(), value, priority.to_owned()));
         }
     }
-    matched.then_some(out)
+    // Resolve the deferred queue totals now that every scalar has reported its
+    // replica's base: accept only the ones that match, and only where that replica
+    // did not also report a plain empty-priority total (which was taken directly).
+    for (field, rank, value, priority) in deferred {
+        if base.get(&rank).is_some_and(|was| *was == priority) {
+            per_rank.entry((field, rank)).or_insert(value);
+        }
+    }
+    if per_rank.is_empty() {
+        // Not one usable number from any family this channel reads: nothing honest
+        // to push, so no frame — see the false-idle guard on this function.
+        return None;
+    }
+
+    // Fold the per-replica values into one number per field: a sum for the
+    // quantities that add across replicas, a mean for the two rates whose true
+    // per-window weight the exposition does not carry. A field no replica reported
+    // stays absent, exactly as a family the scheduler never wrote.
+    let mut sums: HashMap<Field, (f64, usize)> = HashMap::new();
+    for ((field, _), value) in per_rank {
+        let slot = sums.entry(field).or_insert((0.0, 0));
+        slot.0 += value;
+        slot.1 += 1;
+    }
+    let summed = |field: Field| sums.get(&field).map(|(total, _)| *total);
+    let averaged = |field: Field| sums.get(&field).map(|(total, n)| *total / *n as f64);
+    let mut out = Values::default();
+    out.gen_tps = summed(Field::GenTps);
+    out.running = summed(Field::Running);
+    out.queued = summed(Field::Queued);
+    out.kv_used = summed(Field::KvUsed);
+    out.kv_capacity = summed(Field::KvCapacity);
+    out.hicache_used = summed(Field::HiCacheUsed);
+    out.hicache_capacity = summed(Field::HiCacheCapacity);
+    out.prefill_total = summed(Field::Prefill);
+    out.accept_rate = averaged(Field::AcceptRate);
+    out.accept_length = averaged(Field::AcceptLength);
+    Some(out)
 }
 
-/// The published numbers as they were reported. A family the scheduler never
-/// wrote is absent rather than zero — hicache and speculative decoding create
-/// theirs only when the feature is on — and the zeros are the caller's to
-/// interpret, see [`reported`].
+/// One reported field, and (by [`select`]'s fold) whether it adds or averages
+/// across data-parallel replicas. Merely the key of the per-replica accumulator.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Field {
+    GenTps,
+    Prefill,
+    Running,
+    Queued,
+    KvUsed,
+    KvCapacity,
+    HiCacheUsed,
+    HiCacheCapacity,
+    AcceptRate,
+    AcceptLength,
+}
+
+/// The published numbers as they were reported, already aggregated across the
+/// snapshot's data-parallel replicas (see [`select`]: additive numbers summed, the
+/// two speculative-decoding numbers averaged over the replicas that report them).
+/// A family the scheduler never wrote is absent rather than zero — hicache and
+/// speculative decoding create theirs only when the feature is on — and the zeros
+/// are the caller's to interpret, see [`reported`].
 #[derive(Default)]
 struct Values {
     gen_tps: Option<f64>,
+    // A per-replica average, not a window-weighted rate: the exposition carries the
+    // two speculative-decoding gauges already reduced to a rate and a length, with
+    // no accepted/proposed token counters to weight them back together by, so the
+    // honest aggregate over replicas is their unweighted mean.
+    accept_rate: Option<f64>,
+    accept_length: Option<f64>,
     prefill_total: Option<f64>,
     running: Option<f64>,
     queued: Option<f64>,
@@ -608,8 +709,6 @@ struct Values {
     kv_capacity: Option<f64>,
     hicache_used: Option<f64>,
     hicache_capacity: Option<f64>,
-    accept_rate: Option<f64>,
-    accept_length: Option<f64>,
 }
 
 /// `name{a="1",b="two"} 3.5` into its parts. Comment lines, blank lines and
@@ -908,6 +1007,111 @@ mod tests {
         );
     }
 
+    /// Regression: two independent data-parallel replicas must each be counted once
+    /// whatever order the exposition emitted them in. The old first-wins selector
+    /// published the idle replica's `0` or the active one's `125` for `gen_tps`, and
+    /// `100` or `300` for the KV capacity, purely on input order.
+    #[test]
+    fn independent_dp_ranks_aggregate_once_each_whatever_their_order() {
+        // `dp_rank` 0 is idle, `dp_rank` 1 is active, and the two report uneven
+        // totals. Also present: a non-owner (`tp_rank="1"`) series, an identical
+        // duplicate total, and a per-priority breakdown, none of which may be
+        // counted. The speculative gauges are reported by different subsets of the
+        // replicas on purpose, so each averages over the replicas that report it.
+        let mut lines = vec![
+            "sglang:gen_throughput{dp_rank=\"0\"} 0".to_owned(),
+            "sglang:gen_throughput{dp_rank=\"1\"} 125".to_owned(),
+            "sglang:num_running_reqs{dp_rank=\"0\",priority=\"\"} 3".to_owned(),
+            "sglang:num_running_reqs{dp_rank=\"0\",priority=\"\"} 3".to_owned(),
+            "sglang:num_running_reqs{dp_rank=\"0\",priority=\"high\"} 5".to_owned(),
+            "sglang:num_running_reqs{dp_rank=\"1\",priority=\"\"} 2".to_owned(),
+            "sglang:max_total_num_tokens{dp_rank=\"0\"} 100".to_owned(),
+            "sglang:max_total_num_tokens{dp_rank=\"1\"} 300".to_owned(),
+            "sglang:kv_used_tokens{dp_rank=\"0\"} 40".to_owned(),
+            "sglang:kv_used_tokens{dp_rank=\"1\"} 60".to_owned(),
+            "sglang:kv_used_tokens{tp_rank=\"1\",dp_rank=\"1\"} 9999".to_owned(),
+            "sglang:spec_accept_rate{dp_rank=\"0\"} 0.25".to_owned(),
+            "sglang:spec_accept_rate{dp_rank=\"1\"} 0.75".to_owned(),
+            "sglang:spec_accept_length{dp_rank=\"1\"} 3".to_owned(),
+            "sglang:realtime_tokens_total{mode=\"prefill_compute\",dp_rank=\"0\"} 10".to_owned(),
+            "sglang:realtime_tokens_total{mode=\"prefill_compute\",dp_rank=\"1\"} 30".to_owned(),
+            "sglang:realtime_tokens_total{mode=\"prefill_compute\",dp_rank=\"1\"} 30".to_owned(),
+        ];
+        let forward = select(lines.join("\n").as_bytes()).unwrap();
+        lines.reverse();
+        let reversed = select(lines.join("\n").as_bytes()).unwrap();
+
+        for values in [forward, reversed] {
+            // Additive gauges and the prefill counter sum once per replica: the
+            // duplicate adds nothing, the breakdown and the non-owner add nothing.
+            assert_eq!(values.gen_tps, Some(125.0), "0 + 125, not the first line");
+            assert_eq!(values.running, Some(5.0), "3 + 2, one each");
+            assert_eq!(values.prefill_total, Some(40.0), "10 + 30, deduped");
+            // KV usage comes from summed used and summed capacity, not the mean of
+            // each replica's ratio (which would be 0.3 here, not 0.25).
+            assert_eq!(values.kv_used, Some(100.0), "40 + 60, non-owner dropped");
+            assert_eq!(
+                values.kv_capacity,
+                Some(400.0),
+                "100 + 300, not the first line"
+            );
+            assert_eq!(
+                ratio(values.kv_used, values.kv_capacity),
+                0.25,
+                "over the sums"
+            );
+            // Per-replica averages, each over the replicas that reported that gauge.
+            assert_eq!(values.accept_rate, Some(0.5), "mean of 0.25 and 0.75");
+            assert_eq!(values.accept_length, Some(3.0), "one replica reported it");
+            assert_eq!(values.queued, None, "no replica reported it");
+            assert_eq!(values.hicache_used, None);
+            assert_eq!(values.hicache_capacity, None);
+            // The published ratio field agrees with the summed numerator/denominator.
+            let frame = line(&values, 0.0, 1);
+            assert!(
+                frame.contains("kv_used_tokens=100,kv_capacity_tokens=400"),
+                "{frame}"
+            );
+            assert!(frame.contains("kv_usage=0.25,"), "{frame}");
+        }
+    }
+
+    /// Regression: `--extra-metric-labels '{"priority":"production"}'` stamps that
+    /// label on every series, so a blanket skip of any nonempty `priority` used to
+    /// drop the whole dashboard. The scalar base then makes the queue total that
+    /// carries it a total, while a genuine per-priority breakdown (`low`) still
+    /// counts for nothing — in either emission order.
+    #[test]
+    fn a_custom_priority_label_keeps_scalars_and_matches_queue_totals() {
+        let mut lines = vec![
+            "sglang:num_running_reqs{dp_rank=\"0\",priority=\"production\"} 3".to_owned(),
+            "sglang:num_running_reqs{dp_rank=\"0\",priority=\"low\"} 9".to_owned(),
+            "sglang:gen_throughput{dp_rank=\"0\",priority=\"production\"} 125".to_owned(),
+            "sglang:max_total_num_tokens{dp_rank=\"0\",priority=\"production\"} 400".to_owned(),
+            "sglang:realtime_tokens_total{mode=\"prefill_compute\",dp_rank=\"0\",priority=\"production\"} 10"
+                .to_owned(),
+        ];
+        let forward = select(lines.join("\n").as_bytes()).unwrap();
+        lines.reverse();
+        let reversed = select(lines.join("\n").as_bytes()).unwrap();
+        for values in [forward, reversed] {
+            // Every scalar is kept despite the custom label; the queue total whose
+            // `priority` equals the replica's base survives, the breakdown does not.
+            assert_eq!(
+                values.gen_tps,
+                Some(125.0),
+                "scalar kept whatever its label"
+            );
+            assert_eq!(values.kv_capacity, Some(400.0), "scalar kept, not None");
+            assert_eq!(values.prefill_total, Some(10.0));
+            assert_eq!(
+                values.running,
+                Some(3.0),
+                "the base-matched total, not the `low` breakdown"
+            );
+        }
+    }
+
     #[test]
     fn only_prefill_compute_feeds_the_rate() {
         let with_a_counter = |labels: &str| {
@@ -940,6 +1144,10 @@ mod tests {
         // replica, are both nothing to push.
         assert!(select(b"sglang:routing_time_seconds{tp_rank=\"0\"} 1\n").is_none());
         assert!(select(b"sglang:gen_throughput{tp_rank=\"3\"} 1\n").is_none());
+        // A per-priority breakdown of a read family is that family appearing, but
+        // not a usable total: a snapshot whose only line is one is no-data, not the
+        // ten-zero idle frame the old first-wins flag used to publish.
+        assert!(select(b"sglang:num_running_reqs{dp_rank=\"1\",priority=\"1\"} 5\n").is_none());
         // A `NaN` gauge is a real sample with nowhere to go, and it takes nothing
         // else down: the other field on the same snapshot still says its number.
         let values = select(
