@@ -51,6 +51,7 @@ try:  # the real pydantic model when an sglang install is importable
         return Tool.model_validate(raw).model_dump()
 
 except Exception:  # replica of `Tool.model_dump()` (see module docstring)
+
     def tool_dump(raw: dict) -> dict:
         fn = raw.get("function") or {}
         function = {
@@ -65,7 +66,12 @@ except Exception:  # replica of `Tool.model_dump()` (see module docstring)
             fn_defer = defer  # _propagate_defer_loading
         if fn_defer is not None:
             function["defer_loading"] = fn_defer
-        return {"type": raw.get("type", "function"), "function": function, "defer_loading": defer}
+        return {
+            "type": raw.get("type", "function"),
+            "function": function,
+            "defer_loading": defer,
+        }
+
 
 try:
     from sglang.srt.entrypoints.openai.serving_chat import (
@@ -78,13 +84,16 @@ try:
         return messages
 
 except Exception:  # replica of the strict normalizer (see module docstring)
+
     def normalize(messages: list[dict]) -> list[dict]:
         for message in messages:
             if message.get("role") != "assistant":
                 continue
             for call in message.get("tool_calls") or []:
                 function = call.get("function")
-                if not isinstance(function, dict) or not isinstance(function.get("arguments"), str):
+                if not isinstance(function, dict) or not isinstance(
+                    function.get("arguments"), str
+                ):
                     continue
                 parsed = json.loads(function["arguments"])
                 if not isinstance(parsed, dict):
@@ -159,7 +168,11 @@ CASES: dict[str, tuple[list[dict], list[dict] | None, dict]] = {
             {"role": "user", "content": "Hello."},
         ],
         None,
-        {"enable_thinking": True, "preserve_thinking": True, "reasoning_effort": "medium"},
+        {
+            "enable_thinking": True,
+            "preserve_thinking": True,
+            "reasoning_effort": "medium",
+        },
     ),
     # Tool history; request kwargs override preserve_thinking and the effort
     # (xhigh beats the pinned medium default; enable_thinking stays defaulted).
@@ -201,7 +214,11 @@ CASES: dict[str, tuple[list[dict], list[dict] | None, dict]] = {
             {"role": "user", "content": "Hello."},
         ],
         None,
-        {"enable_thinking": True, "preserve_thinking": True, "reasoning_effort": "xhigh"},
+        {
+            "enable_thinking": True,
+            "preserve_thinking": True,
+            "reasoning_effort": "xhigh",
+        },
     ),
     # A fine-grained numeric effort (protocol.ReasoningEffortType float arm,
     # lifted out of the typed field into the template kwargs): the template's
@@ -212,7 +229,12 @@ CASES: dict[str, tuple[list[dict], list[dict] | None, dict]] = {
             {"role": "user", "content": "Hello."},
         ],
         None,
-        {"thinking": True, "enable_thinking": True, "preserve_thinking": True, "reasoning_effort": 0.5},
+        {
+            "thinking": True,
+            "enable_thinking": True,
+            "preserve_thinking": True,
+            "reasoning_effort": 0.5,
+        },
     ),
 }
 

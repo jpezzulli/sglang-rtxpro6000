@@ -355,7 +355,12 @@ fn handle_chunk(
     let mut booked = None;
     if let Some(tracker) = st.metrics.as_mut() {
         let at = Instant::now();
-        tracker.observe(at, n_tok, u64::from(ev.prompt_tokens), u64::from(ev.cached_tokens));
+        tracker.observe(
+            at,
+            n_tok,
+            u64::from(ev.prompt_tokens),
+            u64::from(ev.cached_tokens),
+        );
         booked = Some(at);
     }
 
@@ -846,7 +851,13 @@ mod tests {
             chunk("1", vec![21, 30], 9, 5, Some(stop)),
         ];
         for ev in steps {
-            handle_chunk(&mut table, ev, &DetokenizerBackend::Skip, &tm_tx, Some(&acc));
+            handle_chunk(
+                &mut table,
+                ev,
+                &DetokenizerBackend::Skip,
+                &tm_tx,
+                Some(&acc),
+            );
         }
 
         let lines = exposition(&acc);
@@ -865,7 +876,9 @@ mod tests {
             assert!(has(&lines, line), "missing {line:?} from {lines:#?}");
         }
         assert!(
-            !lines.iter().any(|l| l.contains("generation_tokens_histogram")),
+            !lines
+                .iter()
+                .any(|l| l.contains("generation_tokens_histogram")),
             "the scheduler's own families must stay on the Python side: {lines:#?}"
         );
         // The streamed frames, terminal one last: the totals above are a
@@ -873,7 +886,11 @@ mod tests {
         let delivered: Vec<bool> = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|item| matches!(item, ResponseItem::Done(_)))
             .collect();
-        assert_eq!(delivered, [false, false, false, true], "one frame per chunk, the Done last");
+        assert_eq!(
+            delivered,
+            [false, false, false, true],
+            "one frame per chunk, the Done last"
+        );
     }
 
     /// Nothing that is not a completion may book a request: a final frame the
@@ -909,19 +926,37 @@ mod tests {
 
         handle_chunk(
             &mut table,
-            chunk("gone", vec![1], 4, 0, Some(serde_json::json!({"type": "length", "length": 1}))),
+            chunk(
+                "gone",
+                vec![1],
+                4,
+                0,
+                Some(serde_json::json!({"type": "length", "length": 1})),
+            ),
             &DetokenizerBackend::Skip,
             &tm_tx,
             Some(&acc),
         );
         handle_chunk(
             &mut table,
-            chunk("aborted", vec![1], 4, 0, Some(serde_json::json!({"type": "abort"}))),
+            chunk(
+                "aborted",
+                vec![1],
+                4,
+                0,
+                Some(serde_json::json!({"type": "abort"})),
+            ),
             &DetokenizerBackend::Skip,
             &tm_tx,
             Some(&acc),
         );
-        handle_chunk(&mut table, late, &DetokenizerBackend::Skip, &tm_tx, Some(&acc));
+        handle_chunk(
+            &mut table,
+            late,
+            &DetokenizerBackend::Skip,
+            &tm_tx,
+            Some(&acc),
+        );
 
         assert!(
             matches!(rx.try_recv(), Ok(ResponseItem::Done(_))),
@@ -929,11 +964,17 @@ mod tests {
         );
         let lines = exposition(&acc);
         assert!(
-            has(&lines, r#"sglang:num_requests_total{engine_type="unified",is_streaming="true",model_name="m"} 0"#),
+            has(
+                &lines,
+                r#"sglang:num_requests_total{engine_type="unified",is_streaming="true",model_name="m"} 0"#
+            ),
             "an abort or an undelivered frame booked a completion: {lines:#?}"
         );
         assert!(
-            has(&lines, r#"sglang:num_requests_total{engine_type="unified",is_streaming="false",model_name="m"} 0"#),
+            has(
+                &lines,
+                r#"sglang:num_requests_total{engine_type="unified",is_streaming="false",model_name="m"} 0"#
+            ),
             "the unary child (the vanished client) must stay at zero too: {lines:#?}"
         );
 

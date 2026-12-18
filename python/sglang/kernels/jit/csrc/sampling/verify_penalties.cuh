@@ -493,8 +493,7 @@ void apply_verify_penalties(
   // Upstream memoizes the query in a runtime::DeviceCacheMap keyed by device id; it
   // depends only on the kernel and the block size, so one static per instantiation
   // asks the driver once, which is all that cache does.
-  static const uint32_t blocks_per_sm =
-      runtime::get_blocks_per_sm(verify_penalties_kernel<T>, kVerifyPenaltiesThreads);
+  static const uint32_t blocks_per_sm = runtime::get_blocks_per_sm(verify_penalties_kernel<T>, kVerifyPenaltiesThreads);
   const int64_t wave = int64_t{runtime::get_sm_count(device_id)} * blocks_per_sm;
   const int64_t num_chunks = div_ceil(vocab_size, int64_t{Layout::kChunk});
   const int64_t splits = std::clamp(wave / (num_chunks * num_requests), int64_t{1}, width_value);

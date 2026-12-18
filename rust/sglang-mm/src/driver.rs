@@ -416,7 +416,11 @@ mod tests {
                 .iter()
                 .map(|item| item.feature.shape.clone())
                 .collect(),
-            features: output.items.iter().map(|item| floats(&item.feature)).collect(),
+            features: output
+                .items
+                .iter()
+                .map(|item| floats(&item.feature))
+                .collect(),
             grids: output
                 .items
                 .iter()
@@ -487,7 +491,10 @@ mod tests {
             .unwrap(),
         );
         assert!(reference.features.iter().all(|feature| !feature.is_empty()));
-        assert_eq!(reference.shapes, vec![vec![16, 24], vec![24, 24], vec![24, 24]]);
+        assert_eq!(
+            reference.shapes,
+            vec![vec![16, 24], vec![24, 24], vec![24, 24]]
+        );
 
         // Cold: nothing resident, so every item is computed and then parked.
         assert_eq!(run(&*family, &prompt(3), &abc, Some(&cache)), reference);
@@ -511,7 +518,10 @@ mod tests {
         // Changed content: same size and geometry, different pixels.
         let shifted = png_shifted(8, 8);
         let changed = run(&*family, &prompt(1), &[&shifted], None);
-        assert_eq!(run(&*family, &prompt(1), &[&shifted], Some(&cache)), changed);
+        assert_eq!(
+            run(&*family, &prompt(1), &[&shifted], Some(&cache)),
+            changed
+        );
         assert_eq!(cache.len(), 4, "changed bytes must miss");
         assert_ne!(changed.features[0], reference.features[0]);
         assert_eq!(changed.shapes, reference.shapes[..1]);
@@ -639,7 +649,14 @@ mod tests {
             out.hashes,
             "and that hash must not depend on the cache being there"
         );
-        assert!(cache.get(ItemKey { processor, content: digest }).is_some());
+        assert!(
+            cache
+                .get(ItemKey {
+                    processor,
+                    content: digest
+                })
+                .is_some()
+        );
 
         // Same first 8 bytes — so the same 64-bit identity a truncated key
         // would have used — but a different image: a miss, never a wrong tensor.
@@ -647,11 +664,12 @@ mod tests {
         colliding[31] ^= 0xff;
         assert_eq!(common::hash_u64_of(&colliding), out.hashes[0]);
         assert!(
-            cache.get(ItemKey {
-                processor,
-                content: colliding,
-            })
-            .is_none(),
+            cache
+                .get(ItemKey {
+                    processor,
+                    content: colliding,
+                })
+                .is_none(),
             "identity is the whole digest, not the hash a request reports"
         );
         assert_eq!(cache.len(), 1, "the near-collision retained nothing");
@@ -682,7 +700,12 @@ mod tests {
                 items: &[crate::pipeline::Geometry],
                 image_slots: Option<&[bool]>,
             ) -> Result<crate::pipeline::TokenLayout, String> {
-                token_layout::layout_by_placeholder(input_ids, 1, &vec![1; items.len()], image_slots)
+                token_layout::layout_by_placeholder(
+                    input_ids,
+                    1,
+                    &vec![1; items.len()],
+                    image_slots,
+                )
             }
         }
 

@@ -150,7 +150,9 @@ class TestRustEgressCounters(unittest.TestCase):
         self.assertEqual(header[REASONING_COL], [0, 5, 6])
 
     def test_an_all_zero_batch_ships_empty_counter_columns(self):
-        header = self._push([_FakeReq("rid0", [10], cached_tokens=0, reasoning_tokens=9)])
+        header = self._push(
+            [_FakeReq("rid0", [10], cached_tokens=0, reasoning_tokens=9)]
+        )
         # The Rust decoder reads an absent entry as 0, so an empty column is the
         # same statement as an all-zero one — and much smaller at B=4096.
         self.assertEqual(header[CACHED_COL], [])

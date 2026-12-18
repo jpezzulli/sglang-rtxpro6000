@@ -633,7 +633,7 @@ def test_stream_isolation_capture_and_cap():
                         len(key) == 4
                     ), "and at 4096 only the pooled entry stays uncaptured"
 
-        # Rebuilding an evicted smaller bucket is host-side agains the SAME
+        # Rebuilding an evicted smaller bucket is host-side against the SAME
         # backing: no new allocation, no donor pair left, cap unchanged.
         rebuilt = _launch(experts[2], 3584)
         _assert_pooled_view(rebuilt, 3584, pool._pairs[11])

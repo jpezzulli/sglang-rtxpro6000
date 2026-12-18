@@ -99,8 +99,8 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
-import cutlass.utils.hopper_helpers as sm90_utils
 import cutlass.utils.blackwell_helpers as sm120_utils
+import cutlass.utils.hopper_helpers as sm90_utils
 import torch
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import from_dlpack
@@ -498,11 +498,7 @@ def _csf_stage_down(
         d2 = dw[2]
         d3 = dw[3]
         fl = dw[4]
-        if (
-            wln < I32(part // 32)
-            and (fl >> 8) & 1 == CSF_FMT
-            and ena == 1
-        ):
+        if wln < I32(part // 32) and (fl >> 8) & 1 == CSF_FMT and ena == 1:
             # the lane's codes are one aligned slice of the group's four code
             # words: a 16-bit half at vlane 4, the whole word at vlane 8
             cd = mBlobW[(d0 >> 2) + gb * 4 + ((q * vlane) >> 3)]
@@ -629,7 +625,9 @@ def _csf_stage_tile(
                 + I32(mBlob[d3 + gb])
             )
             base = fl & 0xFF
-            for q in cutlass.range_constexpr(CSF_SEGS):  # 4 code words -> 4 packed stores
+            for q in cutlass.range_constexpr(
+                CSF_SEGS
+            ):  # 4 code words -> 4 packed stores
                 cd = mBlobW[(d0 >> 2) + gb * CSF_SEGS + q]
                 wb = (
                     stg * stage
@@ -742,7 +740,9 @@ def _csf_stage_tile16(
                 + I32(mBlob[d3 + gb])
             )
             base = fl & 0xFF
-            for q in cutlass.range_constexpr(CSF_SEGS):  # 4 code words -> 4 packed stores
+            for q in cutlass.range_constexpr(
+                CSF_SEGS
+            ):  # 4 code words -> 4 packed stores
                 cd = mBlobW[(d0 >> 2) + gb * CSF_SEGS + q]
                 wb = (
                     stg * stage
@@ -1578,10 +1578,16 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     # requires an intermediate size that is a multiple of
                                     # 128 and an even split of the prepared w13 grid.
                                     take = (skpa + (skpb - skpa) * hh) == 0
-                                    raw = _csf_raw(dw[4]) + (
-                                        _csf_raw(dw[9]) - _csf_raw(dw[4])
-                                    ) * hh
-                                    sb = raw_a + (raw_b - raw_a) * hh + rb * (NKT * 128) + col
+                                    raw = (
+                                        _csf_raw(dw[4])
+                                        + (_csf_raw(dw[9]) - _csf_raw(dw[4])) * hh
+                                    )
+                                    sb = (
+                                        raw_a
+                                        + (raw_b - raw_a) * hh
+                                        + rb * (NKT * 128)
+                                        + col
+                                    )
                                 else:
                                     take = True
                                     raw = 0
@@ -1603,9 +1609,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     (m % 32) * 4 + (m // 32) + cg * 128 + s * (nk * 128)
                                 )
                                 nrow = n0 + I32(m)
-                                col = (
-                                    I64(s * nk + cg) * 128
-                                    + I64((nrow % 32) * 4 + ((nrow // 32) % 4))
+                                col = I64(s * nk + cg) * 128 + I64(
+                                    (nrow % 32) * 4 + ((nrow // 32) % 4)
                                 )
                                 blk = I64(nrow // 128) * (NKT * 128)
                                 if cutlass.const_expr(csf_on):
@@ -1619,13 +1624,15 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                 _gp(
                                                     mBlobW,
                                                     U32,
-                                                    (raw_a + rb * (NKT * 128) + col) * 4,
+                                                    (raw_a + rb * (NKT * 128) + col)
+                                                    * 4,
                                                     4,
                                                 ),
                                                 cute.make_layout(1),
                                             ),
                                             cute.make_tensor(
-                                                sfb_w.iterator + dst, cute.make_layout(1)
+                                                sfb_w.iterator + dst,
+                                                cute.make_layout(1),
                                             ),
                                         )
                                     else:
@@ -1641,7 +1648,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                 cute.make_layout(1),
                                             ),
                                             cute.make_tensor(
-                                                sfb_w.iterator + dst, cute.make_layout(1)
+                                                sfb_w.iterator + dst,
+                                                cute.make_layout(1),
                                             ),
                                         )
                                 else:
@@ -1855,10 +1863,16 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     # requires an intermediate size that is a multiple of
                                     # 128 and an even split of the prepared w13 grid.
                                     take = (skpa + (skpb - skpa) * hh) == 0
-                                    raw = _csf_raw(dw[4]) + (
-                                        _csf_raw(dw[9]) - _csf_raw(dw[4])
-                                    ) * hh
-                                    sb = raw_a + (raw_b - raw_a) * hh + rb * (NKT * 128) + col
+                                    raw = (
+                                        _csf_raw(dw[4])
+                                        + (_csf_raw(dw[9]) - _csf_raw(dw[4])) * hh
+                                    )
+                                    sb = (
+                                        raw_a
+                                        + (raw_b - raw_a) * hh
+                                        + rb * (NKT * 128)
+                                        + col
+                                    )
                                 else:
                                     take = True
                                     raw = 0
@@ -1883,9 +1897,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     + nst * (nk * 128)
                                 )
                                 nrow = n0 + I32(m)
-                                col = (
-                                    I64(nxt * nk + cg) * 128
-                                    + I64((nrow % 32) * 4 + ((nrow // 32) % 4))
+                                col = I64(nxt * nk + cg) * 128 + I64(
+                                    (nrow % 32) * 4 + ((nrow // 32) % 4)
                                 )
                                 blk = I64(nrow // 128) * (NKT * 128)
                                 if cutlass.const_expr(csf_on):
@@ -1899,13 +1912,15 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                 _gp(
                                                     mBlobW,
                                                     U32,
-                                                    (raw_a + rb * (NKT * 128) + col) * 4,
+                                                    (raw_a + rb * (NKT * 128) + col)
+                                                    * 4,
                                                     4,
                                                 ),
                                                 cute.make_layout(1),
                                             ),
                                             cute.make_tensor(
-                                                sfb_w.iterator + dst, cute.make_layout(1)
+                                                sfb_w.iterator + dst,
+                                                cute.make_layout(1),
                                             ),
                                         )
                                     else:
@@ -1921,7 +1936,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                 cute.make_layout(1),
                                             ),
                                             cute.make_tensor(
-                                                sfb_w.iterator + dst, cute.make_layout(1)
+                                                sfb_w.iterator + dst,
+                                                cute.make_layout(1),
                                             ),
                                         )
                                 else:
@@ -2407,13 +2423,20 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                             cute.copy(
                                 cp4,
                                 cute.make_tensor(
-                                    _gp(mSFA, U32, (sfa_row0 + mr0 * NKT + I64(g)) * 4, 4),
+                                    _gp(
+                                        mSFA,
+                                        U32,
+                                        (sfa_row0 + mr0 * NKT + I64(g)) * 4,
+                                        4,
+                                    ),
                                     cute.make_layout(1),
                                 ),
                                 cute.make_tensor(
                                     sfa_w.iterator
                                     # one row's four scale bytes per K group in one word
-                                    + ((m % 32) * max(1, BM // 32) + (m // 32) + g * BM),
+                                    + (
+                                        (m % 32) * max(1, BM // 32) + (m // 32) + g * BM
+                                    ),
                                     cute.make_layout(1),
                                 ),
                             )
@@ -2451,7 +2474,9 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                         tAs[None, None, None, s],
                                     )
                             cute.copy(
-                                cp_atom, tBg[None, None, None, s], tBs[None, None, None, s]
+                                cp_atom,
+                                tBg[None, None, None, s],
+                                tBs[None, None, None, s],
                             )
                             if cutlass.const_expr((csf_a or csf_b) and sfb_flat):
                                 _csf_stage_down(
@@ -2569,7 +2594,9 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     nrow = I32(n0) + hh * I
                                     hb8 = ((nrow % 128) // 64) * 2
                                     col = I64(s * nk + cg) * 128 + I64(cc * 4 + hb8)
-                                    stock = sfb_exp + (I64(nrow) // 128) * (NKT * 128) + col
+                                    stock = (
+                                        sfb_exp + (I64(nrow) // 128) * (NKT * 128) + col
+                                    )
                                     if cutlass.const_expr(csf_on):
                                         # One base per matrix of the fused pair, and the block
                                         # index inside that matrix: the donor's ``nrow`` carries
@@ -2579,10 +2606,16 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                         # requires an intermediate size that is a multiple of
                                         # 128 and an even split of the prepared w13 grid.
                                         take = (skpa + (skpb - skpa) * hh) == 0
-                                        raw = _csf_raw(dw[4]) + (
-                                            _csf_raw(dw[9]) - _csf_raw(dw[4])
-                                        ) * hh
-                                        sb = raw_a + (raw_b - raw_a) * hh + rb * (NKT * 128) + col
+                                        raw = (
+                                            _csf_raw(dw[4])
+                                            + (_csf_raw(dw[9]) - _csf_raw(dw[4])) * hh
+                                        )
+                                        sb = (
+                                            raw_a
+                                            + (raw_b - raw_a) * hh
+                                            + rb * (NKT * 128)
+                                            + col
+                                        )
                                     else:
                                         take = True
                                         raw = 0
@@ -2601,12 +2634,14 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     cg = sidx // BN
                                     m = sidx % BN
                                     dst = (
-                                        (m % 32) * 4 + (m // 32) + cg * 128 + s * (nk * 128)
+                                        (m % 32) * 4
+                                        + (m // 32)
+                                        + cg * 128
+                                        + s * (nk * 128)
                                     )
                                     nrow = n0 + I32(m)
-                                    col = (
-                                        I64(s * nk + cg) * 128
-                                        + I64((nrow % 32) * 4 + ((nrow // 32) % 4))
+                                    col = I64(s * nk + cg) * 128 + I64(
+                                        (nrow % 32) * 4 + ((nrow // 32) % 4)
                                     )
                                     blk = I64(nrow // 128) * (NKT * 128)
                                     if cutlass.const_expr(csf_on):
@@ -2620,13 +2655,15 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                     _gp(
                                                         mBlobW,
                                                         U32,
-                                                        (raw_a + rb * (NKT * 128) + col) * 4,
+                                                        (raw_a + rb * (NKT * 128) + col)
+                                                        * 4,
                                                         4,
                                                     ),
                                                     cute.make_layout(1),
                                                 ),
                                                 cute.make_tensor(
-                                                    sfb_w.iterator + dst, cute.make_layout(1)
+                                                    sfb_w.iterator + dst,
+                                                    cute.make_layout(1),
                                                 ),
                                             )
                                         else:
@@ -2642,7 +2679,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                     cute.make_layout(1),
                                                 ),
                                                 cute.make_tensor(
-                                                    sfb_w.iterator + dst, cute.make_layout(1)
+                                                    sfb_w.iterator + dst,
+                                                    cute.make_layout(1),
                                                 ),
                                             )
                                     else:
@@ -2650,12 +2688,16 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                             cp4,
                                             cute.make_tensor(
                                                 _gp(
-                                                    mSFB, U32, (sfb_exp + blk + col) * 4, 4
+                                                    mSFB,
+                                                    U32,
+                                                    (sfb_exp + blk + col) * 4,
+                                                    4,
                                                 ),
                                                 cute.make_layout(1),
                                             ),
                                             cute.make_tensor(
-                                                sfb_w.iterator + dst, cute.make_layout(1)
+                                                sfb_w.iterator + dst,
+                                                cute.make_layout(1),
                                             ),
                                         )
                         cute.arch.cp_async_commit_group()
@@ -2846,7 +2888,9 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     nrow = I32(n0) + hh * I
                                     hb8 = ((nrow % 128) // 64) * 2
                                     col = I64(nxt * nk + cg) * 128 + I64(cc * 4 + hb8)
-                                    stock = sfb_exp + (I64(nrow) // 128) * (NKT * 128) + col
+                                    stock = (
+                                        sfb_exp + (I64(nrow) // 128) * (NKT * 128) + col
+                                    )
                                     if cutlass.const_expr(csf_on):
                                         # One base per matrix of the fused pair, and the block
                                         # index inside that matrix: the donor's ``nrow`` carries
@@ -2856,10 +2900,16 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                         # requires an intermediate size that is a multiple of
                                         # 128 and an even split of the prepared w13 grid.
                                         take = (skpa + (skpb - skpa) * hh) == 0
-                                        raw = _csf_raw(dw[4]) + (
-                                            _csf_raw(dw[9]) - _csf_raw(dw[4])
-                                        ) * hh
-                                        sb = raw_a + (raw_b - raw_a) * hh + rb * (NKT * 128) + col
+                                        raw = (
+                                            _csf_raw(dw[4])
+                                            + (_csf_raw(dw[9]) - _csf_raw(dw[4])) * hh
+                                        )
+                                        sb = (
+                                            raw_a
+                                            + (raw_b - raw_a) * hh
+                                            + rb * (NKT * 128)
+                                            + col
+                                        )
                                     else:
                                         take = True
                                         raw = 0
@@ -2884,9 +2934,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                         + nst * (nk * 128)
                                     )
                                     nrow = n0 + I32(m)
-                                    col = (
-                                        I64(nxt * nk + cg) * 128
-                                        + I64((nrow % 32) * 4 + ((nrow // 32) % 4))
+                                    col = I64(nxt * nk + cg) * 128 + I64(
+                                        (nrow % 32) * 4 + ((nrow // 32) % 4)
                                     )
                                     blk = I64(nrow // 128) * (NKT * 128)
                                     if cutlass.const_expr(csf_on):
@@ -2900,13 +2949,15 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                     _gp(
                                                         mBlobW,
                                                         U32,
-                                                        (raw_a + rb * (NKT * 128) + col) * 4,
+                                                        (raw_a + rb * (NKT * 128) + col)
+                                                        * 4,
                                                         4,
                                                     ),
                                                     cute.make_layout(1),
                                                 ),
                                                 cute.make_tensor(
-                                                    sfb_w.iterator + dst, cute.make_layout(1)
+                                                    sfb_w.iterator + dst,
+                                                    cute.make_layout(1),
                                                 ),
                                             )
                                         else:
@@ -2922,7 +2973,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                     cute.make_layout(1),
                                                 ),
                                                 cute.make_tensor(
-                                                    sfb_w.iterator + dst, cute.make_layout(1)
+                                                    sfb_w.iterator + dst,
+                                                    cute.make_layout(1),
                                                 ),
                                             )
                                     else:
@@ -2930,22 +2982,30 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                             cp4,
                                             cute.make_tensor(
                                                 _gp(
-                                                    mSFB, U32, (sfb_exp + blk + col) * 4, 4
+                                                    mSFB,
+                                                    U32,
+                                                    (sfb_exp + blk + col) * 4,
+                                                    4,
                                                 ),
                                                 cute.make_layout(1),
                                             ),
                                             cute.make_tensor(
-                                                sfb_w.iterator + dst, cute.make_layout(1)
+                                                sfb_w.iterator + dst,
+                                                cute.make_layout(1),
                                             ),
                                         )
                         cute.arch.cp_async_commit_group()
                         st = kt % ST
                         for kb in cutlass.range_constexpr(KB):
                             cute.copy(
-                                sm_cp_A, tCsA_v[None, None, kb, st], tCrA_v[None, None, kb]
+                                sm_cp_A,
+                                tCsA_v[None, None, kb, st],
+                                tCrA_v[None, None, kb],
                             )
                             cute.copy(
-                                sm_cp_B, tCsB_v[None, None, kb, st], tCrB_v[None, None, kb]
+                                sm_cp_B,
+                                tCsB_v[None, None, kb, st],
+                                tCrB_v[None, None, kb],
                             )
                             cute.copy(
                                 sm_cp_SFA,
@@ -2987,7 +3047,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                             rv = cute.make_rmem_tensor(cute.make_layout(16), BF16)
                             cute.autovec_copy(
                                 cute.make_tensor(
-                                    sEp.iterator + (mq * 64 + bq * 16), cute.make_layout(16)
+                                    sEp.iterator + (mq * 64 + bq * 16),
+                                    cute.make_layout(16),
                                 ),
                                 rv,
                             )
@@ -2996,11 +3057,15 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                             for j in cutlass.range_constexpr(16):
                                 vq[j] = rv[j].to(F32)
                                 am = cute.arch.fmax(am, cute.arch.fmax(vq[j], -vq[j]))
-                            sc = -cute.arch.fmax(-(am * (g2 * F32(1.0 / 6.0))), F32(-448.0))
+                            sc = -cute.arch.fmax(
+                                -(am * (g2 * F32(1.0 / 6.0))), F32(-448.0)
+                            )
                             sbb = _e4m3_byte(sc)
                             sreg = cute.make_rmem_tensor(cute.make_layout(1), E4M3)
                             cute.recast_tensor(sreg, U8)[0] = U8(sbb)
-                            mQs[I64(r0s + mq) * (I // 16) + I64(n0 // 16 + bq)] = U8(sbb)
+                            mQs[I64(r0s + mq) * (I // 16) + I64(n0 // 16 + bq)] = U8(
+                                sbb
+                            )
                             ratio = g2 / cute.arch.fmax(sreg[0].to(F32), F32(1.0e-20))
                             wb = I64(r0s + mq) * (I // 8) + I64(n0 // 8 + bq * 2)
                             for w in cutlass.range_constexpr(2):
@@ -3017,9 +3082,13 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                             stk[tid] = tkv
                         for hf in cutlass.range_constexpr(NHALF):
                             cute.arch.sync_threads()
-                            for i in cutlass.range_constexpr(hf * HALFV, (hf + 1) * HALFV):
+                            for i in cutlass.range_constexpr(
+                                hf * HALFV, (hf + 1) * HALFV
+                            ):
                                 m = idt[i][0]
-                                sEp2[m, idt[i][1] - hf * 64] = (acc[i] * srw[m]).to(BF16)
+                                sEp2[m, idt[i][1] - hf * 64] = (acc[i] * srw[m]).to(
+                                    BF16
+                                )
                             cute.arch.sync_threads()
                             for ch in cutlass.range_constexpr(NCH):
                                 ii = tid + ch * NTHR
@@ -3036,7 +3105,10 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     )
                                     adr = (
                                         obase
-                                        + (I64(stk[m]) * NCOL + I64(n0 + hf * 64 + j * 8))
+                                        + (
+                                            I64(stk[m]) * NCOL
+                                            + I64(n0 + hf * 64 + j * 8)
+                                        )
                                         * 2
                                     )
                                     _red_v4(adr, rv[0], rv[1], rv[2], rv[3])
@@ -3439,13 +3511,20 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                             cute.copy(
                                 cp4,
                                 cute.make_tensor(
-                                    _gp(mSFA, U32, (sfa_row0 + mr0 * NKT + I64(g)) * 4, 4),
+                                    _gp(
+                                        mSFA,
+                                        U32,
+                                        (sfa_row0 + mr0 * NKT + I64(g)) * 4,
+                                        4,
+                                    ),
                                     cute.make_layout(1),
                                 ),
                                 cute.make_tensor(
                                     sfa_w.iterator
                                     # one row's four scale bytes per K group in one word
-                                    + ((m % 32) * max(1, BM // 32) + (m // 32) + g * BM),
+                                    + (
+                                        (m % 32) * max(1, BM // 32) + (m // 32) + g * BM
+                                    ),
                                     cute.make_layout(1),
                                 ),
                             )
@@ -3483,7 +3562,9 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                         tAs[None, None, None, s],
                                     )
                             cute.copy(
-                                cp_atom, tBg[None, None, None, s], tBs[None, None, None, s]
+                                cp_atom,
+                                tBg[None, None, None, s],
+                                tBs[None, None, None, s],
                             )
                             if cutlass.const_expr((csf_a or csf_b) and sfb_flat):
                                 _csf_stage_down(
@@ -3602,7 +3683,9 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     nrow = I32(n0) + hh * I
                                     hb8 = ((nrow % 128) // 64) * 2
                                     col = I64(s * nk + cg) * 128 + I64(cc * 4 + hb8)
-                                    stock = sfb_exp + (I64(nrow) // 128) * (NKT * 128) + col
+                                    stock = (
+                                        sfb_exp + (I64(nrow) // 128) * (NKT * 128) + col
+                                    )
                                     if cutlass.const_expr(csf_on):
                                         # One base per matrix of the fused pair, and the block
                                         # index inside that matrix: the donor's ``nrow`` carries
@@ -3612,10 +3695,16 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                         # requires an intermediate size that is a multiple of
                                         # 128 and an even split of the prepared w13 grid.
                                         take = (skpa + (skpb - skpa) * hh) == 0
-                                        raw = _csf_raw(dw[4]) + (
-                                            _csf_raw(dw[9]) - _csf_raw(dw[4])
-                                        ) * hh
-                                        sb = raw_a + (raw_b - raw_a) * hh + rb * (NKT * 128) + col
+                                        raw = (
+                                            _csf_raw(dw[4])
+                                            + (_csf_raw(dw[9]) - _csf_raw(dw[4])) * hh
+                                        )
+                                        sb = (
+                                            raw_a
+                                            + (raw_b - raw_a) * hh
+                                            + rb * (NKT * 128)
+                                            + col
+                                        )
                                     else:
                                         take = True
                                         raw = 0
@@ -3634,12 +3723,14 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     cg = sidx // BN
                                     m = sidx % BN
                                     dst = (
-                                        (m % 32) * 4 + (m // 32) + cg * 128 + s * (nk * 128)
+                                        (m % 32) * 4
+                                        + (m // 32)
+                                        + cg * 128
+                                        + s * (nk * 128)
                                     )
                                     nrow = n0 + I32(m)
-                                    col = (
-                                        I64(s * nk + cg) * 128
-                                        + I64((nrow % 32) * 4 + ((nrow // 32) % 4))
+                                    col = I64(s * nk + cg) * 128 + I64(
+                                        (nrow % 32) * 4 + ((nrow // 32) % 4)
                                     )
                                     blk = I64(nrow // 128) * (NKT * 128)
                                     if cutlass.const_expr(csf_on):
@@ -3653,13 +3744,15 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                     _gp(
                                                         mBlobW,
                                                         U32,
-                                                        (raw_a + rb * (NKT * 128) + col) * 4,
+                                                        (raw_a + rb * (NKT * 128) + col)
+                                                        * 4,
                                                         4,
                                                     ),
                                                     cute.make_layout(1),
                                                 ),
                                                 cute.make_tensor(
-                                                    sfb_w.iterator + dst, cute.make_layout(1)
+                                                    sfb_w.iterator + dst,
+                                                    cute.make_layout(1),
                                                 ),
                                             )
                                         else:
@@ -3675,7 +3768,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                     cute.make_layout(1),
                                                 ),
                                                 cute.make_tensor(
-                                                    sfb_w.iterator + dst, cute.make_layout(1)
+                                                    sfb_w.iterator + dst,
+                                                    cute.make_layout(1),
                                                 ),
                                             )
                                     else:
@@ -3683,12 +3777,16 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                             cp4,
                                             cute.make_tensor(
                                                 _gp(
-                                                    mSFB, U32, (sfb_exp + blk + col) * 4, 4
+                                                    mSFB,
+                                                    U32,
+                                                    (sfb_exp + blk + col) * 4,
+                                                    4,
                                                 ),
                                                 cute.make_layout(1),
                                             ),
                                             cute.make_tensor(
-                                                sfb_w.iterator + dst, cute.make_layout(1)
+                                                sfb_w.iterator + dst,
+                                                cute.make_layout(1),
                                             ),
                                         )
                         cute.arch.cp_async_commit_group()
@@ -3883,7 +3981,9 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     nrow = I32(n0) + hh * I
                                     hb8 = ((nrow % 128) // 64) * 2
                                     col = I64(nxt * nk + cg) * 128 + I64(cc * 4 + hb8)
-                                    stock = sfb_exp + (I64(nrow) // 128) * (NKT * 128) + col
+                                    stock = (
+                                        sfb_exp + (I64(nrow) // 128) * (NKT * 128) + col
+                                    )
                                     if cutlass.const_expr(csf_on):
                                         # One base per matrix of the fused pair, and the block
                                         # index inside that matrix: the donor's ``nrow`` carries
@@ -3893,10 +3993,16 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                         # requires an intermediate size that is a multiple of
                                         # 128 and an even split of the prepared w13 grid.
                                         take = (skpa + (skpb - skpa) * hh) == 0
-                                        raw = _csf_raw(dw[4]) + (
-                                            _csf_raw(dw[9]) - _csf_raw(dw[4])
-                                        ) * hh
-                                        sb = raw_a + (raw_b - raw_a) * hh + rb * (NKT * 128) + col
+                                        raw = (
+                                            _csf_raw(dw[4])
+                                            + (_csf_raw(dw[9]) - _csf_raw(dw[4])) * hh
+                                        )
+                                        sb = (
+                                            raw_a
+                                            + (raw_b - raw_a) * hh
+                                            + rb * (NKT * 128)
+                                            + col
+                                        )
                                     else:
                                         take = True
                                         raw = 0
@@ -3921,9 +4027,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                         + nst * (nk * 128)
                                     )
                                     nrow = n0 + I32(m)
-                                    col = (
-                                        I64(nxt * nk + cg) * 128
-                                        + I64((nrow % 32) * 4 + ((nrow // 32) % 4))
+                                    col = I64(nxt * nk + cg) * 128 + I64(
+                                        (nrow % 32) * 4 + ((nrow // 32) % 4)
                                     )
                                     blk = I64(nrow // 128) * (NKT * 128)
                                     if cutlass.const_expr(csf_on):
@@ -3937,13 +4042,15 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                     _gp(
                                                         mBlobW,
                                                         U32,
-                                                        (raw_a + rb * (NKT * 128) + col) * 4,
+                                                        (raw_a + rb * (NKT * 128) + col)
+                                                        * 4,
                                                         4,
                                                     ),
                                                     cute.make_layout(1),
                                                 ),
                                                 cute.make_tensor(
-                                                    sfb_w.iterator + dst, cute.make_layout(1)
+                                                    sfb_w.iterator + dst,
+                                                    cute.make_layout(1),
                                                 ),
                                             )
                                         else:
@@ -3959,7 +4066,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                                     cute.make_layout(1),
                                                 ),
                                                 cute.make_tensor(
-                                                    sfb_w.iterator + dst, cute.make_layout(1)
+                                                    sfb_w.iterator + dst,
+                                                    cute.make_layout(1),
                                                 ),
                                             )
                                     else:
@@ -3967,22 +4075,30 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                             cp4,
                                             cute.make_tensor(
                                                 _gp(
-                                                    mSFB, U32, (sfb_exp + blk + col) * 4, 4
+                                                    mSFB,
+                                                    U32,
+                                                    (sfb_exp + blk + col) * 4,
+                                                    4,
                                                 ),
                                                 cute.make_layout(1),
                                             ),
                                             cute.make_tensor(
-                                                sfb_w.iterator + dst, cute.make_layout(1)
+                                                sfb_w.iterator + dst,
+                                                cute.make_layout(1),
                                             ),
                                         )
                         cute.arch.cp_async_commit_group()
                         st = kt % ST
                         for kb in cutlass.range_constexpr(KB):
                             cute.copy(
-                                sm_cp_A, tCsA_v[None, None, kb, st], tCrA_v[None, None, kb]
+                                sm_cp_A,
+                                tCsA_v[None, None, kb, st],
+                                tCrA_v[None, None, kb],
                             )
                             cute.copy(
-                                sm_cp_B, tCsB_v[None, None, kb, st], tCrB_v[None, None, kb]
+                                sm_cp_B,
+                                tCsB_v[None, None, kb, st],
+                                tCrB_v[None, None, kb],
                             )
                             if cutlass.const_expr(c1_swap):
                                 sfa_i, sfb_i = st, kt
@@ -4031,7 +4147,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                             rv = cute.make_rmem_tensor(cute.make_layout(16), BF16)
                             cute.autovec_copy(
                                 cute.make_tensor(
-                                    sEp.iterator + (mq * 64 + bq * 16), cute.make_layout(16)
+                                    sEp.iterator + (mq * 64 + bq * 16),
+                                    cute.make_layout(16),
                                 ),
                                 rv,
                             )
@@ -4040,11 +4157,15 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                             for j in cutlass.range_constexpr(16):
                                 vq[j] = rv[j].to(F32)
                                 am = cute.arch.fmax(am, cute.arch.fmax(vq[j], -vq[j]))
-                            sc = -cute.arch.fmax(-(am * (g2 * F32(1.0 / 6.0))), F32(-448.0))
+                            sc = -cute.arch.fmax(
+                                -(am * (g2 * F32(1.0 / 6.0))), F32(-448.0)
+                            )
                             sbb = _e4m3_byte(sc)
                             sreg = cute.make_rmem_tensor(cute.make_layout(1), E4M3)
                             cute.recast_tensor(sreg, U8)[0] = U8(sbb)
-                            mQs[I64(r0s + mq) * (I // 16) + I64(n0 // 16 + bq)] = U8(sbb)
+                            mQs[I64(r0s + mq) * (I // 16) + I64(n0 // 16 + bq)] = U8(
+                                sbb
+                            )
                             ratio = g2 / cute.arch.fmax(sreg[0].to(F32), F32(1.0e-20))
                             wb = I64(r0s + mq) * (I // 8) + I64(n0 // 8 + bq * 2)
                             for w in cutlass.range_constexpr(2):
@@ -4061,9 +4182,13 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                             stk[tid] = tkv
                         for hf in cutlass.range_constexpr(NHALF):
                             cute.arch.sync_threads()
-                            for i in cutlass.range_constexpr(hf * HALFV, (hf + 1) * HALFV):
+                            for i in cutlass.range_constexpr(
+                                hf * HALFV, (hf + 1) * HALFV
+                            ):
                                 m = idt[i][0]
-                                sEp2[m, idt[i][1] - hf * 64] = (acc[i] * srw[m]).to(BF16)
+                                sEp2[m, idt[i][1] - hf * 64] = (acc[i] * srw[m]).to(
+                                    BF16
+                                )
                             cute.arch.sync_threads()
                             for ch in cutlass.range_constexpr(NCH):
                                 ii = tid + ch * NTHR
@@ -4080,7 +4205,10 @@ def _build(T, H, I, N13, E, TOPK, swiglu, csf=0, dbg=0, parts=3):
                                     )
                                     adr = (
                                         obase
-                                        + (I64(stk[m]) * NCOL + I64(n0 + hf * 64 + j * 8))
+                                        + (
+                                            I64(stk[m]) * NCOL
+                                            + I64(n0 + hf * 64 + j * 8)
+                                        )
                                         * 2
                                     )
                                     _red_v4(adr, rv[0], rv[1], rv[2], rv[3])
@@ -4530,9 +4658,7 @@ def run_moe_w4a4(
     dbg = 1 if capture is not None else 0
     if csf:
         if blob is None or desc is None:
-            raise ValueError(
-                "csf needs the packed container and its descriptor table"
-            )
+            raise ValueError("csf needs the packed container and its descriptor table")
         if N13 != 2 * I or I % 128 or H % 128:
             raise NotImplementedError(
                 "CSF staging implements the fused SwiGLU and flat-N down stagings only."

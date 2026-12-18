@@ -4713,9 +4713,7 @@ class GrafanaLiveValidationTests(unittest.TestCase):
             "/var/lib/pennyroyal/live token",
         ):
             with self.subTest(value=good):
-                self.assertEqual(
-                    self.check(pc.GRAFANA_LIVE_TOKEN_FILE_KEY, good), good
-                )
+                self.assertEqual(self.check(pc.GRAFANA_LIVE_TOKEN_FILE_KEY, good), good)
         for junk in (
             # The value pasted where the path belongs, in both shapes it ships in.
             "gglc_1abcdef2345678",

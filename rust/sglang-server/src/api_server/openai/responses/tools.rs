@@ -125,8 +125,10 @@ impl ToolIdentities {
         let mut table = Self::default();
         let mut callables: Vec<&Declaration> = declarations.iter().collect();
         callables.sort_by(|left, right| left.identity.order().cmp(&right.identity.order()));
-        let declared: HashSet<&WireIdentity> =
-            declarations.iter().map(|declaration| &declaration.identity).collect();
+        let declared: HashSet<&WireIdentity> = declarations
+            .iter()
+            .map(|declaration| &declaration.identity)
+            .collect();
         let mut retired: Vec<WireIdentity> = replayed
             .into_iter()
             .filter(|identity| !declared.contains(identity))
@@ -147,8 +149,12 @@ impl ToolIdentities {
                 level += 1;
                 spelling = identity_spelling(&identity.name, identity.namespace.as_deref(), level);
             }
-            table.wire_of_name.insert(spelling.clone(), identity.clone());
-            table.name_of_wire.insert(identity.clone(), spelling.clone());
+            table
+                .wire_of_name
+                .insert(spelling.clone(), identity.clone());
+            table
+                .name_of_wire
+                .insert(identity.clone(), spelling.clone());
             if let Some(kind) = kind {
                 table.declared.insert(identity.clone());
                 table.kinds.insert(spelling, kind);
@@ -214,7 +220,10 @@ impl ToolIdentities {
                     )),
                 );
                 for (key, value) in [
-                    ("description", declaration.description.as_ref().map(|text| json!(text))),
+                    (
+                        "description",
+                        declaration.description.as_ref().map(|text| json!(text)),
+                    ),
                     ("strict", declaration.strict.clone()),
                 ] {
                     if let Some(value) = value {
@@ -292,12 +301,15 @@ fn declaration(
         // The namespace's own text leads, so a member reads the same wherever it
         // was flattened, and a tool with no text anywhere stays absent rather
         // than an empty description (Python's `expand_tool_namespaces`).
-        let texts = [namespace_description, tool.get("description").and_then(Value::as_str)]
-            .into_iter()
-            .flatten()
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let texts = [
+            namespace_description,
+            tool.get("description").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
         let folded = (!texts.is_empty()).then(|| texts.join("\n\n"));
         match kind {
             ToolKind::Function => folded,
@@ -346,10 +358,15 @@ pub(super) fn declared_tools(tools: Option<&Value>) -> Result<Vec<Declaration>, 
     let mut declarations = Vec::with_capacity(tools.len());
     let mut seen: HashSet<WireIdentity> = HashSet::new();
     for tool in tools {
-        let kind = tool.get("type").and_then(Value::as_str).unwrap_or("function");
+        let kind = tool
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("function");
         if !matches!(kind, "function" | "custom" | "namespace") {
             return Err(Failure::bad(
-                format!("tools of type {kind:?} are not supported; only function, custom and namespace tools are"),
+                format!(
+                    "tools of type {kind:?} are not supported; only function, custom and namespace tools are"
+                ),
                 Some("tools"),
             ));
         }
@@ -374,7 +391,10 @@ pub(super) fn declared_tools(tools: Option<&Value>) -> Result<Vec<Declaration>, 
         };
         let namespace_description = tool.get("description").and_then(Value::as_str);
         for member in members {
-            let kind = member.get("type").and_then(Value::as_str).unwrap_or("function");
+            let kind = member
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("function");
             let declaration = declaration(kind, member, Some(namespace), namespace_description)?;
             if !seen.insert(declaration.identity.clone()) {
                 return Err(duplicate_tool(&declaration.identity));
@@ -468,7 +488,10 @@ pub(super) fn decode_custom_tool_input(arguments: &str) -> String {
 
 fn skip_space(buffer: &str, mut index: usize) -> usize {
     let bytes = buffer.as_bytes();
-    while bytes.get(index).is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+    while bytes
+        .get(index)
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+    {
         index += 1;
     }
     index
@@ -548,7 +571,10 @@ fn unicode_escape(bytes: &[u8], index: usize) -> Option<(char, usize)> {
     if !(0xDC00..=0xDFFF).contains(&low) {
         return None;
     }
-    Some((char::from_u32(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))?, 12))
+    Some((
+        char::from_u32(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))?,
+        12,
+    ))
 }
 
 /// Python's `decode_custom_tool_input_prefix`: the longest fully decodable prefix
@@ -570,7 +596,8 @@ pub(super) fn decode_custom_tool_input_prefix(buffer: &str) -> String {
                 let Some(escape) = bytes.get(index + 1).copied() else {
                     break;
                 };
-                if let Some((_, decoded)) = SIMPLE_ESCAPES.iter().find(|(byte, _)| *byte == escape) {
+                if let Some((_, decoded)) = SIMPLE_ESCAPES.iter().find(|(byte, _)| *byte == escape)
+                {
                     out.extend_from_slice(decoded.as_bytes());
                     index += 2;
                     continue;

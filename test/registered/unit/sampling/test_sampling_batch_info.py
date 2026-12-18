@@ -734,18 +734,12 @@ class TestFromScheduleBatch(CustomTestCase):
         bias, counts = self._bias(reqs, self.BIG_VOCAB)
 
         self.assertEqual(counts["setitem"], 0, "per-key scalar writes are back")
-        self.assertEqual(
-            counts["index_put"], 1, "entries must be applied in one write"
-        )
-        self.assertTrue(
-            torch.equal(bias, self._scalar_loop_bias(reqs, self.BIG_VOCAB))
-        )
+        self.assertEqual(counts["index_put"], 1, "entries must be applied in one write")
+        self.assertTrue(torch.equal(bias, self._scalar_loop_bias(reqs, self.BIG_VOCAB)))
 
     def test_logit_bias_duplicate_normalized_keys_last_write_wins(self):
         """Keys that normalize to one token id keep the last value, as before."""
-        reqs = [
-            self._make_req(logit_bias={"1": 1.0, "01": 2.0, "001": 3.0, "5": -2.5})
-        ]
+        reqs = [self._make_req(logit_bias={"1": 1.0, "01": 2.0, "001": 3.0, "5": -2.5})]
         bias, counts = self._bias(reqs)
 
         self.assertEqual(bias.dtype, torch.float32)

@@ -208,9 +208,10 @@ class _FakeCache:
                 # copy first. Recording the action without that would leave the
                 # parent un-backed and fail "backed up but parent not backed up".
                 for node_id in action.node_ids[:-1]:
-                    if not self.tree_core.is_backuped(
-                        node_id
-                    ) and self.tree_core.write_through_pending_id(node_id) is None:
+                    if (
+                        not self.tree_core.is_backuped(node_id)
+                        and self.tree_core.write_through_pending_id(node_id) is None
+                    ):
                         _back_up(self.tree_core, self, node_id)
                 applied.append(("backup_kv", transcript.nodes(action.node_ids)))
             else:
@@ -314,7 +315,9 @@ def _frees(frees):
     for component_type, values in frees.items():
         flat: list[int] = []
         for value in values:
-            flat.extend(value.tolist() if isinstance(value, torch.Tensor) else list(value))
+            flat.extend(
+                value.tolist() if isinstance(value, torch.Tensor) else list(value)
+            )
         if flat:
             described[component_type.name] = sorted(flat)
     return described
@@ -326,7 +329,9 @@ def _events(events):
         medium = getattr(event.medium, "value", event.medium)
         kind = type(event).__name__
         if kind == "BlockStored":
-            described.append(("stored", str(medium), len(event.block_hashes), event.block_size))
+            described.append(
+                ("stored", str(medium), len(event.block_hashes), event.block_size)
+            )
         elif kind == "BlockRemoved":
             described.append(("removed", str(medium), len(event.block_hashes)))
         else:
@@ -431,7 +436,10 @@ def _run_script(core, cache, t) -> None:
     t.match("match_a_full", core.match_prefix(MatchPrefixParams(key=_key(seq_a))))
     # One token short of a page: matching a whole page would itself split the
     # 192-token node into 64+128, and the split is exercised separately below.
-    t.match("match_a_partial", core.match_prefix(MatchPrefixParams(key=_key(seq_a[: PAGE - 1]))))
+    t.match(
+        "match_a_partial",
+        core.match_prefix(MatchPrefixParams(key=_key(seq_a[: PAGE - 1]))),
+    )
     t.sizes("sizes_after_a", core)
     t.add("hashes_a", core.get_hash_values(leaf_a))
     t.add("prefix_hashes_a", core.get_prefix_hash_values(leaf_a))
@@ -450,7 +458,9 @@ def _run_script(core, cache, t) -> None:
         (result_b.prefix_len, result_b.total_len, t.node(leaf_b), result_b.mamba_exist),
     )
     t.match("match_b", core.match_prefix(MatchPrefixParams(key=_key(seq_b))))
-    t.match("match_a_after_split", core.match_prefix(MatchPrefixParams(key=_key(seq_a))))
+    t.match(
+        "match_a_after_split", core.match_prefix(MatchPrefixParams(key=_key(seq_a)))
+    )
     t.sizes("sizes_after_split", core)
     # from the descendant up to (exclusive) the ancestor, as the interface says
     t.add(
@@ -499,9 +509,7 @@ def _run_script(core, cache, t) -> None:
     core.mark_write_through_pending(leaf_a)
     # The stamp is the node's own ack id; compared as a boolean so the two
     # cores' unrelated numeric handles stay comparable.
-    t.add(
-        "pending_after_mark", core.write_through_pending_id(leaf_a) == leaf_a
-    )
+    t.add("pending_after_mark", core.write_through_pending_id(leaf_a) == leaf_a)
     core.finish_write_through([leaf_a], leaf_a)
     t.add("pending_after_finish", core.write_through_pending_id(leaf_a))
     t.add("backuped", core.is_backuped(leaf_a))
@@ -513,7 +521,9 @@ def _run_script(core, cache, t) -> None:
     _drain(cache, t, "demote", core.demote(leaf_a))
     t.add("device_evicted", core.is_full_device_evicted(leaf_a))
     t.sizes("sizes_after_demote", core)
-    t.match("match_a_after_demote", core.match_prefix(MatchPrefixParams(key=_key(seq_a))))
+    t.match(
+        "match_a_after_demote", core.match_prefix(MatchPrefixParams(key=_key(seq_a)))
+    )
     t.add(
         "mamba_host_only",
         core.component_has_host_value_only(leaf_a, MAMBA),
@@ -553,7 +563,9 @@ def _run_script(core, cache, t) -> None:
     core.finish_load_back(leaf_a)
     t.add("device_restored", core.is_full_device_evicted(leaf_a))
     t.sizes("sizes_after_load_back", core)
-    t.match("match_a_after_load_back", core.match_prefix(MatchPrefixParams(key=_key(seq_a))))
+    t.match(
+        "match_a_after_load_back", core.match_prefix(MatchPrefixParams(key=_key(seq_a)))
+    )
 
     # --- device eviction walks ---------------------------------------------- #
     def walk(component, rounds):
@@ -591,9 +603,15 @@ def _run_script(core, cache, t) -> None:
     t.add("excess_path_states", (_frees(device_frees), _frees(host_frees)))
     cache._free_values(device_frees, host_frees)
 
-    t.add("evict_host_full", (cache.evict_host(3 * PAGE, FULL), _host_releases(cache.host_pool_group)))
+    t.add(
+        "evict_host_full",
+        (cache.evict_host(3 * PAGE, FULL), _host_releases(cache.host_pool_group)),
+    )
     cache.host_pool_group.freed.clear()
-    t.add("evict_host_mamba", (cache.evict_host(1, MAMBA), _host_releases(cache.host_pool_group)))
+    t.add(
+        "evict_host_mamba",
+        (cache.evict_host(1, MAMBA), _host_releases(cache.host_pool_group)),
+    )
     t.sizes("sizes_after_host_evict", core)
 
     walk_result = core.walk_for_kv_canary(False, False)
@@ -620,7 +638,11 @@ def _drain(cache, t, label, result) -> None:
     """
     t.add(
         label,
-        (_tracker(result.tracker), _frees(result.device_frees), _frees(result.host_frees)),
+        (
+            _tracker(result.tracker),
+            _frees(result.device_frees),
+            _frees(result.host_frees),
+        ),
     )
     cache._free_values(result.device_frees, result.host_frees)
 
@@ -628,9 +650,7 @@ def _drain(cache, t, label, result) -> None:
 def _host_releases(group) -> list:
     """Pool-group releases, order-normalised: the two cores group the same
     releases into different pool order (KV then Mamba vs Mamba then KV)."""
-    return sorted(
-        (pool, tuple(indices)) for pool, indices in group.freed
-    )
+    return sorted((pool, tuple(indices)) for pool, indices in group.freed)
 
 
 def _action_labels(actions) -> list:
@@ -899,7 +919,12 @@ class TestRustTreeCoreCpuParity(CustomTestCase):
         tokens = list(range(1, PAGE + 1))
 
         _result, _actions = _insert(
-            core, cache, t, tokens, int(slots.alloc(1)[0]), chunked=True,
+            core,
+            cache,
+            t,
+            tokens,
+            int(slots.alloc(1)[0]),
+            chunked=True,
             label="chunked_actions",
         )
         # A chunked insert banks no self-hit, so it must not earn a selective
@@ -1003,9 +1028,13 @@ class TestRustTreeCoreCpuParity(CustomTestCase):
         _drain(cache, t, "pinned", core.drive_host_eviction(FULL, 3 * PAGE))
         cache.host_pool_group.freed.clear()
         core.dec_host_lock_ref(leaf, second.to_dec_params())
-        _drain(cache, t, "after_second_release", core.drive_host_eviction(FULL, 3 * PAGE))
+        _drain(
+            cache, t, "after_second_release", core.drive_host_eviction(FULL, 3 * PAGE)
+        )
         core.dec_host_lock_ref(leaf, first.to_dec_params())
-        _drain(cache, t, "after_first_release", core.drive_host_eviction(FULL, 3 * PAGE))
+        _drain(
+            cache, t, "after_first_release", core.drive_host_eviction(FULL, 3 * PAGE)
+        )
         t.add("host_releases", _host_releases(cache.host_pool_group))
         core.sanity_check([], [])
 
@@ -1062,7 +1091,11 @@ class TestRustTreeCoreCpuParity(CustomTestCase):
     def _mamba_host_only_node(core, cache, t, tokens, host_slot, label):
         """Insert a donated state, back it up, and demote it to host-only."""
         result, _actions = _insert(
-            core, cache, t, tokens, int(cache.req_to_token_pool.mamba_allocator.alloc(1)[0]),
+            core,
+            cache,
+            t,
+            tokens,
+            int(cache.req_to_token_pool.mamba_allocator.alloc(1)[0]),
             label=f"build_{label}",
         )
         node = result.last_device_node

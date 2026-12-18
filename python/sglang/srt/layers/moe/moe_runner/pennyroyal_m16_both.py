@@ -1,9 +1,10 @@
 """C1-C8 selector: verified fused M8 FC1 at the qualified W4 buckets, else M16 base."""
+
 import logging
 
 import torch
 
-from . import penny_m16_base, penny_m8_fc1
+from . import penny_m8_fc1, penny_m16_base
 
 _logger = logging.getLogger(__name__)
 _logged = set()
@@ -21,9 +22,17 @@ def run_moe_w4a4(hidden_states, *args, **kwargs):
     else:
         fc1 = penny_m16_base
     result = fc1.run_moe_w4a4(hidden_states, *args, **kwargs)
-    key = (hidden_states.shape[0], torch.cuda.is_current_stream_capturing(), fc1.__name__)
+    key = (
+        hidden_states.shape[0],
+        torch.cuda.is_current_stream_capturing(),
+        fc1.__name__,
+    )
     if key not in _logged:
         _logged.add(key)
-        _logger.info("PENNY_M8_FC1 rows=%d graph_capture=%s FC1=%s FC2=M16",
-                     key[0], key[1], "M8" if fc1 is penny_m8_fc1 else "M16")
+        _logger.info(
+            "PENNY_M8_FC1 rows=%d graph_capture=%s FC1=%s FC2=M16",
+            key[0],
+            key[1],
+            "M8" if fc1 is penny_m8_fc1 else "M16",
+        )
     return result

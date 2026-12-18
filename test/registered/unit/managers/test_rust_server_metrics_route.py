@@ -251,7 +251,13 @@ class TestRustServerMetricsRoute(CustomTestCase):
         )
 
     def test_the_scrape_re_reads_the_dir(self):
-        counter = ("test_rust_route_tokens", "test_rust_route_tokens_total", (), "t", 3.0)
+        counter = (
+            "test_rust_route_tokens",
+            "test_rust_route_tokens_total",
+            (),
+            "t",
+            3.0,
+        )
         self._boot(self.dir)
         self._write(("counter_1.db", _db([counter])))
         first = requests.get(self._url, timeout=10)
@@ -263,7 +269,17 @@ class TestRustServerMetricsRoute(CustomTestCase):
         self._write(
             (
                 "counter_1.db",
-                _db([("test_rust_route_tokens", "test_rust_route_tokens_total", (), "t", 5.0)]),
+                _db(
+                    [
+                        (
+                            "test_rust_route_tokens",
+                            "test_rust_route_tokens_total",
+                            (),
+                            "t",
+                            5.0,
+                        )
+                    ]
+                ),
             )
         )
         second = requests.get(self._url, timeout=10)
@@ -275,7 +291,9 @@ class TestRustServerMetricsRoute(CustomTestCase):
 
     def test_a_malformed_file_is_generic_and_the_next_scrape_works(self):
         self._boot(self.dir)
-        whole = _db([("test_rust_route_tokens", "test_rust_route_tokens_total", (), "t", 1.0)])
+        whole = _db(
+            [("test_rust_route_tokens", "test_rust_route_tokens_total", (), "t", 1.0)]
+        )
         self._write(("counter_1.db", whole[:12]))
         failed = requests.get(self._url, timeout=10)
         self.assertEqual(failed.status_code, 500)
@@ -298,7 +316,22 @@ class TestRustServerMetricsRoute(CustomTestCase):
         self.assertEqual(failed.text, "metrics collection failed\n")
 
         os.mkdir(self.dir)
-        self._write(("counter_1.db", _db([("test_rust_route_tokens", "test_rust_route_tokens_total", (), "t", 2.0)])))
+        self._write(
+            (
+                "counter_1.db",
+                _db(
+                    [
+                        (
+                            "test_rust_route_tokens",
+                            "test_rust_route_tokens_total",
+                            (),
+                            "t",
+                            2.0,
+                        )
+                    ]
+                ),
+            )
+        )
         recovered = requests.get(self._url, timeout=10)
         self.assertEqual(recovered.status_code, 200)
         self.assertIn(b"test_rust_route_tokens_total 2.0", recovered.content)

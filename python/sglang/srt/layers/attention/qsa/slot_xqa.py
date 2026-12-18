@@ -128,8 +128,7 @@ _LOADER = """          seqOffset,
 _EDITS: Sequence[tuple[str, str]] = (
     (
         "static_assert(inputElemSize >= cacheElemSize);",
-        _PTR_TYPE.strip("\n")
-        + "\n\nstatic_assert(inputElemSize >= cacheElemSize);",
+        _PTR_TYPE.strip("\n") + "\n\nstatic_assert(inputElemSize >= cacheElemSize);",
     ),
     (
         """      HeadPtr<GMemCacheHead const, tokensPerPage, nbPagesPerWarpTile> const src{
@@ -137,10 +136,7 @@ _EDITS: Sequence[tuple[str, str]] = (
           kv_stride_page,       kv_stride_token, kv_stride_head};""",
         """      SlotPtr<GMemCacheHead const> const src{
           cacheList.kCacheVLLM,
-"""
-        + _SLOT_ROW
-        + "\n"
-        + _LOADER,
+""" + _SLOT_ROW + "\n" + _LOADER,
     ),
     (
         """      uint32_t const idxBeam = 0;
@@ -157,10 +153,7 @@ _EDITS: Sequence[tuple[str, str]] = (
           kv_stride_page,       kv_stride_token, kv_stride_head};""",
         """      SlotPtr<GMemCacheHead const> const src{
           cacheList.vCacheVLLM,
-"""
-        + _SLOT_ROW
-        + "\n"
-        + _LOADER,
+""" + _SLOT_ROW + "\n" + _LOADER,
     ),
     (
         """      uint32_t const idxBeam = 0;
@@ -207,7 +200,9 @@ def derive_source() -> tuple[str, str]:
     for anchor, replacement in _EDITS:
         hits = text.count(anchor)
         if hits != 1:
-            raise RuntimeError(f"expected the anchor {anchor!r} exactly once, found {hits}")
+            raise RuntimeError(
+                f"expected the anchor {anchor!r} exactly once, found {hits}"
+            )
         text = text.replace(anchor, replacement)
     loaders = text.count("SlotPtr<GMemCacheHead const> const src{")
     if loaders != 2:
@@ -262,9 +257,13 @@ def build(build_dir: Optional[pathlib.Path] = None) -> Any:
         1,
     )
     if not isinstance(spec, JitSpecNvcc):
-        raise RuntimeError(f"gen_xqa_module returned {type(spec).__name__}, not JitSpecNvcc")
+        raise RuntimeError(
+            f"gen_xqa_module returned {type(spec).__name__}, not JitSpecNvcc"
+        )
     paged = next(i for i, p in enumerate(spec.sources) if p.name == "mha.cu")
-    xqa_dir = spec.sources[paged].parent  # installed data/csrc/xqa, for mha.cu's headers
+    xqa_dir = spec.sources[
+        paged
+    ].parent  # installed data/csrc/xqa, for mha.cu's headers
     includes = [xqa_dir] + [p for p in spec.extra_include_dirs or [] if p != xqa_dir]
     # The content-hashed name keeps this build away from the stock module's JIT
     # directory and AOT artifact, and rebuilds when the emitted source moves.
@@ -329,7 +328,9 @@ def _slot_kernel() -> Callable[..., Any]:
         cols = tl.arange(0, BLOCK)
         # Logical positions, valid ones first then -1. Rows may repeat requests
         # and two rows may share a draft tail, so nothing is deduplicated here.
-        pos = tl.load(indices + row.to(tl.int64) * idx_stride + cols, mask=cols < width, other=-1)
+        pos = tl.load(
+            indices + row.to(tl.int64) * idx_stride + cols, mask=cols < width, other=-1
+        )
         visible = tl.load(seq_lens + row)
         keep = (pos >= 0) & (pos < visible) & (pos < table_width)
         request = tl.load(req_rows + row).to(tl.int64)
@@ -341,7 +342,9 @@ def _slot_kernel() -> Callable[..., Any]:
         )
         ok = keep & (slot >= 0) & (slot < pool_rows)
         dest = tl.cumsum(ok.to(tl.int32), 0) - 1
-        tl.store(slots + row.to(tl.int64) * SLOT_COLS + tl.where(ok, dest, 0), slot, mask=ok)
+        tl.store(
+            slots + row.to(tl.int64) * SLOT_COLS + tl.where(ok, dest, 0), slot, mask=ok
+        )
         total = tl.sum(ok.to(tl.int32), 0)
         tl.store(counts + row, total)
         # Disjoint from the prefix just written: total entries landed below it.
@@ -373,7 +376,11 @@ def resolve(
     comes back with count 0 and a fully masked slot row.
     """
 
-    if indices.ndim != 2 or indices.dtype is not torch.int32 or not indices.is_contiguous():
+    if (
+        indices.ndim != 2
+        or indices.dtype is not torch.int32
+        or not indices.is_contiguous()
+    ):
         raise ValueError("indices must be a contiguous int32 [B, T] tensor")
     batch, width = indices.shape
     if width > MAX_SEQ_LEN:
@@ -441,7 +448,9 @@ def run(
     if not (k.is_contiguous() and v.is_contiguous() and q.is_contiguous()):
         raise ValueError("k, v and q must be contiguous")
     if k.shape[1:] != (NUM_KV_HEADS, HEAD_DIM):
-        raise ValueError(f"expected a [pool_rows, {NUM_KV_HEADS}, {HEAD_DIM}] NHD cache")
+        raise ValueError(
+            f"expected a [pool_rows, {NUM_KV_HEADS}, {HEAD_DIM}] NHD cache"
+        )
     if q.shape[-2:] != (NUM_Q_HEADS, HEAD_DIM) or out.shape != q.shape:
         raise ValueError(f"q and out must be [{q.shape[0]}, {NUM_Q_HEADS}, {HEAD_DIM}]")
     if slots.shape != (q.shape[0], MAX_SEQ_LEN) or slots.dtype is not torch.int32:

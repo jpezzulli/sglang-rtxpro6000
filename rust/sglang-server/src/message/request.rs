@@ -827,11 +827,7 @@ fn flatten_column<T>(column: Vec<Option<Option<T>>>) -> Vec<Option<T>> {
 /// Reject a broadcast whose clones would exceed [`MAX_BROADCAST_CLONE_BYTES`].
 /// `pub(crate)` because the OpenAI chat route broadcasts its own packed
 /// `image_data` across choices and must charge the same budget, not a new one.
-pub(crate) fn check_broadcast_budget(
-    per_clone: usize,
-    n: usize,
-    name: &str,
-) -> Result<(), Error> {
+pub(crate) fn check_broadcast_budget(per_clone: usize, n: usize, name: &str) -> Result<(), Error> {
     // `n == 1` is not a broadcast — there is one value and one prompt, so nothing
     // is duplicated. Charging it here rejected ordinary single requests with a
     // message about a batch they never sent.

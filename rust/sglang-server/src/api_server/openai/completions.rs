@@ -957,7 +957,9 @@ mod tests {
         let (choice1, tx1) = submitted(1, 0, "r1");
         for (tx, rid, reasoning) in [(tx0, "r0", 5u32), (tx1, "r1", 2u32)] {
             tx.send(chunk_counted(rid, "a", false, 3, 1)).await.unwrap();
-            tx.send(chunk_counted(rid, "b", true, 3, reasoning)).await.unwrap();
+            tx.send(chunk_counted(rid, "b", true, 3, reasoning))
+                .await
+                .unwrap();
         }
 
         let response = unary_completion(
@@ -975,8 +977,14 @@ mod tests {
             .await
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["usage"]["prompt_tokens"], 5, "one prompt, counted once");
-        assert_eq!(value["usage"]["completion_tokens"], 4, "two deltas per choice");
+        assert_eq!(
+            value["usage"]["prompt_tokens"], 5,
+            "one prompt, counted once"
+        );
+        assert_eq!(
+            value["usage"]["completion_tokens"], 4,
+            "two deltas per choice"
+        );
         assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
         assert_eq!(
             value["usage"]["completion_tokens_details"]["reasoning_tokens"], 7,
@@ -1031,7 +1039,9 @@ mod tests {
     async fn stream_usage_counts_an_aborted_final_step() {
         let (choice, tx) = submitted(0, 0, "r0");
         let (sibling, sibling_tx) = submitted(1, 1, "r1");
-        tx.send(chunk_counted("r0", "a", false, 1, 1)).await.unwrap();
+        tx.send(chunk_counted("r0", "a", false, 1, 1))
+            .await
+            .unwrap();
         tx.send(ResponseItem::Done(ChunkEvent {
             rid: "r0".into(),
             text: "b".into(),
@@ -1072,19 +1082,32 @@ mod tests {
         )
         .unwrap();
         // The second prompt only starts now, with the turn already over.
-        sibling_tx.send(chunk_counted("r1", "late", true, 4, 9)).await.unwrap();
+        sibling_tx
+            .send(chunk_counted("r1", "late", true, 4, 9))
+            .await
+            .unwrap();
         let frames: Vec<String> = stream.collect().await;
-        assert_eq!(frames.len(), 2, "usage then [DONE], no sibling frame: {frames:?}");
+        assert_eq!(
+            frames.len(),
+            2,
+            "usage then [DONE], no sibling frame: {frames:?}"
+        );
         let usage = serde_json::from_str::<serde_json::Value>(&frames[0]).unwrap();
         assert_eq!(error["error"]["code"], 504, "{error}");
         assert!(error.get("choices").is_none(), "the abort adds no content");
-        assert_eq!(usage["usage"]["completion_tokens"], 2, "only the aborted prompt's two steps");
+        assert_eq!(
+            usage["usage"]["completion_tokens"], 2,
+            "only the aborted prompt's two steps"
+        );
         assert_eq!(usage["usage"]["prompt_tokens"], 5, "one prompt, not two");
         assert_eq!(
             usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3,
             "the sibling's hit 4 is not added to the prompt that never streamed"
         );
-        assert_eq!(usage["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
         assert_eq!(usage["usage"]["reasoning_tokens"], 2);
         assert_eq!(frames[1], "[DONE]");
     }
@@ -1096,7 +1119,9 @@ mod tests {
     #[tokio::test]
     async fn stream_usage_counts_cumulative_counters_once() {
         let (choice, tx) = submitted(0, 0, "r0");
-        tx.send(chunk_counted("r0", "a", false, 3, 1)).await.unwrap();
+        tx.send(chunk_counted("r0", "a", false, 3, 1))
+            .await
+            .unwrap();
         tx.send(chunk_counted("r0", "b", true, 3, 4)).await.unwrap();
 
         let stream = completion_event_stream(
@@ -1117,10 +1142,16 @@ mod tests {
         let usage: serde_json::Value = serde_json::from_str(&frames[frames.len() - 2]).unwrap();
         // A mid-stream frame already knows the reasoning split, and no cache hit.
         assert!(live["usage"]["prompt_tokens_details"].is_null());
-        assert_eq!(live["usage"]["completion_tokens_details"]["reasoning_tokens"], 1);
+        assert_eq!(
+            live["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            1
+        );
         assert_eq!(live["usage"]["reasoning_tokens"], 1);
         assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
-        assert_eq!(usage["usage"]["completion_tokens_details"]["reasoning_tokens"], 4);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            4
+        );
         assert_eq!(usage["usage"]["completion_tokens"], 2);
     }
 
@@ -1132,8 +1163,12 @@ mod tests {
         let (choice0, tx0) = submitted(0, 0, "r0");
         let (choice1, tx1) = submitted(1, 0, "r1");
         // Choice 1 arrives and finishes first, with a different cache hit.
-        tx1.send(chunk_counted("r1", "y", true, 8, 2)).await.unwrap();
-        tx0.send(chunk_counted("r0", "x", true, 3, 1)).await.unwrap();
+        tx1.send(chunk_counted("r1", "y", true, 8, 2))
+            .await
+            .unwrap();
+        tx0.send(chunk_counted("r0", "x", true, 3, 1))
+            .await
+            .unwrap();
 
         let stream = completion_event_stream(
             vec![choice0, choice1],
@@ -1152,7 +1187,10 @@ mod tests {
         let usage: serde_json::Value = serde_json::from_str(&frames[frames.len() - 2]).unwrap();
         assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
         assert_eq!(usage["usage"]["completion_tokens"], 2);
-        assert_eq!(usage["usage"]["completion_tokens_details"]["reasoning_tokens"], 3);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
     }
 
     /// The same lifetime rule on the legacy route: the error ends the turn, so the
@@ -1162,7 +1200,9 @@ mod tests {
     async fn stream_error_ends_the_turn_and_reports_only_measured_output() {
         let (choice, tx) = submitted(0, 0, "r0");
         let (sibling, sibling_tx) = submitted(1, 1, "r1");
-        tx.send(chunk_counted("r0", "a", false, 3, 2)).await.unwrap();
+        tx.send(chunk_counted("r0", "a", false, 3, 2))
+            .await
+            .unwrap();
         tx.send(ResponseItem::Error(Error::Internal("backend died".into())))
             .await
             .unwrap();
@@ -1187,23 +1227,40 @@ mod tests {
         .unwrap();
         // Only now does the sibling report, with the turn already failed and its
         // sender still alive.
-        sibling_tx.send(chunk_counted("r1", "late", true, 8, 9)).await.unwrap();
+        sibling_tx
+            .send(chunk_counted("r1", "late", true, 8, 9))
+            .await
+            .unwrap();
         let frames = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             stream.collect::<Vec<String>>(),
         )
-            .await
-            .expect("the error ends the stream without waiting for the sibling");
-        assert_eq!(frames.len(), 2, "the requested usage, then DONE: {frames:?}");
+        .await
+        .expect("the error ends the stream without waiting for the sibling");
+        assert_eq!(
+            frames.len(),
+            2,
+            "the requested usage, then DONE: {frames:?}"
+        );
         assert_eq!(error["error"]["code"], 500, "{error}");
         let usage = serde_json::from_str::<serde_json::Value>(&frames[0]).unwrap();
-        assert_eq!(usage["usage"]["completion_tokens"], 1, "only the measured step");
+        assert_eq!(
+            usage["usage"]["completion_tokens"], 1,
+            "only the measured step"
+        );
         assert_eq!(usage["usage"]["prompt_tokens"], 5);
         assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
-        assert_eq!(usage["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
         // The sibling's queued frame never reached the loop at all, so no text and no
         // second prompt after the error.
-        assert!(!frames[0].contains("late"), "no content after the error: {}", frames[0]);
+        assert!(
+            !frames[0].contains("late"),
+            "no content after the error: {}",
+            frames[0]
+        );
         assert_eq!(frames[1], "[DONE]");
 
         // Nothing measured, so nothing claimed.
@@ -1224,10 +1281,11 @@ mod tests {
         futures::pin_mut!(stream);
         let frames: Vec<String> = stream.collect().await;
         assert_eq!(frames.len(), 2, "truncation error then DONE: {frames:?}");
-        assert!(serde_json::from_str::<serde_json::Value>(&frames[0])
-            .unwrap()["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("truncated before completion")));
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&frames[0]).unwrap()["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("truncated before completion"))
+        );
         assert_eq!(frames[1], "[DONE]");
     }
 }

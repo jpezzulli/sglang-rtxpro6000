@@ -177,7 +177,6 @@ class TestHistoryIsRequestLocal(CustomTestCase):
         self.assertTrue(torch.equal(scaling[0], torch.ones(VOCAB_SIZE)))
         self.assertEqual(scaling[1, ROOT].item(), 1.5)
 
-
     def test_release_gives_the_row_back_and_replay_refills_it(self):
         # Thegrid's leak: alloc, then the retraction / terminal-OOM / abort release,
         # left the index on the request and the row live, so every released request
@@ -188,7 +187,9 @@ class TestHistoryIsRequestLocal(CustomTestCase):
         b = _req(2, frequency_penalty=1.0, output_ids=[REPEAT])
         _admit(pool, a)
         _admit(pool, b)
-        StepPenalties.build([a], pool).commit(torch.tensor([BONUS]))  # host never saw it
+        StepPenalties.build([a], pool).commit(
+            torch.tensor([BONUS])
+        )  # host never saw it
         index, other = a.penalty_index, b.penalty_index
         self.assertEqual(pool.num_indices, 2)
 
@@ -227,6 +228,7 @@ class TestHistoryIsRequestLocal(CustomTestCase):
         fresh = _req(4, frequency_penalty=1.0, output_ids=[REPEAT])
         _admit(pool, fresh)
         self.assertEqual(fresh.penalty_index, 0)
+
 
 @unittest.skipUnless(
     KERNEL_REGISTRY, "the srt speculative chain needs the kernel registry"
@@ -287,7 +289,11 @@ class TestVerifyWiring(CustomTestCase):
             # The real verifier writes this buffer; eagle_utils allocates it with
             # torch.empty, so a mock that leaves it alone returns uninitialized ints.
             kwargs["accept_token_num"].zero_()
-            return kwargs["predicts"], kwargs["accept_index"], kwargs["accept_token_num"]
+            return (
+                kwargs["predicts"],
+                kwargs["accept_index"],
+                kwargs["accept_token_num"],
+            )
 
         logits = torch.zeros(len(block[0]), VOCAB_SIZE)
         with mock.patch.object(

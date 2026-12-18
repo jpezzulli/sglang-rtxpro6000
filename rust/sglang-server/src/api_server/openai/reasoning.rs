@@ -129,7 +129,6 @@ impl ReasoningStreamSplitter {
     }
 }
 
-
 /// Internal selector for the prompt-prefilled Qwen3 path: the generation
 /// suffix already emitted the reasoning opener, so reasoning starts ON, and
 /// a genuine tool envelope may interrupt it without an explicit reasoning
@@ -310,7 +309,11 @@ fn function_header_confirmed(after: &str) -> Option<bool> {
     let name_end = rest.find('\x3e');
     let partial = &rest[..name_end.unwrap_or(rest.len())];
     if partial.is_empty() {
-        return if name_end.is_none() { None } else { Some(false) };
+        return if name_end.is_none() {
+            None
+        } else {
+            Some(false)
+        };
     }
     if partial
         .chars()
@@ -421,7 +424,11 @@ fn opener_swallow_decision(buffer: &str) -> Option<bool> {
     }
     if bytes.len() < open.len() {
         // Still a strict prefix of the delimiter: the decision must wait.
-        return if open.starts_with(bytes) { None } else { Some(false) };
+        return if open.starts_with(bytes) {
+            None
+        } else {
+            Some(false)
+        };
     }
     Some(bytes[..open.len()] == *open)
 }
@@ -457,7 +464,8 @@ fn find_unquoted(text: &str, quoted: &[bool], needle: &str, from: usize) -> Opti
 }
 
 fn find_plain(text: &str, needle: &str, from: usize) -> Option<usize> {
-    text.get(from..).and_then(|rest| rest.find(needle).map(|at| from + at))
+    text.get(from..)
+        .and_then(|rest| rest.find(needle).map(|at| from + at))
 }
 
 #[derive(Clone, Default)]
@@ -649,7 +657,10 @@ mod tests {
     #[test]
     fn prompt_opened_closed_answer_routes_remainder() {
         let mut opened = Qwen3PromptOpened::new();
-        assert_eq!(opened.push("plan it"), ("plan it".to_string(), String::new()));
+        assert_eq!(
+            opened.push("plan it"),
+            ("plan it".to_string(), String::new())
+        );
         assert_eq!(
             opened.push("\x3c/think\x3eThe answer"),
             (String::new(), "The answer".to_string())
@@ -663,7 +674,10 @@ mod tests {
     #[test]
     fn prompt_opened_implicit_close_across_chunks() {
         let mut opened = Qwen3PromptOpened::new();
-        assert_eq!(opened.push("think this\x3ctool"), ("think this".to_string(), String::new()));
+        assert_eq!(
+            opened.push("think this\x3ctool"),
+            ("think this".to_string(), String::new())
+        );
         assert_eq!(
             opened.push("_call>\n\x3cfunctio"),
             (String::new(), String::new()),
@@ -671,7 +685,10 @@ mod tests {
         );
         let (reasoning, normal) = opened.push("n=calc\x3e\n\x3cparameter=x\x3e42");
         assert_eq!(reasoning, "");
-        assert_eq!(normal, "\x3ctool_call\x3e\n\x3cfunction=calc\x3e\n\x3cparameter=x\x3e42");
+        assert_eq!(
+            normal,
+            "\x3ctool_call\x3e\n\x3cfunction=calc\x3e\n\x3cparameter=x\x3e42"
+        );
         assert_eq!(opened.finish(), (String::new(), String::new()));
     }
 
@@ -706,10 +723,16 @@ mod tests {
             "see `\x3ctool_call\x3e\n\x3cfunction=x\x3e\x3c/function\x3e` for the shape\x3c/think\x3eanswer",
             &[],
         );
-        assert_eq!(reasoning, "see `\x3ctool_call\x3e\n\x3cfunction=x\x3e\x3c/function\x3e` for the shape");
+        assert_eq!(
+            reasoning,
+            "see `\x3ctool_call\x3e\n\x3cfunction=x\x3e\x3c/function\x3e` for the shape"
+        );
         assert_eq!(normal, "answer");
         let mut opened = Qwen3PromptOpened::new();
-        assert_eq!(opened.push("\x3cthink\x3emore"), ("more".to_string(), String::new()));
+        assert_eq!(
+            opened.push("\x3cthink\x3emore"),
+            ("more".to_string(), String::new())
+        );
     }
 
     /// R4#1: a multi-byte character straddling the function header's length
@@ -721,7 +744,10 @@ mod tests {
             "note \x3ctool_call\x3eabcdefghi\u{e9} is not a header at all",
             &[],
         );
-        assert_eq!(reasoning, "note \x3ctool_call\x3eabcdefghi\u{e9} is not a header at all");
+        assert_eq!(
+            reasoning,
+            "note \x3ctool_call\x3eabcdefghi\u{e9} is not a header at all"
+        );
         assert_eq!(normal, "");
     }
 

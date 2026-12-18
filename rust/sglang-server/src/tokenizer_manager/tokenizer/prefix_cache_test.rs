@@ -46,7 +46,8 @@ impl FlashNext {
             Path::new(path).is_file() && Path::new(path).file_name().unwrap() == "tokenizer.json",
             "supply the local Flash-Next tokenizer.json"
         );
-        let reference = DynamoTokenizer::new(load_tokenizer(Some(path), None, false).unwrap().unwrap());
+        let reference =
+            DynamoTokenizer::new(load_tokenizer(Some(path), None, false).unwrap().unwrap());
         let auto_specials = reference.auto_specials();
         let inner = create_tokenizer_from_file_with_options(
             path,
@@ -198,7 +199,14 @@ fn check_budget(model: &FlashNext) {
         let boundary = format!("Case {id}: {body}<|im_start|>");
         boundary_bytes += model.encode(&boundary).len() * size_of::<u32>();
         let text = format!("{boundary}assistant\n");
-        check_encode(model, &cache, &observer, "over-budget unique prompt", &text, "");
+        check_encode(
+            model,
+            &cache,
+            &observer,
+            "over-budget unique prompt",
+            &text,
+            "",
+        );
     }
     let stats = cache.cache_stats();
     assert!(boundary_bytes > 4 * SMALL_BUDGET);
@@ -228,7 +236,11 @@ fn check_workers(model: &FlashNext) {
             cache.encode(&base)
         });
         let (fresh, next) = first.join().unwrap();
-        (fresh.unwrap(), next.unwrap(), second.join().unwrap().unwrap())
+        (
+            fresh.unwrap(),
+            next.unwrap(),
+            second.join().unwrap().unwrap(),
+        )
     });
     let base_ids = model.encode(&base);
     let grown_ids = model.encode(&grown);
@@ -263,18 +275,21 @@ fn time_encode(encode: impl FnOnce() -> Vec<i32>) -> (Vec<i32>, Duration) {
 }
 
 fn benchmark(model: &FlashNext, label: &str, prompts: &[String]) {
-    assert!(prompts.len() >= 3, "supply a base prompt and at least two follow-ups");
+    assert!(
+        prompts.len() >= 3,
+        "supply a base prompt and at least two follow-ups"
+    );
     let (cache, observer) = model.cache(BUDGET);
-    let cases = [("cold", 0), ("repeat", 0)].into_iter().chain(
-        prompts.windows(2).enumerate().map(|(i, pair)| {
+    let cases = [("cold", 0), ("repeat", 0)]
+        .into_iter()
+        .chain(prompts.windows(2).enumerate().map(|(i, pair)| {
             let kind = if pair[1].len() > pair[0].len() && pair[1].starts_with(&pair[0]) {
                 "growing"
             } else {
                 "follow-up"
             };
             (kind, i + 1)
-        }),
-    );
+        }));
     let mut cases: Vec<_> = cases
         .map(|(kind, index)| (kind, index, Vec::new(), Vec::new()))
         .collect();
@@ -284,7 +299,10 @@ fn benchmark(model: &FlashNext, label: &str, prompts: &[String]) {
     for (kind, i, _, _) in &cases {
         assert_ids(kind, &encode_cached(&cache, &prompts[*i]), &expected[*i]);
         let usage = observer.try_recv().unwrap();
-        assert_eq!(usage.cached_tokens + usage.uncached_tokens, expected[*i].len());
+        assert_eq!(
+            usage.cached_tokens + usage.uncached_tokens,
+            expected[*i].len()
+        );
     }
 
     println!(
@@ -366,9 +384,23 @@ fn flash_next_prefix_cache_experiment() {
                 "<|im_start|>user\nCompare these traces.\n{records}<|im_end|>\n<|im_start|>assistant\nI found the overlapping prefix.<|im_end|>\n"
             ));
         }
-        let base = format!("{history}<|im_start|>user\nSummarize the findings.<|im_end|>\n{GENERATION_PREFIX}");
-        let turn1 = grow_chat(&base, "The warm requests share a prefix.", "What is the impact?");
-        let turn2 = grow_chat(&turn1, "The tail still needs to be encoded.", "Give one example.");
-        benchmark(&model, "synthetic rendered-style workload", &[base, turn1, turn2]);
+        let base = format!(
+            "{history}<|im_start|>user\nSummarize the findings.<|im_end|>\n{GENERATION_PREFIX}"
+        );
+        let turn1 = grow_chat(
+            &base,
+            "The warm requests share a prefix.",
+            "What is the impact?",
+        );
+        let turn2 = grow_chat(
+            &turn1,
+            "The tail still needs to be encoded.",
+            "Give one example.",
+        );
+        benchmark(
+            &model,
+            "synthetic rendered-style workload",
+            &[base, turn1, turn2],
+        );
     }
 }

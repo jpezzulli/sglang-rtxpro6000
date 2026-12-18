@@ -80,9 +80,11 @@ class FakeTokenizer:
                 return ""
             if isinstance(content, list):
                 return "".join(
-                    part.get("text", part.get("type", ""))
-                    if isinstance(part, dict)
-                    else str(part)
+                    (
+                        part.get("text", part.get("type", ""))
+                        if isinstance(part, dict)
+                        else str(part)
+                    )
                     for part in content
                 )
             return str(content)
@@ -257,10 +259,17 @@ class TestChatPromptIds(PromptIdsTestCase):
                 )
                 result = chat._process_messages(request, is_multimodal=True)
                 self.assert_keeps_text_route(
-                    result, self._adapted(chat, self._request(
-                        messages=[*MESSAGES, {"role": "assistant", "content": prefix}],
-                        continue_final_message=True,
-                    ))
+                    result,
+                    self._adapted(
+                        chat,
+                        self._request(
+                            messages=[
+                                *MESSAGES,
+                                {"role": "assistant", "content": prefix},
+                            ],
+                            continue_final_message=True,
+                        ),
+                    ),
                 )
 
     def test_real_media_keeps_text_route_and_dispatches(self):
@@ -322,9 +331,7 @@ class TestResponsesPromptIds(PromptIdsTestCase):
         )
         self.assertEqual(prompts, [result.prompt_ids])
         self.assertEqual(engine_prompts, [result.prompt_ids])
-        self.assert_reuses_ids(
-            result, rendered="<|user|>Prove it.<|assistant|>"
-        )
+        self.assert_reuses_ids(result, rendered="<|user|>Prove it.<|assistant|>")
 
     def test_media_input_keeps_text_route(self):
         responses = serve_responses(self.tokenizer)

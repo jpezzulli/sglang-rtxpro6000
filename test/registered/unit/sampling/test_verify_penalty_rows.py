@@ -246,7 +246,9 @@ class TestVerifyRowsMatchSequential(CustomTestCase):
         for i, req in enumerate(reqs):
             req.penalty_index = None
             rng = random.Random(i)
-            req.output_ids = [rng.choice([ROOT, REPEAT, FAR, 4999]) for _ in range(i % 9)]
+            req.output_ids = [
+                rng.choice([ROOT, REPEAT, FAR, 4999]) for _ in range(i % 9)
+            ]
         case = _setup(torch.bfloat16, 12, True, 7, reqs=reqs)
         expected = _expected(case.logits, case.reqs, case.tokens, case.parents)
         logits = case.logits.clone()
@@ -404,7 +406,9 @@ class TestGate(CustomTestCase):
 
         batch = SimpleNamespace(
             spec_algorithm=(
-                None if algorithm is None else SpeculativeAlgorithm.from_string(algorithm)
+                None
+                if algorithm is None
+                else SpeculativeAlgorithm.from_string(algorithm)
             ),
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(architectures=[arch]),
@@ -413,12 +417,14 @@ class TestGate(CustomTestCase):
         )
         spec = SimpleNamespace(
             speculative_eagle_topk=topk,
-            speculative_draft_model_path=model_path if draft_path is None else draft_path,
+            speculative_draft_model_path=(
+                model_path if draft_path is None else draft_path
+            ),
         )
         disagg = SimpleNamespace(disaggregation_mode=disaggregation)
-        with mock.patch("sglang.srt.runtime_context.get_spec", return_value=spec), mock.patch(
-            "sglang.srt.runtime_context.get_disagg", return_value=disagg
-        ):
+        with mock.patch(
+            "sglang.srt.runtime_context.get_spec", return_value=spec
+        ), mock.patch("sglang.srt.runtime_context.get_disagg", return_value=disagg):
             return owned_by_penalty_pool(batch)
 
     def test_the_maintained_recipe(self):
@@ -459,7 +465,9 @@ class TestGate(CustomTestCase):
                 model_path="/m",
             ),
         )
-        with mock.patch("sglang.srt.runtime_context.get_disagg", side_effect=AssertionError):
+        with mock.patch(
+            "sglang.srt.runtime_context.get_disagg", side_effect=AssertionError
+        ):
             self.assertFalse(owned_by_penalty_pool(batch))
 
     def test_the_verify_kernel_capability_is_lazy_and_queried_once(self):
@@ -471,19 +479,23 @@ class TestGate(CustomTestCase):
 
         from sglang.srt.sampling import penalties
 
-        with mock.patch.object(penalties, "_has_verify_kernel", None), mock.patch.object(
-            penalties, "_is_cuda", True
-        ), mock.patch.object(penalties, "get_device_sm", return_value=120) as queried:
+        with mock.patch.object(
+            penalties, "_has_verify_kernel", None
+        ), mock.patch.object(penalties, "_is_cuda", True), mock.patch.object(
+            penalties, "get_device_sm", return_value=120
+        ) as queried:
             self.assertTrue(penalties.verify_kernel_supported())
             self.assertTrue(penalties.verify_kernel_supported())
         self.assertEqual(queried.call_count, 1)
-        with mock.patch.object(penalties, "_has_verify_kernel", None), mock.patch.object(
-            penalties, "_is_cuda", False
-        ), mock.patch.object(penalties, "get_device_sm", side_effect=AssertionError):
-            self.assertFalse(penalties.verify_kernel_supported())
-        with mock.patch.object(penalties, "_has_verify_kernel", False), mock.patch.object(
+        with mock.patch.object(
+            penalties, "_has_verify_kernel", None
+        ), mock.patch.object(penalties, "_is_cuda", False), mock.patch.object(
             penalties, "get_device_sm", side_effect=AssertionError
         ):
+            self.assertFalse(penalties.verify_kernel_supported())
+        with mock.patch.object(
+            penalties, "_has_verify_kernel", False
+        ), mock.patch.object(penalties, "get_device_sm", side_effect=AssertionError):
             self.assertFalse(penalties.verify_kernel_supported())
 
 

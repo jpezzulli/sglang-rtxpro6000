@@ -2,7 +2,7 @@
 //! `POST /v1/messages/count_tokens`) over the shared Chat path.
 //!
 //! The wire types are the already-installed `dynamo-protocols` Anthropic module
-//! (`types::anthropic`), so nothing here re-declares the protocol: the request,
+//! (`types::anthropic`), so nothing here redeclares the protocol: the request,
 //! every content block, the reply, the SSE events and the error envelope are
 //! those types. `entrypoints/anthropic/serving.py` is the behavioural reference
 //! (the translation, the event sequence and its error handling) and upstream
@@ -105,8 +105,8 @@ use super::app::AppState;
 use super::guard::AbortGuard;
 use super::openai::{
     SamplingDefaults, chat_event_stream, chat_sampling, chat_tools, dynamo_tool_choice,
-    prepare_chat_request_with_kwargs, reasoning_for_prompt, submit_generation,
-    unix_seconds_u32, unary_chat,
+    prepare_chat_request_with_kwargs, reasoning_for_prompt, submit_generation, unary_chat,
+    unix_seconds_u32,
 };
 use crate::message::ids::Rid;
 use crate::message::request::GenerateRequest;
@@ -282,7 +282,11 @@ fn decode(mut raw: Value) -> Result<Decoded, Failure> {
         .transpose()?;
     let request: AnthropicCreateMessageRequest = serde_json::from_value(raw.clone())
         .map_err(|error| Failure::invalid(format!("invalid request: {error}")))?;
-    Ok(Decoded { request, top_k, raw })
+    Ok(Decoded {
+        request,
+        top_k,
+        raw,
+    })
 }
 
 /// `top_k` as the shared Chat sampling chain takes it: an integer, or a numeric
@@ -292,7 +296,11 @@ fn decode(mut raw: Value) -> Result<Decoded, Failure> {
 fn parse_top_k(value: Value) -> Result<i64, Failure> {
     value
         .as_i64()
-        .or_else(|| value.as_str().and_then(|text| text.trim().parse::<i64>().ok()))
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|text| text.trim().parse::<i64>().ok())
+        })
         .ok_or_else(|| Failure::invalid("top_k must be an integer"))
 }
 
@@ -311,7 +319,11 @@ fn reject_input(raw: &Value) -> Result<(), Failure> {
                 }
             }
         }
-        Some(_) => return Err(Failure::invalid("system must be a string or a list of blocks")),
+        Some(_) => {
+            return Err(Failure::invalid(
+                "system must be a string or a list of blocks",
+            ));
+        }
     }
     match raw.get("messages") {
         Some(Value::Array(messages)) => {
@@ -429,7 +441,9 @@ const SUPPORTED_BLOCKS: [&str; 5] = [
 ];
 
 fn part_kind(part: &Value) -> &str {
-    part.get("type").and_then(Value::as_str).unwrap_or("unknown block")
+    part.get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown block")
 }
 
 // ---------------------------------------------------------------------------
@@ -546,7 +560,9 @@ fn translate(
                 AnthropicContentBlock::Text { text, .. } => {
                     parts.push(json!({"type": "text", "text": text}));
                 }
-                AnthropicContentBlock::ToolUse { id, name, input, .. } => {
+                AnthropicContentBlock::ToolUse {
+                    id, name, input, ..
+                } => {
                     if !input.is_object() {
                         return Err(Failure::invalid("tool_use.input must be an object"));
                     }
@@ -646,9 +662,7 @@ fn translate(
                 )));
             }
             None => {
-                return Err(Failure::invalid(
-                    "output_config.effort must be a string",
-                ));
+                return Err(Failure::invalid("output_config.effort must be a string"));
             }
         }
     }
@@ -835,7 +849,10 @@ fn tool_result_text(content: &Option<ToolResultContent>) -> Result<String, Failu
                     }
                     ToolResultContentBlock::Other(value) => {
                         return Err(unsupported(
-                            value.get("type").and_then(Value::as_str).unwrap_or("unknown block"),
+                            value
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown block"),
                         ));
                     }
                 }
@@ -969,11 +986,7 @@ struct Turn {
 }
 
 /// Render and submit the turn, exactly as the chat route does for `n = 1`.
-async fn run(
-    state: &AppState,
-    decoded: &Decoded,
-    stream: bool,
-) -> Result<Turn, Failure> {
+async fn run(state: &AppState, decoded: &Decoded, stream: bool) -> Result<Turn, Failure> {
     if state.chat_formatter.is_none() {
         return Err(Failure::invalid("this model has no usable chat template"));
     }
@@ -1444,9 +1457,7 @@ impl StreamState {
         if !self.had_content && self.finish_reason.is_none() {
             // The backend dropped the stream silently: say so, rather than
             // reporting an empty message a client would read as an answer.
-            tracing::warn!(
-                "stream produced no content and no finish_reason; emitting api_error"
-            );
+            tracing::warn!("stream produced no content and no finish_reason; emitting api_error");
             events.push(AnthropicStreamEvent::Error {
                 error: AnthropicErrorBody {
                     error_type: "api_error".to_owned(),

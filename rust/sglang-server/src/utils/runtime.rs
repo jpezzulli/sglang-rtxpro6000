@@ -176,9 +176,8 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
     // worker path (which encodes the placeholder-expanded prompt itself). The
     // pool additionally gets the opt-in rendered-prompt token reuse (see
     // `tokenizer::prefix_cache`); one backend — one token budget — per server.
-    let text_tokenizer: Option<Arc<dyn tokenizer::TextTokenizer>> = dyn_tokenizer
-        .as_ref()
-        .map(|t| {
+    let text_tokenizer: Option<Arc<dyn tokenizer::TextTokenizer>> =
+        dyn_tokenizer.as_ref().map(|t| {
             tokenizer::prefix_cache::text_backend(
                 t,
                 // The same source `load_tokenizer` used; empty is skip-only.
@@ -657,10 +656,8 @@ mod tests {
 
         let client = std::thread::spawn(move || {
             let mut conn = std::net::TcpStream::connect(addr).expect("connect");
-            conn.write_all(
-                b"GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
-            )
-            .unwrap();
+            conn.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .unwrap();
             conn.flush().unwrap();
             // The handler is aborted with the shutdown, so the answer may not
             // come back: only the timing and the port below are under test.

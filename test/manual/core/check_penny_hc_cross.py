@@ -129,9 +129,9 @@ class _HC:
 
     def _boundary(self, method, block_output, residuals):
         self.calls.add(f"{self.name}.{method}", block_output, residuals)
-        assert isinstance(residuals, tuple) and len(residuals) == 2, (
-            f"{method} takes the residual pair `combine` would have taken, in order"
-        )
+        assert (
+            isinstance(residuals, tuple) and len(residuals) == 2
+        ), f"{method} takes the residual pair `combine` would have taken, in order"
         assert block_output.width == HS, f"{method} consumes the block, never a pack"
 
     def combine(self, block_output, residuals):
@@ -230,9 +230,9 @@ def _walk(model, ns, diagnostics=None):
     for i, layer in enumerate(model.layers):
         defer = decide(model, i, hidden.shape[0], diagnostics)
         hidden, residual = consume(layer, hidden, residual, BATCH, ple_batch=BATCH)
-        assert not isinstance(residual, ns["_PendingHCCombine"]), (
-            "a hand-off is consumed by the layer it was handed to, exactly once"
-        )
+        assert not isinstance(
+            residual, ns["_PendingHCCombine"]
+        ), "a hand-off is consumed by the layer it was handed to, exactly once"
         hidden = layer.attn_hyper_connection.combine(hidden, residual)
         hidden, residual = layer.mlp_hyper_connection.mix(hidden)
         handoff, hidden, residual = residual, *produce(
@@ -243,9 +243,9 @@ def _walk(model, ns, diagnostics=None):
             continue
         deferred.append(i)
         assert isinstance(residual, ns["_PendingHCCombine"]), i
-        assert residual.hc is layer.mlp_hyper_connection, (
-            "the pending carries the layer that produced it"
-        )
+        assert (
+            residual.hc is layer.mlp_hyper_connection
+        ), "the pending carries the layer that produced it"
         assert residual.residuals == handoff, "the same pair, in the same order"
     assert not isinstance(residual, ns["_PendingHCCombine"]), "none escapes the forward"
     assert hidden.width == PACKED, "the model still returns the packed HC state"
@@ -391,9 +391,9 @@ def check_branches_are_consistent():
             and getattr(node.func, "attr", "") == "_postprocess_qwen4_exp_layer"
         )
         assert not call.keywords and len(call.args) == 4, cls.name
-        assert ast.unparse(call.args[3]) == "kwargs.get('defer_hc_combine', False)", (
-            f"{cls.name} must hand the loop's hint to the shared postprocess"
-        )
+        assert (
+            ast.unparse(call.args[3]) == "kwargs.get('defer_hc_combine', False)"
+        ), f"{cls.name} must hand the loop's hint to the shared postprocess"
     loop = src[src.index("for i in range(self.start_layer, self.end_layer):") :]
     loop = loop[: loop.index("_commit_ple_batch(")]
     assert loop.count("_hc_defer_to_next_layer") == 1, "one decision per transition"
@@ -418,9 +418,9 @@ def check_gate_order_and_bare_layers():
         (ROWS, 2, "TP2"),
     ):
         ns = _namespace(_Calls(), flag, tp, False)
-        assert not ns["_hc_defer_to_next_layer"](bare, 1, ROWS, None), (
-            f"{why}: no layer attribute, no index read ({ns['_reads']})"
-        )
+        assert not ns["_hc_defer_to_next_layer"](
+            bare, 1, ROWS, None
+        ), f"{why}: no layer attribute, no index read ({ns['_reads']})"
         assert set(ns["_reads"]) == (
             {"forward"} if tp == 1 else {"forward", "parallel"}
         ), f"{why}: the flag is read, and TP only once the flag says candidate"
@@ -439,9 +439,9 @@ def check_gate_order_and_bare_layers():
         end_layer=N_LAYERS,
         _dflash_completed_layer_ids=(),
     )
-    assert not ns["_hc_defer_to_next_layer"](empty, 1, ROWS, None), (
-        "a layer with no hyper-connection has no split pair to fold into"
-    )
+    assert not ns["_hc_defer_to_next_layer"](
+        empty, 1, ROWS, None
+    ), "a layer with no hyper-connection has no split pair to fold into"
     print("gate order: flag before layers/TP; a layer without an HC declines")
 
 

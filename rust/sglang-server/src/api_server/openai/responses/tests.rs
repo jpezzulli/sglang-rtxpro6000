@@ -36,11 +36,11 @@ use tokio::task::JoinHandle;
 use tower::util::ServiceExt;
 
 use super::super::{AppState, routes};
+use super::tools::{declared_tools, replayed_identities};
 use super::{
     ToolIdentities, chat_messages, decode_custom_tool_input, decode_custom_tool_input_prefix,
     encode_custom_tool_input, plan, response_events,
 };
-use super::tools::{declared_tools, replayed_identities};
 use crate::api_server::openai::test_utils::{
     app_state, body_json, chatml_formatter, chunk, chunk_counted, chunk_finishing, mock_scheduler,
     post_json, senders, senders_closed, take_generate,
@@ -114,10 +114,13 @@ fn events(text: &str) -> Vec<(String, Value)> {
 }
 
 async fn read_all(response: Response) -> String {
-    let bytes = tokio::time::timeout(Duration::from_secs(5), axum::body::to_bytes(response.into_body(), 1 << 20))
-        .await
-        .expect("the responses stream stalled")
-        .unwrap();
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(5),
+        axum::body::to_bytes(response.into_body(), 1 << 20),
+    )
+    .await
+    .expect("the responses stream stalled")
+    .unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
@@ -190,7 +193,10 @@ fn replayed_reasoning_summary_survives_alongside_a_function_call() {
     assert_eq!(turns[1]["reasoning_content"], "because it is cold");
     assert_eq!(turns[1]["tool_calls"].as_array().unwrap().len(), 1);
     // Object arguments normalize to the JSON string the chat core expects.
-    assert_eq!(turns[1]["tool_calls"][0]["function"]["arguments"], r#"{"city":"Paris"}"#);
+    assert_eq!(
+        turns[1]["tool_calls"][0]["function"]["arguments"],
+        r#"{"city":"Paris"}"#
+    );
     assert_eq!(
         turns[2],
         json!({"role": "tool", "tool_call_id": "call_1", "content": "3C"})
@@ -230,17 +236,23 @@ fn system_and_developer_entries_coalesce_into_one_leading_turn() {
 #[tokio::test]
 async fn unary_turn_round_trips_through_the_mock_scheduler() {
     let (senders, mock) = mock_scheduler();
-    let served = post(app(senders, None), json!({
-        "model": "model",
-        "instructions": "be brief",
-        "input": "capital of France?",
-        "max_output_tokens": 10,
-    }))
+    let served = post(
+        app(senders, None),
+        json!({
+            "model": "model",
+            "instructions": "be brief",
+            "input": "capital of France?",
+            "max_output_tokens": 10,
+        }),
+    )
     .await;
 
     let (rid, sink, generate) = take_generate(&mock).await;
     let prompt = generate.text.unwrap_or_default();
-    assert!(prompt.contains("be brief"), "instructions missing: {prompt}");
+    assert!(
+        prompt.contains("be brief"),
+        "instructions missing: {prompt}"
+    );
     assert!(
         prompt.contains("capital of France?"),
         "input missing: {prompt}"
@@ -319,14 +331,23 @@ async fn unary_turn_reports_the_real_cached_and_reasoning_counts() {
             .unwrap();
 
         let value = body_json(served.await.unwrap()).await;
-        assert_eq!(value["usage"]["input_tokens"], 5, "{with_chat_cache_report}");
+        assert_eq!(
+            value["usage"]["input_tokens"], 5,
+            "{with_chat_cache_report}"
+        );
         assert_eq!(value["usage"]["output_tokens"], 2);
         assert_eq!(
             value["usage"]["input_tokens_details"]["cached_tokens"], 2,
             "the Responses route reports the hit whichever way chat was launched"
         );
-        assert_eq!(value["usage"]["input_tokens_details"]["cache_write_tokens"], 0);
-        assert_eq!(value["usage"]["output_tokens_details"]["reasoning_tokens"], 5);
+        assert_eq!(
+            value["usage"]["input_tokens_details"]["cache_write_tokens"],
+            0
+        );
+        assert_eq!(
+            value["usage"]["output_tokens_details"]["reasoning_tokens"],
+            5
+        );
         assert_eq!(value["usage"]["total_tokens"], 7);
     }
 }
@@ -344,7 +365,10 @@ async fn streamed_usage_maps_both_detail_objects() {
             json!({"cached_tokens": 2, "audio_tokens": null}),
             json!({"cached_tokens": 2, "cache_write_tokens": 0}),
         ),
-        (Value::Null, json!({"cached_tokens": 0, "cache_write_tokens": 0})),
+        (
+            Value::Null,
+            json!({"cached_tokens": 0, "cache_write_tokens": 0}),
+        ),
     ] {
         let turn = plan(&app_state(senders()), &json!({"input": "hi"}))
             .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -367,8 +391,9 @@ async fn streamed_usage_maps_both_detail_objects() {
             .to_string(),
             "[DONE]".to_owned(),
         ]);
-        let seen: Vec<(String, Value)> =
-            super::response_events(turn, chunks, Some(receiver)).collect().await;
+        let seen: Vec<(String, Value)> = super::response_events(turn, chunks, Some(receiver))
+            .collect()
+            .await;
         let terminal = &seen.last().unwrap().1["response"];
         assert_eq!(terminal["status"], "completed");
         let reported = &terminal["usage"];
@@ -387,14 +412,22 @@ async fn streamed_turn_reports_the_real_cached_and_reasoning_counts() {
     let (senders, mock) = mock_scheduler();
     let served = post(app(senders, None), json!({"input": "hi", "stream": true})).await;
     let (rid, sink, _) = take_generate(&mock).await;
-    sink.try_send(chunk_counted(rid.as_str(), "Par", false, 2, 1)).unwrap();
-    sink.try_send(chunk_counted(rid.as_str(), "is", true, 2, 5)).unwrap();
+    sink.try_send(chunk_counted(rid.as_str(), "Par", false, 2, 1))
+        .unwrap();
+    sink.try_send(chunk_counted(rid.as_str(), "is", true, 2, 5))
+        .unwrap();
 
     let seen = events(&read_all(served.await.unwrap()).await);
     let terminal = &seen.last().unwrap().1["response"];
     assert_eq!(terminal["status"], "completed");
-    assert_eq!(terminal["usage"]["input_tokens_details"]["cached_tokens"], 2);
-    assert_eq!(terminal["usage"]["output_tokens_details"]["reasoning_tokens"], 5);
+    assert_eq!(
+        terminal["usage"]["input_tokens_details"]["cached_tokens"],
+        2
+    );
+    assert_eq!(
+        terminal["usage"]["output_tokens_details"]["reasoning_tokens"],
+        5
+    );
     assert_eq!(terminal["usage"]["output_tokens"], 2);
     assert_eq!(terminal["usage"]["input_tokens"], 5);
 }
@@ -428,24 +461,37 @@ async fn a_failed_stream_keeps_the_final_usage() {
         drop(termination);
         let head = vec![content.to_string(), error.to_string()];
         let chunks = futures::stream::iter(head.into_iter().chain(tail));
-        let seen: Vec<(String, Value)> =
-            super::response_events(turn, chunks, Some(receiver)).collect().await;
+        let seen: Vec<(String, Value)> = super::response_events(turn, chunks, Some(receiver))
+            .collect()
+            .await;
 
         let deltas = seen
             .iter()
             .filter(|(kind, _)| kind == "response.output_text.delta")
             .count();
-        assert_eq!(deltas, 1, "the streamed content once, a dropped frame never: {seen:?}");
+        assert_eq!(
+            deltas, 1,
+            "the streamed content once, a dropped frame never: {seen:?}"
+        );
         let (kind, payload) = seen.last().unwrap();
         assert_eq!(kind, "response.failed");
         let response = &payload["response"];
         assert_eq!(response["status"], "failed", "still one failed terminal");
-        assert_eq!(response["error"]["message"], "timed out", "original error kept");
-        assert_eq!(response["usage"]["input_tokens_details"]["cached_tokens"], expected_cached);
-        let expected_reasoning = if expected_cached.is_null() { Value::Null } else { json!(2) };
         assert_eq!(
-            response["usage"]["output_tokens_details"]["reasoning_tokens"],
-            expected_reasoning,
+            response["error"]["message"], "timed out",
+            "original error kept"
+        );
+        assert_eq!(
+            response["usage"]["input_tokens_details"]["cached_tokens"],
+            expected_cached
+        );
+        let expected_reasoning = if expected_cached.is_null() {
+            Value::Null
+        } else {
+            json!(2)
+        };
+        assert_eq!(
+            response["usage"]["output_tokens_details"]["reasoning_tokens"], expected_reasoning,
             "the split rides the cache hit, or neither is stated"
         );
     }
@@ -459,8 +505,7 @@ async fn a_failed_stream_without_any_output_invents_no_usage() {
     let (senders, mock) = mock_scheduler();
     let served = post(app(senders, None), json!({"input": "hi", "stream": true})).await;
     let (_, sink, _) = take_generate(&mock).await;
-    sink
-        .try_send(ResponseItem::Error(Error::Internal("backend died".into())))
+    sink.try_send(ResponseItem::Error(Error::Internal("backend died".into())))
         .unwrap();
 
     let seen = events(&read_all(served.await.unwrap()).await);
@@ -637,13 +682,17 @@ async fn a_wire_finish_reason_cannot_hide_a_length_stop() {
         "[DONE]".to_owned(),
     ]);
 
-    let seen: Vec<(String, Value)> =
-        super::response_events(turn, chunks, Some(receiver)).collect().await;
+    let seen: Vec<(String, Value)> = super::response_events(turn, chunks, Some(receiver))
+        .collect()
+        .await;
     let (kind, payload) = seen.last().unwrap();
     assert_eq!(kind, "response.incomplete");
     let response = &payload["response"];
     assert_eq!(response["status"], "incomplete");
-    assert_eq!(response["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(
+        response["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
     assert_eq!(response["usage"]["output_tokens"], 3);
     assert_eq!(response["output"][0]["content"][0]["text"], "Paris");
 }
@@ -692,11 +741,13 @@ async fn a_closed_inbox_refuses_a_stream_before_it_opens() {
     .await
     .expect("no answer");
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(response
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/json")));
+    assert!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json"))
+    );
     let value = body_json(response).await;
     assert_eq!(value["error"]["message"], "service unavailable");
     assert_eq!(value["error"]["code"], 503);
@@ -748,20 +799,50 @@ async fn stateful_and_unsupported_options_are_refused_before_submit() {
         // A callable inventory this layer will not flatten: a namespace with no
         // members to name, a member it cannot run, and two leaves that would
         // collide into one identity.
-        (json!({"input": "hi", "tools": [{"type": "namespace", "name": "db"}]}), "tools"),
-        (json!({"input": "hi", "tools": [{"type": "namespace", "tools": [{"type": "function", "name": "q"}]}]}), "tools"),
-        (json!({"input": "hi", "tools": [{"type": "namespace", "name": "db", "tools": [{"type": "web_search", "name": "q"}]}]}), "tools"),
-        (json!({"input": "hi", "tools": [{"type": "function", "name": "a"}, {"type": "custom", "name": "a"}]}), "tools"),
+        (
+            json!({"input": "hi", "tools": [{"type": "namespace", "name": "db"}]}),
+            "tools",
+        ),
+        (
+            json!({"input": "hi", "tools": [{"type": "namespace", "tools": [{"type": "function", "name": "q"}]}]}),
+            "tools",
+        ),
+        (
+            json!({"input": "hi", "tools": [{"type": "namespace", "name": "db", "tools": [{"type": "web_search", "name": "q"}]}]}),
+            "tools",
+        ),
+        (
+            json!({"input": "hi", "tools": [{"type": "function", "name": "a"}, {"type": "custom", "name": "a"}]}),
+            "tools",
+        ),
         // A replayed call with nothing to render: no name, no payload, a
         // namespace that is neither a string nor absent.
-        (json!({"input": [{"type": "custom_tool_call", "call_id": "c", "name": "x"}]}), "input"),
-        (json!({"input": [{"type": "custom_tool_call", "call_id": "c", "name": "x", "input": 5}]}), "input"),
-        (json!({"input": [{"type": "function_call", "call_id": "c", "namespace": "db"}]}), "input"),
-        (json!({"input": [{"type": "function_call", "call_id": "c", "name": "q", "namespace": 5}]}), "input"),
+        (
+            json!({"input": [{"type": "custom_tool_call", "call_id": "c", "name": "x"}]}),
+            "input",
+        ),
+        (
+            json!({"input": [{"type": "custom_tool_call", "call_id": "c", "name": "x", "input": 5}]}),
+            "input",
+        ),
+        (
+            json!({"input": [{"type": "function_call", "call_id": "c", "namespace": "db"}]}),
+            "input",
+        ),
+        (
+            json!({"input": [{"type": "function_call", "call_id": "c", "name": "q", "namespace": 5}]}),
+            "input",
+        ),
         // A call with no identity at all: no call_id and no item id to fall back
         // on means its output could never be matched up.
-        (json!({"input": [{"type": "custom_tool_call", "call_id": "", "name": "x", "input": "y"}]}), "input"),
-        (json!({"input": [{"type": "function_call", "call_id": null, "id": "", "name": "x", "arguments": {}}]}), "input"),
+        (
+            json!({"input": [{"type": "custom_tool_call", "call_id": "", "name": "x", "input": "y"}]}),
+            "input",
+        ),
+        (
+            json!({"input": [{"type": "function_call", "call_id": null, "id": "", "name": "x", "arguments": {}}]}),
+            "input",
+        ),
         (json!({"input": "hi", "tools": "get_weather"}), "tools"),
         (json!({"input": "hi", "tool_choice": "mine"}), "tool_choice"),
         (
@@ -921,7 +1002,10 @@ async fn a_tool_result_renders_into_the_submitted_prompt() {
 
     let value = body_json(served.await.unwrap()).await;
     assert_eq!(value["status"], "completed", "{value}");
-    assert_eq!(value["output"][0]["content"][0]["text"], "It is 3C in Paris.");
+    assert_eq!(
+        value["output"][0]["content"][0]["text"],
+        "It is 3C in Paris."
+    );
 }
 
 /// A turn the model ends with a call: the chat route's own tool parser produces
@@ -965,7 +1049,11 @@ async fn a_parsed_tool_call_round_trips_as_a_function_call_item() {
     ] {
         assert!(kinds.contains(&kind), "{kind} missing from {kinds:?}");
     }
-    assert_eq!(kinds.last().copied(), Some("response.completed"), "{kinds:?}");
+    assert_eq!(
+        kinds.last().copied(),
+        Some("response.completed"),
+        "{kinds:?}"
+    );
     let item = &seen.last().unwrap().1["response"]["output"][0];
     assert_eq!(item["type"], "function_call");
     assert_eq!(item["name"], "get_weather");
@@ -1031,9 +1119,13 @@ fn with_text(mut frame: Value, text: &str) -> Value {
 /// scheduler's own termination kind on the side channel. The chunks are fed as
 /// the route receives them, so a test sees the sequence a client sees.
 async fn translate(request: Value, frames: Vec<Value>, termination: &str) -> Vec<(String, Value)> {
-    translate_frames(request, frames.into_iter().map(|frame| frame.to_string()).collect(), Some(termination))
-        .await
-        .0
+    translate_frames(
+        request,
+        frames.into_iter().map(|frame| frame.to_string()).collect(),
+        Some(termination),
+    )
+    .await
+    .0
 }
 
 /// The same over raw frames — so a test can feed a frame the reader cannot parse
@@ -1100,7 +1192,10 @@ fn a_mixed_inventory_flattens_namespaces_and_shims_custom_tools() {
         ["db__query", "db__run", "query", "apply_patch"],
         "{chat}"
     );
-    assert_eq!(chat[0]["function"]["description"], "Database tools.\n\nRun SQL.");
+    assert_eq!(
+        chat[0]["function"]["description"],
+        "Database tools.\n\nRun SQL."
+    );
     assert_eq!(
         chat[1]["function"]["description"],
         "Database tools.\n\nThe payload must conform to this lark grammar:\nstart: /x/"
@@ -1153,7 +1248,9 @@ fn a_contested_spelling_escalates_without_renaming_anything_else() {
     assert_eq!(identity.name, "query");
     assert_eq!(identity.namespace.as_deref(), Some("db"));
     assert!(
-        turn.identities.wire_identity("db.query").is_some_and(|identity| identity.namespace.is_none()),
+        turn.identities
+            .wire_identity("db.query")
+            .is_some_and(|identity| identity.namespace.is_none()),
         "the flat literal keeps its own identity"
     );
 }
@@ -1170,8 +1267,14 @@ fn a_named_tool_choice_constrains_the_flat_name_and_echoes_the_identity() {
         {"type": "custom", "name": "apply_patch"}
     ]);
     for (choice, name) in [
-        (json!({"type": "function", "name": "query", "namespace": "db"}), "db__query"),
-        (json!({"type": "custom", "name": "apply_patch"}), "apply_patch"),
+        (
+            json!({"type": "function", "name": "query", "namespace": "db"}),
+            "db__query",
+        ),
+        (
+            json!({"type": "custom", "name": "apply_patch"}),
+            "apply_patch",
+        ),
     ] {
         let turn = plan(
             &app_state(senders()),
@@ -1233,10 +1336,7 @@ fn a_replayed_call_and_custom_input_render_under_their_bound_names() {
     assert_eq!(
         calls(),
         [
-            (
-                "db__query".to_owned(),
-                r#"{"q":"select 1"}"#.to_owned()
-            ),
+            ("db__query".to_owned(), r#"{"q":"select 1"}"#.to_owned()),
             (
                 "apply_patch".to_owned(),
                 r#"{"input":"--- a\n+++ \"b\"\n"}"#.to_owned()
@@ -1245,8 +1345,9 @@ fn a_replayed_call_and_custom_input_render_under_their_bound_names() {
         ],
         "{turns:?}"
     );
-    for (index, (call_id, content)) in
-        [("call_1", "1 row"), ("call_2", "ok"), ("call_3", "gone")].iter().enumerate()
+    for (index, (call_id, content)) in [("call_1", "1 row"), ("call_2", "ok"), ("call_3", "gone")]
+        .iter()
+        .enumerate()
     {
         assert_eq!(
             turns[2 + index * 2],
@@ -1280,7 +1381,15 @@ fn a_partial_custom_input_streams_only_fully_decodable_text() {
     }
     assert_eq!(
         streamed,
-        ["", "line one\n", "line one\n", "line one\n", "line one\n", "line one\n", "line one\n"],
+        [
+            "",
+            "line one\n",
+            "line one\n",
+            "line one\n",
+            "line one\n",
+            "line one\n",
+            "line one\n"
+        ],
         "the payload stops at its closing quote, whatever follows"
     );
     assert_eq!(decode_custom_tool_input_prefix(r#"{"input": "a"#), "a");
@@ -1294,7 +1403,10 @@ fn a_partial_custom_input_streams_only_fully_decodable_text() {
         decode_custom_tool_input_prefix(r#"{"other": {"input": "x"}, "input": "real"}"#),
         "real"
     );
-    assert_eq!(decode_custom_tool_input_prefix(r#"{"input": 5, "x": "y"}"#), "");
+    assert_eq!(
+        decode_custom_tool_input_prefix(r#"{"input": 5, "x": "y"}"#),
+        ""
+    );
     assert_eq!(decode_custom_tool_input_prefix(""), "");
     assert_eq!(decode_custom_tool_input_prefix("bare text"), "");
 
@@ -1369,7 +1481,10 @@ async fn a_streamed_custom_input_unescapes_across_deltas_and_matches_its_item() 
         .iter()
         .map(|(_, payload)| payload["delta"].as_str().unwrap())
         .collect();
-    assert_eq!(deltas, "patch é\n", "each delta is payload text, no JSON wrapper");
+    assert_eq!(
+        deltas, "patch é\n",
+        "each delta is payload text, no JSON wrapper"
+    );
     assert_eq!(seen[3].1["delta"], "pa", "text decodes as it arrives");
     assert_eq!(
         seen[4].1["delta"], "tch ",
@@ -1382,7 +1497,10 @@ async fn a_streamed_custom_input_unescapes_across_deltas_and_matches_its_item() 
     assert_eq!(seen[6].1["input"], "patch é\n");
     let item = &seen[7].1["item"];
     assert_eq!(item["type"], "custom_tool_call");
-    assert_eq!(item["input"], deltas, "the item must report what was streamed");
+    assert_eq!(
+        item["input"], deltas,
+        "the item must report what was streamed"
+    );
     assert_eq!(item["call_id"], "call_9");
     // Terminal parity: the finished response carries the item the stream closed.
     let output = &seen[8].1["response"]["output"];
@@ -1462,7 +1580,9 @@ async fn a_streamed_call_reports_the_identity_the_client_declared() {
         .clone();
     assert_eq!(custom["input"], "go");
     assert_eq!(custom["item_id"], added[2]["id"]);
-    let output = seen.last().unwrap().1["response"]["output"].as_array().unwrap();
+    let output = seen.last().unwrap().1["response"]["output"]
+        .as_array()
+        .unwrap();
     assert_eq!(output.len(), 3, "all three calls closed: {output:?}");
     // The closed item is the added one, filled in — same ids, same identity.
     for (item, open) in output.iter().zip(&added) {
@@ -1488,7 +1608,12 @@ async fn a_custom_call_that_ignored_its_shim_keeps_its_bare_payload() {
             "stream": true,
             "tools": [{"type": "custom", "name": "apply_patch"}],
         }),
-        vec![call_chunk(0, Some("call_9"), Some("apply_patch"), "*** Begin Patch")],
+        vec![call_chunk(
+            0,
+            Some("call_9"),
+            Some("apply_patch"),
+            "*** Begin Patch",
+        )],
         "stop",
     )
     .await;
@@ -1545,7 +1670,11 @@ async fn a_custom_input_that_contradicts_its_streamed_prefix_fails_the_turn() {
             .any(|(kind, _)| kind == "response.custom_tool_call_input.done"),
         "an input that cannot be honoured is never reported as done"
     );
-    assert_eq!(last.1["response"]["output"], json!([]), "nothing closed cleanly");
+    assert_eq!(
+        last.1["response"]["output"],
+        json!([]),
+        "nothing closed cleanly"
+    );
 }
 
 /// A custom tool turn through the router: the chat parser hands back the shim
@@ -1577,8 +1706,14 @@ async fn a_custom_tool_call_comes_back_as_a_custom_tool_call_item() {
     assert_eq!(item["input"], "--- a\n+++ b", "{item}");
     assert_eq!(item["name"], "apply_patch");
     assert!(item["call_id"].as_str().is_some_and(|id| !id.is_empty()));
-    assert!(item.get("status").is_none(), "no status on a custom item: {item}");
-    assert!(item.get("arguments").is_none(), "no arguments on a custom item: {item}");
+    assert!(
+        item.get("status").is_none(),
+        "no status on a custom item: {item}"
+    );
+    assert!(
+        item.get("arguments").is_none(),
+        "no arguments on a custom item: {item}"
+    );
 }
 
 /// A custom call and its result render into the follow-up turn's prompt: the
@@ -1619,7 +1754,8 @@ async fn a_custom_tool_result_renders_into_the_follow_up_prompt() {
         prompt.contains("tool: patched"),
         "the tool result did not render: {prompt:?}"
     );
-    sink.try_send(chunk(rid.as_str(), "Patch applied.", true)).unwrap();
+    sink.try_send(chunk(rid.as_str(), "Patch applied.", true))
+        .unwrap();
     let value = body_json(served.await.unwrap()).await;
     assert_eq!(value["status"], "completed", "{value}");
     assert_eq!(value["output"][0]["content"][0]["text"], "Patch applied.");
@@ -1663,14 +1799,19 @@ fn a_replayed_call_falls_back_to_its_item_id_for_the_output_to_key_on() {
     assert_eq!(
         calls,
         [
-            ("c1".to_owned(), "apply_patch".to_owned(), r#"{"input":"text"}"#.to_owned()),
+            (
+                "c1".to_owned(),
+                "apply_patch".to_owned(),
+                r#"{"input":"text"}"#.to_owned()
+            ),
             ("c2".to_owned(), "db__get".to_owned(), "{}".to_owned()),
             ("call_3".to_owned(), "db__get".to_owned(), "{}".to_owned()),
         ],
         "{turns:?}"
     );
-    for (index, (call_id, content)) in
-        [("c1", "ok"), ("c2", "3C"), ("call_3", "done")].iter().enumerate()
+    for (index, (call_id, content)) in [("c1", "ok"), ("c2", "3C"), ("call_3", "done")]
+        .iter()
+        .enumerate()
     {
         assert_eq!(
             turns[1 + index * 2],
@@ -1694,7 +1835,12 @@ async fn a_conflicting_custom_input_fails_the_turn_before_later_calls_complete()
         }),
         vec![
             json!({"choices": [{"index": 0, "delta": {"content": "working"}}]}),
-            call_chunk(0, Some("a"), Some("edit"), r#"{"input":"hello","input":"other"}"#),
+            call_chunk(
+                0,
+                Some("a"),
+                Some("edit"),
+                r#"{"input":"hello","input":"other"}"#,
+            ),
             call_chunk(1, Some("b"), Some("edit"), r#"{"input":"go"}"#),
         ],
         "stop",
@@ -1721,7 +1867,10 @@ async fn a_conflicting_custom_input_fails_the_turn_before_later_calls_complete()
         "the commentary closes, neither call does: {kinds:?}"
     );
     assert_eq!(
-        kinds.iter().filter(|kind| **kind == "response.output_item.done").count(),
+        kinds
+            .iter()
+            .filter(|kind| **kind == "response.output_item.done")
+            .count(),
         1,
         "no call completes after the conflict"
     );
@@ -1740,7 +1889,11 @@ async fn a_conflicting_custom_input_fails_the_turn_before_later_calls_complete()
         "Custom tool input conflicts with its streamed prefix."
     );
     let output = last["response"]["output"].as_array().unwrap();
-    assert_eq!(output.len(), 1, "the completed commentary survives: {output:?}");
+    assert_eq!(
+        output.len(),
+        1,
+        "the completed commentary survives: {output:?}"
+    );
     assert_eq!(output[0]["type"], "message");
     assert_eq!(output[0]["content"][0]["text"], "working");
 }
@@ -1757,7 +1910,12 @@ async fn a_conflicting_custom_input_hides_the_text_that_follows_it() {
             "tools": [{"type": "custom", "name": "edit"}],
         }),
         vec![
-            call_chunk(0, Some("a"), Some("edit"), r#"{"input":"hello","input":"other"}"#),
+            call_chunk(
+                0,
+                Some("a"),
+                Some("edit"),
+                r#"{"input":"hello","input":"other"}"#,
+            ),
             json!({"choices": [{"index": 0, "delta": {"content": "more text"}}],
                    "usage": {"prompt_tokens": 1, "completion_tokens": 2}}),
         ],
@@ -1796,8 +1954,13 @@ async fn a_conflicting_custom_input_ends_the_stream_where_it_is_found() {
             "tools": [{"type": "custom", "name": "edit"}],
         }),
         vec![
-            call_chunk(0, Some("a"), Some("edit"), r#"{"input":"hello","input":"other"}"#)
-                .to_string(),
+            call_chunk(
+                0,
+                Some("a"),
+                Some("edit"),
+                r#"{"input":"hello","input":"other"}"#,
+            )
+            .to_string(),
             json!({
                 "choices": [{"index": 0, "delta": {"content": "more text"}}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 2},
@@ -1824,8 +1987,7 @@ async fn a_conflicting_custom_input_ends_the_stream_where_it_is_found() {
     let terminal = &seen.last().unwrap().1["response"];
     assert_eq!(terminal["status"], "failed");
     assert_eq!(
-        terminal["error"]["message"],
-        "Custom tool input conflicts with its streamed prefix.",
+        terminal["error"]["message"], "Custom tool input conflicts with its streamed prefix.",
         "the conflict stays the reason, not a later error"
     );
     assert_eq!(terminal["usage"]["total_tokens"], 3, "known usage is kept");
@@ -1869,7 +2031,12 @@ async fn a_broken_stream_leaves_an_open_call_unfinalized() {
             "unreadable chat chunk",
         ),
         ("an abort", vec![], Some("abort"), "Generation aborted"),
-        ("no terminal at all", vec![], None, "response truncated before completion"),
+        (
+            "no terminal at all",
+            vec![],
+            None,
+            "response truncated before completion",
+        ),
     ] {
         for call in [
             // Half a call: the arguments never closed.
@@ -1883,15 +2050,23 @@ async fn a_broken_stream_leaves_an_open_call_unfinalized() {
                 .collect();
             let (seen, _) = translate_frames(request.clone(), frames, termination).await;
             let kinds = kinds(&seen);
-            assert_eq!(kinds.last().copied(), Some("response.failed"), "{label}: {kinds:?}");
             assert_eq!(
-                kinds.iter().filter(|kind| **kind == "response.failed").count(),
+                kinds.last().copied(),
+                Some("response.failed"),
+                "{label}: {kinds:?}"
+            );
+            assert_eq!(
+                kinds
+                    .iter()
+                    .filter(|kind| **kind == "response.failed")
+                    .count(),
                 1,
                 "{label}: one terminal failure, {kinds:?}"
             );
             assert!(
-                !kinds.iter().any(|kind| *kind == "response.completed"
-                    || *kind == "response.incomplete"),
+                !kinds
+                    .iter()
+                    .any(|kind| *kind == "response.completed" || *kind == "response.incomplete"),
                 "a broken turn never reports a finished or capped answer: {label}: {kinds:?}"
             );
             for kind in [
@@ -1904,7 +2079,10 @@ async fn a_broken_stream_leaves_an_open_call_unfinalized() {
                 );
             }
             assert_eq!(
-                kinds.iter().filter(|kind| **kind == "response.output_item.done").count(),
+                kinds
+                    .iter()
+                    .filter(|kind| **kind == "response.output_item.done")
+                    .count(),
                 1,
                 "only the commentary closes, for {label}: {kinds:?}"
             );
@@ -1917,7 +2095,10 @@ async fn a_broken_stream_leaves_an_open_call_unfinalized() {
                 "{label}: {}",
                 terminal["error"]
             );
-            assert_eq!(terminal["usage"]["total_tokens"], 6, "{label}: usage is not lost");
+            assert_eq!(
+                terminal["usage"]["total_tokens"], 6,
+                "{label}: usage is not lost"
+            );
             let output = terminal["output"].as_array().unwrap();
             assert_eq!(
                 output.len(),
@@ -2038,8 +2219,14 @@ async fn a_separator_newline_between_argument_fragments_does_not_close_the_call(
         .unwrap()
         .1["item"]
         .clone();
-    assert_eq!(done["input"], "one two", "the finished input is what streamed");
-    assert_eq!(item["input"], "one two", "terminal item parity with the deltas");
+    assert_eq!(
+        done["input"], "one two",
+        "the finished input is what streamed"
+    );
+    assert_eq!(
+        item["input"], "one two",
+        "terminal item parity with the deltas"
+    );
     assert_eq!(item["type"], "custom_tool_call");
 
     // The same separator with no call pending is text, and the turn completes.
@@ -2106,17 +2293,23 @@ async fn a_continued_call_keeps_its_arguments_ahead_of_the_text_that_closes_it()
             "response.output_item.done",
             "response.completed",
         ],
-        "the payload arrives whole, then the commentary: {:?}", kinds(&seen)
+        "the payload arrives whole, then the commentary: {:?}",
+        kinds(&seen)
     );
     assert_eq!(seen[3].1["delta"], "one");
     assert_eq!(seen[4].1["delta"], " two");
     assert_eq!(seen[5].1["input"], "one two");
     assert_eq!(seen[2].1["output_index"], 0, "the call is the first item");
     assert_eq!(seen[7].1["output_index"], 1, "the commentary is the second");
-    let output = seen.last().unwrap().1["response"]["output"].as_array().unwrap();
+    let output = seen.last().unwrap().1["response"]["output"]
+        .as_array()
+        .unwrap();
     assert_eq!(output.len(), 2, "{output:?}");
     assert_eq!(output[0]["type"], "custom_tool_call");
-    assert_eq!(output[0]["input"], "one two", "the item reassembles the payload");
+    assert_eq!(
+        output[0]["input"], "one two",
+        "the item reassembles the payload"
+    );
     assert_eq!(output[0]["call_id"], "a");
     assert_eq!(output[1]["type"], "message");
     assert_eq!(output[1]["content"][0]["text"], " working");
@@ -2152,12 +2345,18 @@ async fn a_continued_call_keeps_its_arguments_ahead_of_the_text_that_closes_it()
             "response.output_item.done",
             "response.completed",
         ],
-        "one call, not a truncated call and a nameless continuation: {:?}", kinds(&seen)
+        "one call, not a truncated call and a nameless continuation: {:?}",
+        kinds(&seen)
     );
-    let output = seen.last().unwrap().1["response"]["output"].as_array().unwrap();
+    let output = seen.last().unwrap().1["response"]["output"]
+        .as_array()
+        .unwrap();
     assert_eq!(output.len(), 2, "{output:?}");
     assert_eq!(output[0]["type"], "function_call");
-    assert_eq!(output[0]["arguments"], r#"{"city":"Paris"}"#, "arguments whole");
+    assert_eq!(
+        output[0]["arguments"], r#"{"city":"Paris"}"#,
+        "arguments whole"
+    );
     assert_eq!(output[0]["name"], "get_weather");
     assert_eq!(output[0]["call_id"], "f");
     assert_eq!(output[1]["content"][0]["text"], " later");
@@ -2167,7 +2366,8 @@ async fn a_continued_call_keeps_its_arguments_ahead_of_the_text_that_closes_it()
             .filter(|(_, payload)| payload["item"]["type"] == "function_call")
             .count(),
         1,
-        "the call was never split: {:?}", kinds(&seen)
+        "the call was never split: {:?}",
+        kinds(&seen)
     );
 }
 
@@ -2211,9 +2411,12 @@ async fn a_new_call_in_the_same_delta_opens_after_the_commentary_it_follows() {
             "response.output_item.done",
             "response.completed",
         ],
-        "call, commentary, call — in the order the model wrote them: {:?}", kinds(&seen)
+        "call, commentary, call — in the order the model wrote them: {:?}",
+        kinds(&seen)
     );
-    let output = seen.last().unwrap().1["response"]["output"].as_array().unwrap();
+    let output = seen.last().unwrap().1["response"]["output"]
+        .as_array()
+        .unwrap();
     assert_eq!(output.len(), 3, "{output:?}");
     assert_eq!(output[0]["call_id"], "a");
     assert_eq!(output[1]["type"], "message");

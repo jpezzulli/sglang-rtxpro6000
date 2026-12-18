@@ -38,8 +38,8 @@ build. Standalone, not pytest::
 import importlib.util
 import sys
 import types
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 
 REPO = Path(__file__).resolve().parents[3]
 KERNELS = REPO / "python" / "sglang" / "kernels"
@@ -113,9 +113,7 @@ def _need(N, cfg):
 
 def _multi_split(wide):
     return {
-        key: cfg
-        for key, cfg in wide.TUNED.items()
-        if cfg[0] == "splitk" and cfg[3] > 1
+        key: cfg for key, cfg in wide.TUNED.items() if cfg[0] == "splitk" and cfg[3] > 1
     }
 
 
@@ -126,14 +124,21 @@ def check_bound_is_the_widest_multi_split_plan(env):
     assert len(entries) == 1, entries
     for (N, _K, mb), cfg in entries.items():
         assert (N, mb) == (2560, 64) and cfg == ("splitk", 32, 256, 2, 4, 3, 64), cfg
-        assert wide._splitk_need(N, cfg[1], cfg[3], cfg[6]) == _need(N, cfg) == EXPECTED_FLOATS
+        assert (
+            wide._splitk_need(N, cfg[1], cfg[3], cfg[6])
+            == _need(N, cfg)
+            == EXPECTED_FLOATS
+        )
     # Nothing else in the table asks for the buffer at all, the single-split split-K
     # entry included: it writes ``y`` from its accumulator.
     for key, cfg in wide.TUNED.items():
         if cfg not in entries.values():
             assert _need(key[0], cfg) == 0, (key, cfg)
             if cfg[0] == "splitk":
-                assert wide._splitk_need(key[0], cfg[1], cfg[3], cfg[6]) == 0, (key, cfg)
+                assert wide._splitk_need(key[0], cfg[1], cfg[3], cfg[6]) == 0, (
+                    key,
+                    cfg,
+                )
 
 
 def check_every_plan_the_table_can_select_fits(env):
@@ -160,13 +165,20 @@ def check_rounded_n_blocks_and_the_exact_edge(env):
     wide = env.wide
     # Not a multiple of BLOCK_N: the straggler rows are charged a whole block.
     cfg = ("splitk", 64, 128, 2, 4, 3, 64)
-    assert wide._splitk_need(2600, cfg[1], cfg[3], cfg[6]) == _need(2600, cfg) == 41 * 2 * 64 * 64
+    assert (
+        wide._splitk_need(2600, cfg[1], cfg[3], cfg[6])
+        == _need(2600, cfg)
+        == 41 * 2 * 64 * 64
+    )
     assert wide._splitk_need(2561, 64, 2, 64) == wide._splitk_need(2624, 64, 2, 64)
     # The TUNED shape fills the buffer exactly; one more N block, same plan, is out.
     tuned = wide.TUNED[(2560, 6144, 64)]
     assert wide._splitk_fits(2560, tuned) and wide._splitk_fits(2560 - 31, tuned)
     assert not wide._splitk_fits(2560 + 1, tuned), "the bound is one block too loose"
-    assert wide._splitk_need(2592, tuned[1], tuned[3], tuned[6]) == EXPECTED_FLOATS + 2 * 64 * 32
+    assert (
+        wide._splitk_need(2592, tuned[1], tuned[3], tuned[6])
+        == EXPECTED_FLOATS + 2 * 64 * 32
+    )
 
 
 def check_single_split_needs_no_storage(env):
@@ -262,7 +274,9 @@ def check_the_bound_binds_a_numeric_family_tag_too(env):
             except Reached:
                 pass
             else:
-                raise AssertionError(f"an in-bounds cfg never reached the scratch: {cfg}")
+                raise AssertionError(
+                    f"an in-bounds cfg never reached the scratch: {cfg}"
+                )
     finally:
         wide._scratch = scratch
 
@@ -304,7 +318,9 @@ def main():
     for name, check in checks:
         check(env)
         print(f"ok  {name}")
-    print(f"{len(checks)} checks passed (python {'-O' if sys.flags.optimize else 'default'})")
+    print(
+        f"{len(checks)} checks passed (python {'-O' if sys.flags.optimize else 'default'})"
+    )
 
 
 if __name__ == "__main__":

@@ -21,9 +21,7 @@ use std::sync::Arc;
 use dynamo_tokenizers::{CacheTokenUsage, CacheTokenUsageFn};
 
 use super::prefix_cache;
-use super::{
-    DynamoTokenizer, TextTokenizer, TokenizerWorker, load_tokenizer, strip_auto_specials,
-};
+use super::{DynamoTokenizer, TextTokenizer, TokenizerWorker, load_tokenizer, strip_auto_specials};
 use crate::message::request::{GenerateRequest, Request, RequestKind};
 use crate::message::response::ResponseSink;
 use crate::message::sampling::SamplingParams;
@@ -89,9 +87,7 @@ fn token_reuse_produces_the_production_prompt_tokens() {
         "tokenizer.json",
         "supply the local Flash-Next tokenizer.json"
     );
-    let tokenizer = load_tokenizer(Some(&file), None, false)
-        .unwrap()
-        .unwrap();
+    let tokenizer = load_tokenizer(Some(&file), None, false).unwrap().unwrap();
     let reference = DynamoTokenizer::new(tokenizer.clone());
     let expect = |text: &str| {
         strip_auto_specials(
@@ -105,25 +101,35 @@ fn token_reuse_produces_the_production_prompt_tokens() {
     let system = format!("{IM_START}system\nUse the tools.\n{IM_END}\n");
     let base = format!("{system}{IM_START}user\nRead the log.\n{IM_END}\n{GENERATION_PREFIX}");
     let grow = |prev: &str, answer: &str, question: &str| {
-        format!("{prev}Consider it: {answer}.\n{IM_END}\n{IM_START}user\n{question}\n{IM_END}\n{GENERATION_PREFIX}")
+        format!(
+            "{prev}Consider it: {answer}.\n{IM_END}\n{IM_START}user\n{question}\n{IM_END}\n{GENERATION_PREFIX}"
+        )
     };
     let turn1 = grow(&base, "the result is 21", "Check again.");
     let turn2 = grow(&turn1, "the result holds", "Show the calculation.");
     // The deepest cache boundary of a fixture text: the end of its last
     // special-token occurrence (all boundaries are cached by the prior run).
     fn last_boundary(text: &str) -> &str {
-        let start = text.rfind(IM_START).expect("fixture ends in a generation prefix");
+        let start = text
+            .rfind(IM_START)
+            .expect("fixture ends in a generation prefix");
         &text[..start + IM_START.len()]
     }
-
 
     let (usage_tx, usage) = flume::unbounded::<CacheTokenUsage>();
     let observer: CacheTokenUsageFn = Arc::new(move |u| usage_tx.send(u).unwrap());
     let reused = prefix_cache::build(&tokenizer, Some(&file), None, true, Some(observer));
     let check = |label: &str, text: &str, cached_prefix: &str| {
         let (ids, stop_max) = produced(&reused, text, true);
-        assert_eq!(ids, expect(text), "{label}: ids must match the plain encoder");
-        assert_eq!(stop_max, stop_len, "{label}: stops stay measured by the reference");
+        assert_eq!(
+            ids,
+            expect(text),
+            "{label}: ids must match the plain encoder"
+        );
+        assert_eq!(
+            stop_max, stop_len,
+            "{label}: stops stay measured by the reference"
+        );
         let cached = if cached_prefix.is_empty() {
             0
         } else {
@@ -150,7 +156,10 @@ fn token_reuse_produces_the_production_prompt_tokens() {
     // A pasted conversation dense with markers bypasses the dense guard:
     // exact ids via the plain encode+strip path, and the cache is neither
     // consulted nor polluted — normal reuse keeps working afterwards.
-    let dense = format!("{}{base}", format!("{IM_START}user\n{IM_END}\n").repeat(600));
+    let dense = format!(
+        "{}{base}",
+        format!("{IM_START}user\n{IM_END}\n").repeat(600)
+    );
     let (ids, _) = produced(&reused, &dense, true);
     assert_eq!(ids, expect(&dense), "marker-dense prompt keeps exact ids");
     assert!(
@@ -163,7 +172,11 @@ fn token_reuse_produces_the_production_prompt_tokens() {
     // Raw prompts (`/generate`, skip off): the plain encode, specials included,
     // and the cache is never consulted.
     let (ids, _) = produced(&reused, &base, false);
-    assert_eq!(ids, reference.encode(&base).unwrap(), "raw keeps its specials");
+    assert_eq!(
+        ids,
+        reference.encode(&base).unwrap(),
+        "raw keeps its specials"
+    );
     assert!(usage.is_empty(), "raw prompts must not touch the cache");
 
     // The empty-prompt 400 survives the fast path (the cache would answer `[]`).
@@ -183,13 +196,7 @@ fn token_reuse_produces_the_production_prompt_tokens() {
     let stub = std::env::temp_dir().join(format!("sglang-reuse-off-{}", std::process::id()));
     std::fs::create_dir_all(&stub).unwrap();
     std::fs::write(stub.join("tokenizer.json"), r#"{"added_tokens":[]}"#).unwrap();
-    let fallback = prefix_cache::build(
-        &tokenizer,
-        Some(&stub.to_string_lossy()),
-        None,
-        true,
-        None,
-    );
+    let fallback = prefix_cache::build(&tokenizer, Some(&stub.to_string_lossy()), None, true, None);
     assert!(
         fallback.encode_rendered("x").is_none(),
         "a tokenizer that fails the prerequisites must stay on the plain path"

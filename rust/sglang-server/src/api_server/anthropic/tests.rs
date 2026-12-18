@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tower::util::ServiceExt;
 
-use super::{decode, routes, translate, Translation};
+use super::{Translation, decode, routes, translate};
 use crate::api_server::app::AppState;
 use crate::api_server::openai;
 use crate::api_server::openai::test_utils::{
@@ -35,8 +35,8 @@ use crate::api_server::openai::test_utils::{
     take_generate,
 };
 use crate::message::config::ServerArgs;
-use crate::message::sampling::TOP_K_ALL;
 use crate::message::response::ResponseItem;
+use crate::message::sampling::TOP_K_ALL;
 use crate::message::types::TokenIds;
 use crate::tokenizer_manager::tokenizer::TextTokenizer;
 use crate::tokenizer_manager::wiring::Senders;
@@ -64,7 +64,10 @@ impl TextTokenizer for Recorder {
     fn encode(&self, text: &str) -> Result<TokenIds, Error> {
         self.encoded.lock().unwrap().push(text.to_owned());
         Ok(std::iter::once(BOS)
-            .chain(text.chars().map(|character| i32::try_from(character as u32).unwrap_or(0) + 1))
+            .chain(
+                text.chars()
+                    .map(|character| i32::try_from(character as u32).unwrap_or(0) + 1),
+            )
             .collect())
     }
 
@@ -125,14 +128,26 @@ async fn an_unsupported_part_is_refused_before_the_turn_is_generated() {
         for path in ["/v1/messages", "/v1/messages/count_tokens"] {
             let (senders, mock) = mock_scheduler();
             let response = post_json(
-                app(senders, Some(recorder() as Arc<dyn TextTokenizer>), Some("llama3"), None),
+                app(
+                    senders,
+                    Some(recorder() as Arc<dyn TextTokenizer>),
+                    Some("llama3"),
+                    None,
+                ),
                 path,
                 body.clone(),
             )
             .await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label} on {path}");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{label} on {path}"
+            );
             let value = body_json(response).await;
-            assert_eq!(value["error"]["type"], "invalid_request_error", "{label}: {value}");
+            assert_eq!(
+                value["error"]["type"], "invalid_request_error",
+                "{label}: {value}"
+            );
             assert!(
                 mock.intake.is_empty(),
                 "{label} on {path} reached the scheduler: {value}"
@@ -189,9 +204,14 @@ async fn an_unsupported_part_is_refused_before_the_turn_is_generated() {
                 .await,
             )
             .await;
-            assert_eq!(value["error"]["type"], "invalid_request_error", "{kind}: {value}");
+            assert_eq!(
+                value["error"]["type"], "invalid_request_error",
+                "{kind}: {value}"
+            );
             assert!(
-                value["error"]["message"].as_str().is_some_and(|m| m.contains(kind)),
+                value["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(kind)),
                 "the refusal must name the declaration: {value}"
             );
             assert!(mock.intake.is_empty(), "{kind} reached the scheduler");
@@ -239,10 +259,8 @@ async fn an_inline_system_turn_keeps_its_place() {
         None,
         None,
     );
-    let counted = body_json(
-        post_json(app.clone(), "/v1/messages/count_tokens", body.clone()).await,
-    )
-    .await;
+    let counted =
+        body_json(post_json(app.clone(), "/v1/messages/count_tokens", body.clone()).await).await;
     let prompt = served_prompt(&mock, post(app, body).await, "delta").await;
     let (first, second, third) = (
         prompt.find("alpha"),
@@ -306,7 +324,10 @@ async fn top_k_carries_the_disable_sentinel() {
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{rejected}");
         let value = body_json(response).await;
-        assert_eq!(value["error"]["message"], "top_k must be an integer", "{value}");
+        assert_eq!(
+            value["error"]["message"], "top_k must be an integer",
+            "{value}"
+        );
         assert!(mock.intake.is_empty(), "{rejected} reached the scheduler");
     }
     // An explicit null is an omitted value on both routes, as the shared Chat
@@ -324,10 +345,18 @@ async fn top_k_carries_the_disable_sentinel() {
     );
     let (senders, _mock) = mock_scheduler();
     assert_eq!(
-        post_json(app(senders, Some(recorder() as Arc<dyn TextTokenizer>), None, None),
-                  "/v1/messages/count_tokens", body)
-            .await
-            .status(),
+        post_json(
+            app(
+                senders,
+                Some(recorder() as Arc<dyn TextTokenizer>),
+                None,
+                None
+            ),
+            "/v1/messages/count_tokens",
+            body
+        )
+        .await
+        .status(),
         StatusCode::OK
     );
     // A null effort in `output_config` is an absent one, not a bad value.
@@ -411,18 +440,19 @@ async fn an_unsigned_trace_carries_no_signature() {
     let (senders, mock) = mock_scheduler();
     let served = post(
         app(senders, None, None, Some("qwen3")),
-        turn(&[("thinking", json!({"type": "enabled"})), ("stream", json!(true))]),
+        turn(&[
+            ("thinking", json!({"type": "enabled"})),
+            ("stream", json!(true)),
+        ]),
     )
     .await;
     let (rid, sink, _) = take_generate(&mock).await;
-    sink.try_send(chunk(
-        rid.as_str(),
-        &format!("{}because", markers.0),
-        false,
-    ))
-    .unwrap();
-    sink.try_send(chunk(rid.as_str(), &markers.1, false)).unwrap();
-    sink.try_send(chunk(rid.as_str(), "then answer", false)).unwrap();
+    sink.try_send(chunk(rid.as_str(), &format!("{}because", markers.0), false))
+        .unwrap();
+    sink.try_send(chunk(rid.as_str(), &markers.1, false))
+        .unwrap();
+    sink.try_send(chunk(rid.as_str(), "then answer", false))
+        .unwrap();
     sink.try_send(chunk_finishing(
         rid.as_str(),
         "",
@@ -447,8 +477,10 @@ async fn an_unsigned_trace_carries_no_signature() {
         .collect();
     assert_eq!(joined, "because");
     assert!(
-        frames.iter().any(|(_, payload)| payload["delta"]["type"] == "text_delta"
-            && payload["delta"]["text"] == "then answer"),
+        frames
+            .iter()
+            .any(|(_, payload)| payload["delta"]["type"] == "text_delta"
+                && payload["delta"]["text"] == "then answer"),
         "the answer did not follow the trace"
     );
 }
@@ -485,7 +517,10 @@ async fn an_inline_system_turn_carries_text_parts_only() {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
             let value = body_json(response).await;
             assert_eq!(value["error"]["type"], "invalid_request_error", "{value}");
-            assert!(mock.intake.is_empty(), "a system turn reached the scheduler");
+            assert!(
+                mock.intake.is_empty(),
+                "a system turn reached the scheduler"
+            );
         }
     }
     // Two text parts: the template concatenates what it is given, so nothing here
@@ -502,11 +537,14 @@ async fn an_inline_system_turn_carries_text_parts_only() {
     });
     let (senders, mock) = mock_scheduler();
     let recorder = recorder();
-    let app = app(senders, Some(recorder.clone() as Arc<dyn TextTokenizer>), None, None);
-    let counted = body_json(
-        post_json(app.clone(), "/v1/messages/count_tokens", body.clone()).await,
-    )
-    .await;
+    let app = app(
+        senders,
+        Some(recorder.clone() as Arc<dyn TextTokenizer>),
+        None,
+        None,
+    );
+    let counted =
+        body_json(post_json(app.clone(), "/v1/messages/count_tokens", body.clone()).await).await;
     let prompt = served_prompt(&mock, post(app, body).await, "delta").await;
     assert!(
         prompt.contains("bravocharlie"),
@@ -615,12 +653,13 @@ async fn an_unsigned_reply_replays_as_history_on_both_routes() {
         Some("llama3"),
         Some("qwen3"),
     );
-    let counted = body_json(
-        post_json(app.clone(), "/v1/messages/count_tokens", body.clone()).await,
-    )
-    .await;
+    let counted =
+        body_json(post_json(app.clone(), "/v1/messages/count_tokens", body.clone()).await).await;
     let prompt = served_prompt(&mock, post(app, body).await, "delta").await;
-    assert!(prompt.contains("because") && prompt.contains("3C windy"), "{prompt:?}");
+    assert!(
+        prompt.contains("because") && prompt.contains("3C windy"),
+        "{prompt:?}"
+    );
     assert_eq!(
         counted["input_tokens"],
         u64::try_from(prompt.chars().count()).unwrap(),
@@ -636,7 +675,12 @@ async fn accepted_by_both_routes(history: Value, body: &Value) -> String {
     let (senders, _mock) = mock_scheduler();
     let counted = body_json(
         post_json(
-            app(senders, Some(recorder() as Arc<dyn TextTokenizer>), None, Some("qwen3")),
+            app(
+                senders,
+                Some(recorder() as Arc<dyn TextTokenizer>),
+                None,
+                Some("qwen3"),
+            ),
             "/v1/messages/count_tokens",
             body.clone(),
         )
@@ -644,11 +688,7 @@ async fn accepted_by_both_routes(history: Value, body: &Value) -> String {
     )
     .await;
     let (senders, mock) = mock_scheduler();
-    let served = post(
-        app(senders, None, None, Some("qwen3")),
-        body.clone(),
-    )
-    .await;
+    let served = post(app(senders, None, None, Some("qwen3")), body.clone()).await;
     let (rid, sink, generate) = take_generate(&mock).await;
     let prompt = generate.text.unwrap_or_default();
     sink.try_send(chunk(rid.as_str(), "ok", true)).unwrap();
@@ -875,10 +915,8 @@ async fn count_tokens_counts_the_prompt_a_turn_would_submit() {
         "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
         "thinking": {"type": "enabled"},
     });
-    let counted = body_json(
-        post_json(app.clone(), "/v1/messages/count_tokens", body.clone()).await,
-    )
-    .await;
+    let counted =
+        body_json(post_json(app.clone(), "/v1/messages/count_tokens", body.clone()).await).await;
     let prompt = served_prompt(&mock, post(app, body).await, "hi").await;
 
     let encoded = recorder.encoded.lock().unwrap();
@@ -918,10 +956,9 @@ async fn the_thinking_switch_changes_the_shared_render_and_the_count() {
             Some("qwen3"),
         );
         let body = turn(&[("thinking", thinking.clone())]);
-        let counted = body_json(
-            post_json(app.clone(), "/v1/messages/count_tokens", body.clone()).await,
-        )
-        .await;
+        let counted =
+            body_json(post_json(app.clone(), "/v1/messages/count_tokens", body.clone()).await)
+                .await;
         let prompt = served_prompt(&mock, post(app, body).await, "a").await;
         assert_eq!(
             counted["input_tokens"],
@@ -939,8 +976,22 @@ async fn the_thinking_switch_changes_the_shared_render_and_the_count() {
     // the template (and not this test) decides what that difference is.
     let (senders, mock) = mock_scheduler();
     let app = app(senders, None, None, Some("qwen3"));
-    let on = served_prompt(&mock, post(app.clone(), turn(&[("thinking", json!({"type": "enabled"}))])).await, "a").await;
-    let off = served_prompt(&mock, post(app, turn(&[("thinking", json!({"type": "disabled"}))])).await, "a").await;
+    let on = served_prompt(
+        &mock,
+        post(
+            app.clone(),
+            turn(&[("thinking", json!({"type": "enabled"}))]),
+        )
+        .await,
+        "a",
+    )
+    .await;
+    let off = served_prompt(
+        &mock,
+        post(app, turn(&[("thinking", json!({"type": "disabled"}))])).await,
+        "a",
+    )
+    .await;
     assert_ne!(on, off, "the thinking switch did not reach the render");
 }
 
@@ -987,7 +1038,10 @@ async fn thinking_shape_is_validated_before_submitting() {
             json!({"type": "adaptive", "budget_tokens": 2048}),
             "budget on adaptive",
         ),
-        (json!({"type": "enabled", "budget_tokens": 512}), "budget below 1024"),
+        (
+            json!({"type": "enabled", "budget_tokens": 512}),
+            "budget below 1024",
+        ),
         (json!({"type": "extended"}), "unknown type"),
     ] {
         let (senders, mock) = mock_scheduler();
@@ -1173,7 +1227,10 @@ async fn a_streamed_turn_states_its_prompt_usage_at_message_start() {
             "one stream is one terminal outcome: {kinds:?}"
         );
         assert_eq!(
-            kinds.iter().filter(|kind| **kind == "message_delta").count(),
+            kinds
+                .iter()
+                .filter(|kind| **kind == "message_delta")
+                .count(),
             1,
             "one stream is one terminal usage frame: {kinds:?}"
         );
@@ -1188,7 +1245,10 @@ async fn a_streamed_turn_states_its_prompt_usage_at_message_start() {
         );
         // The turn has not ended, so no output count is claimed for it yet.
         assert_eq!(start["output_tokens"], 0, "{start}");
-        let index = kinds.iter().position(|kind| *kind == "message_delta").unwrap();
+        let index = kinds
+            .iter()
+            .position(|kind| *kind == "message_delta")
+            .unwrap();
         let delta = &events[index].1;
         assert_eq!(delta["delta"]["stop_reason"], "end_turn", "{delta}");
         // Two frames of one output token each, the chat stream's own accumulated
@@ -1300,7 +1360,10 @@ async fn streamed_argument_fragments_reassemble_in_order() {
     assert!(start < delta && delta < stop, "{kinds:?}");
     assert!(stop < message_delta, "{kinds:?}");
     assert_eq!(
-        kinds.iter().filter(|kind| **kind == "content_block_start").count(),
+        kinds
+            .iter()
+            .filter(|kind| **kind == "content_block_start")
+            .count(),
         1,
         "one call is one block: {kinds:?}"
     );
@@ -1309,7 +1372,9 @@ async fn streamed_argument_fragments_reassemble_in_order() {
     assert_eq!(started["content_block"]["type"], "tool_use");
     assert_eq!(started["content_block"]["name"], "get_weather");
     assert!(
-        started["content_block"]["id"].as_str().is_some_and(|id| !id.is_empty()),
+        started["content_block"]["id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
         "the block must carry the call's id: {started}"
     );
     let index = started["index"].clone();
@@ -1330,7 +1395,10 @@ async fn streamed_argument_fragments_reassemble_in_order() {
         json!({"city": "Paris"}),
         "the fragments did not reassemble: {fragments:?}"
     );
-    assert_eq!(events[stop].1["index"], index, "the block stops at its index");
+    assert_eq!(
+        events[stop].1["index"], index,
+        "the block stops at its index"
+    );
     let delta = &events[message_delta].1;
     assert_eq!(delta["delta"]["stop_reason"], "tool_use", "{delta}");
     // Three frames reached the scheduler, one token each, and the usage the
@@ -1349,7 +1417,8 @@ async fn a_mid_stream_failure_closes_the_sequence() {
     )
     .await;
     let (rid, sink, _) = take_generate(&mock).await;
-    sink.try_send(chunk(rid.as_str(), "partial", false)).unwrap();
+    sink.try_send(chunk(rid.as_str(), "partial", false))
+        .unwrap();
     sink.try_send(ResponseItem::Error(Error::Validation("bad prompt".into())))
         .unwrap();
 
@@ -1414,10 +1483,7 @@ async fn terminal_reasons_report_themselves() {
     .unwrap();
     let text = read_all(served.await.unwrap()).await;
     let frames = events(&text);
-    let kinds: Vec<&str> = frames
-        .iter()
-        .map(|(kind, _)| kind.as_str())
-        .collect();
+    let kinds: Vec<&str> = frames.iter().map(|(kind, _)| kind.as_str()).collect();
     assert!(
         kinds.contains(&"error"),
         "an empty stream is not a completed message: {kinds:?}"
@@ -1442,7 +1508,10 @@ async fn unsupported_input_is_refused_in_the_anthropic_envelope() {
             json!({"model": "model", "max_tokens": 0, "messages": [{"role": "user", "content": "hi"}]}),
             "max_tokens=0",
         ),
-        (json!({"model": "model", "max_tokens": 8, "messages": []}), "no messages"),
+        (
+            json!({"model": "model", "max_tokens": 8, "messages": []}),
+            "no messages",
+        ),
         (
             json!({"model": "model", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}],
                    "tools": [{"name": "late", "input_schema": {}, "defer_loading": true}]}),
@@ -1526,18 +1595,11 @@ async fn unsupported_input_is_refused_in_the_anthropic_envelope() {
 async fn no_template_is_a_refusal_on_both_routes() {
     for path in ["/v1/messages", "/v1/messages/count_tokens"] {
         let (senders, _) = mock_scheduler();
-        let value = body_json(
-            post_json(
-                routes().with_state(bare_state(senders)),
-                path,
-                turn(&[]),
-            )
-            .await,
-        )
-        .await;
+        let value =
+            body_json(post_json(routes().with_state(bare_state(senders)), path, turn(&[])).await)
+                .await;
         assert_eq!(
-            value["error"]["message"],
-            "this model has no usable chat template",
+            value["error"]["message"], "this model has no usable chat template",
             "{path}: {value}"
         );
     }

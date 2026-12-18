@@ -61,7 +61,11 @@ pub(crate) fn exposition(dir: &Path) -> Result<Vec<u8>, String> {
         // and nothing else; anything non-regular behind that name is rejected
         // by `read_db` rather than waited on — a scrape must never park a
         // blocking-pool thread in an open() that a writer owes it.
-        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".db")) {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".db"))
+        {
             files.push(path);
         }
     }
@@ -146,7 +150,9 @@ fn parse_source(name: &str) -> Result<Source, String> {
     } else {
         String::new()
     };
-    let live_gauge = mode.strip_prefix("live").is_some_and(|rest| !rest.is_empty());
+    let live_gauge = mode
+        .strip_prefix("live")
+        .is_some_and(|rest| !rest.is_empty());
     // `_read_metrics`' own split: the pid is the segment after the type (and
     // after the mode, for gauges), with the `.db` suffix taken off.
     let parts: Vec<&str> = name.split('_').collect();
@@ -154,7 +160,12 @@ fn parse_source(name: &str) -> Result<Source, String> {
         Some(pid) => pid.strip_suffix(".db").unwrap_or(*pid).to_string(),
         None => String::new(),
     };
-    Ok(Source { kind, mode, live_gauge, pid })
+    Ok(Source {
+        kind,
+        mode,
+        live_gauge,
+        pid,
+    })
 }
 
 /// One file's committed entries: (json key, value, timestamp).
@@ -347,7 +358,13 @@ impl Family {
 
 impl Collector {
     /// Fold one committed entry, per `_read_metrics` + `_accumulate_metrics`.
-    fn add(&mut self, source: &Source, key: String, value: f64, timestamp: f64) -> Result<(), String> {
+    fn add(
+        &mut self,
+        source: &Source,
+        key: String,
+        value: f64,
+        timestamp: f64,
+    ) -> Result<(), String> {
         // The key is `[family, sample_name, labels, help]` as `mmap_key`
         // wrote it with `json.dumps(..., sort_keys=True)`.
         let parsed: Vec<Value> = serde_json::from_str(&key)
@@ -447,13 +464,13 @@ fn accumulate(
             let le = labels.iter().position(|(name, _)| name == "le");
             if let Some(at) = le {
                 let spelling = labels.remove(at).1;
-                // `float(l[1])` in Python: an unparseable `le` raises out of
+                // `float(l[1])` in Python: an unparsable `le` raises out of
                 // `collect`, which is a failed collection, not a dropped
                 // bucket. The number keys the merge; the string is kept for
                 // the line the scrape will print.
-                let le = spelling.parse::<f64>().map_err(|_| format!(
-                    "histogram bucket label le={spelling:?} is not a number"
-                ))?;
+                let le = spelling.parse::<f64>().map_err(|_| {
+                    format!("histogram bucket label le={spelling:?} is not a number")
+                })?;
                 family
                     .buckets
                     .entry(labels)
@@ -535,7 +552,10 @@ fn pushed(labels: &[(String, String)], key: &str, value: String) -> Vec<(String,
 }
 
 fn refs(labels: &[(String, String)]) -> Vec<(&str, &str)> {
-    labels.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+    labels
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
 }
 
 // ── exposition primitives ───────────────────────────────────────────────────
@@ -569,7 +589,11 @@ pub(crate) fn sample(out: &mut String, name: &str, labels: &[(&str, &str)], valu
             }
             out.push_str(&escape_label_name(key));
             out.push_str("=\"");
-            out.push_str(&val.replace('\\', "\\\\").replace('\n', "\\n").replace('"', "\\\""));
+            out.push_str(
+                &val.replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('"', "\\\""),
+            );
             out.push('"');
         }
         out.push('}');
@@ -601,18 +625,23 @@ fn escape_identifier(name: &str, metric: bool) -> String {
     // first) digits, plus `:` anywhere for metric names.
     let valid_first = |c: char| c.is_ascii_alphabetic() || c == '_' || (metric && c == ':');
     let valid_rest = |c: char| valid_first(c) || c.is_ascii_digit();
-    let whole_valid = !name.is_empty()
-        && {
-            let mut chars = name.chars();
-            let first = chars.next().is_some_and(valid_first);
-            first && chars.all(|c| valid_rest(c))
-        };
+    let whole_valid = !name.is_empty() && {
+        let mut chars = name.chars();
+        let first = chars.next().is_some_and(valid_first);
+        first && chars.all(|c| valid_rest(c))
+    };
     if whole_valid {
         return name.to_string();
     }
     name.chars()
         .enumerate()
-        .map(|(i, c)| if i == 0 && valid_first(c) || i > 0 && valid_rest(c) { c } else { '_' })
+        .map(|(i, c)| {
+            if i == 0 && valid_first(c) || i > 0 && valid_rest(c) {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -652,11 +681,7 @@ pub(crate) fn number(value: f64) -> String {
         Some(dot) if value > 0.0 && dot > 6 => {
             let (head, frac) = s.split_at(dot);
             let digits = format!("{}.{}{}", &head[..1], &head[1..], &frac[1..]);
-            format!(
-                "{}e+{:02}",
-                digits.trim_end_matches(['0', '.']),
-                dot - 1
-            )
+            format!("{}e+{:02}", digits.trim_end_matches(['0', '.']), dot - 1)
         }
         _ => s,
     }
@@ -675,7 +700,11 @@ fn shortest_digits(value: f64) -> (String, String, isize) {
         .to_string();
     (
         sign.to_string(),
-        if digits.is_empty() { "0".into() } else { digits },
+        if digits.is_empty() {
+            "0".into()
+        } else {
+            digits
+        },
         exponent.parse::<isize>().expect("a numeric exponent"),
     )
 }
@@ -811,9 +840,9 @@ mod tests {
         // value the writer packed.
         const GOLDEN: &[u8] = &[
             72, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 91, 34, 102, 97, 109, 34, 44, 32, 34, 102, 97,
-            109, 95, 116, 111, 116, 97, 108, 34, 44, 32, 123, 34, 97, 34, 58, 32, 34, 120, 34,
-            125, 44, 32, 34, 104, 101, 108, 112, 34, 93, 32, 32, 32, 32, 0, 0, 0, 0, 0, 0, 69, 64,
-            0, 0, 0, 0, 0, 0, 0, 0,
+            109, 95, 116, 111, 116, 97, 108, 34, 44, 32, 123, 34, 97, 34, 58, 32, 34, 120, 34, 125,
+            44, 32, 34, 104, 101, 108, 112, 34, 93, 32, 32, 32, 32, 0, 0, 0, 0, 0, 0, 69, 64, 0, 0,
+            0, 0, 0, 0, 0, 0,
         ];
         let one = record("fam", "fam_total", &[("a", "x")], "help", 42.0, 0.0);
         assert_eq!(db(&[one]), {
@@ -848,9 +877,8 @@ mod tests {
     #[test]
     fn histograms_render_cumulative_in_numeric_le_order() {
         let dir = temp_dir("histograms");
-        let bucket = |le: &str, count: f64| {
-            record("fh", "fh_bucket", &[("le", le)], "hist", count, 0.0)
-        };
+        let bucket =
+            |le: &str, count: f64| record("fh", "fh_bucket", &[("le", le)], "hist", count, 0.0);
         std::fs::write(
             dir.join("histogram_1.db"),
             db(&[
@@ -868,7 +896,11 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("histogram_2.db"),
-            db(&[bucket("10.0", 2.0), bucket("100.0", 3.0), bucket("+Inf", 5.0)]),
+            db(&[
+                bucket("10.0", 2.0),
+                bucket("100.0", 3.0),
+                bucket("+Inf", 5.0),
+            ]),
         )
         .unwrap();
         // "10" sorts before "100" by text and after it by value; the render
@@ -1013,10 +1045,17 @@ mod tests {
         // Only the vanished live file listed: the scrape answers off the
         // file that is still there.
         let text = scrape_files(&[gone.clone(), live]).unwrap();
-        assert!(String::from_utf8(text).unwrap().contains(r#"ga{pid="7"} 1.0"#));
+        assert!(
+            String::from_utf8(text)
+                .unwrap()
+                .contains(r#"ga{pid="7"} 1.0"#)
+        );
         // A vanished non-live file is an error…
         std::fs::remove_file(&counter).unwrap();
-        assert!(scrape_files(&[counter]).is_err(), "a vanished counter was skipped");
+        assert!(
+            scrape_files(&[counter]).is_err(),
+            "a vanished counter was skipped"
+        );
         // …and so is a stray `.db` the collector cannot type.
         std::fs::write(dir.join("notes.db"), b"not a metrics file").unwrap();
         assert!(exposition(&dir).is_err(), "a stray .db scraped clean");
@@ -1039,7 +1078,10 @@ mod tests {
         )
         .unwrap();
         let text = String::from_utf8(exposition(&dir).unwrap()).unwrap();
-        assert!(text.contains(r#"# HELP fe_total help \\ and\nnewline"#), "{text}");
+        assert!(
+            text.contains(r#"# HELP fe_total help \\ and\nnewline"#),
+            "{text}"
+        );
         assert!(text.contains(r#"fe_total{k="a\"b\\c\nd"} 1.0"#), "{text}");
     }
 
@@ -1169,7 +1211,10 @@ mod tests {
         let outcome = rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("a pipe at a .db name blocked the scrape");
-        assert!(outcome.is_err(), "a pipe scraped as if it were a file: {outcome:?}");
+        assert!(
+            outcome.is_err(),
+            "a pipe scraped as if it were a file: {outcome:?}"
+        );
     }
 
     /// A `*.db` name that is a directory fails the collection, as opening a

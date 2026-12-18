@@ -1084,16 +1084,19 @@ mod tests {
     /// belong to, and must not read the two new columns as another family.
     #[test]
     fn decodes_the_header_python_actually_produces() {
-        let header = unhex(&[
-            "dc0012",                               // array16, 18 columns
-            "93a57269642d30a472696431a472696432",   // rids: rid-0, rid1, rid2
-            "93c0c0c0",                             // finish_reasons: no terminal frame
-            "93030303",                             // prompt_tokens: 3,3,3
-            "93010201",                             // tok_lens: 1,2,1
-            "909090909090909090909090",             // 12 empty extras columns
-            "93070004",                             // cached_tokens: 7,0,4
-            "93000506",                             // reasoning_tokens: 0,5,6
-        ].concat());
+        let header = unhex(
+            &[
+                "dc0012",                             // array16, 18 columns
+                "93a57269642d30a472696431a472696432", // rids: rid-0, rid1, rid2
+                "93c0c0c0",                           // finish_reasons: no terminal frame
+                "93030303",                           // prompt_tokens: 3,3,3
+                "93010201",                           // tok_lens: 1,2,1
+                "909090909090909090909090",           // 12 empty extras columns
+                "93070004",                           // cached_tokens: 7,0,4
+                "93000506",                           // reasoning_tokens: 0,5,6
+            ]
+            .concat(),
+        );
         // tok_lens claims 1 + 2 + 1 ids, so the data buffer is exactly 16 bytes.
         let data: Vec<u8> = (10i32..14i32).flat_map(|x| x.to_le_bytes()).collect();
         let framed = frame_decode_batch_cols(&header, &[&data]);
@@ -1158,7 +1161,7 @@ mod tests {
             Value::Array(vec![Value::Nil, Value::Nil, Value::Nil]),
             arr_u(&[1, 1, 1]),
             arr_u(&[1, 1, 1]),
-            arr_u(&[]),  // out_lp_lens …
+            arr_u(&[]), // out_lp_lens …
             arr_u(&[]),
             arr_u(&[]),
             arr_u(&[]),
@@ -1169,7 +1172,7 @@ mod tests {
             arr_u(&[]),
             arr_u(&[]),
             arr_u(&[]),
-            arr_u(&[]), // … hidden_poslens
+            arr_u(&[]),     // … hidden_poslens
             arr_u(&[3, 3]), // cached_tokens: 2 counts for 3 requests
             arr_u(&[]),     // reasoning_tokens
         ]);
@@ -1180,7 +1183,10 @@ mod tests {
 
         let mut routed = 0usize;
         let decoded = for_each_chunk(&framed[1..], |_| routed += 1);
-        assert!(!decoded.ok, "a partial per-request column must reject the frame");
+        assert!(
+            !decoded.ok,
+            "a partial per-request column must reject the frame"
+        );
         assert_eq!(routed, 0);
         assert_eq!(
             decoded.rids,
@@ -1212,7 +1218,10 @@ mod tests {
 
         let mut routed = 0usize;
         let decoded = for_each_chunk(&framed[1..], |_| routed += 1);
-        assert!(!decoded.ok, "an unexpected arity must be rejected, not realigned");
+        assert!(
+            !decoded.ok,
+            "an unexpected arity must be rejected, not realigned"
+        );
         assert_eq!(routed, 0);
     }
 

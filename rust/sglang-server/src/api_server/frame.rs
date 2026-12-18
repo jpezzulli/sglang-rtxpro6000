@@ -727,9 +727,7 @@ mod tests {
 
         let mut acc = OutputAccumulator::default();
         acc.fold(&event);
-        let fast = as_json(
-            &cumulative_frame_json(&acc, "5", None).expect("no extras → fast path"),
-        );
+        let fast = as_json(&cumulative_frame_json(&acc, "5", None).expect("no extras → fast path"));
         assert_eq!(fast["meta_info"]["cached_tokens"], 12);
         assert_eq!(fast["meta_info"]["reasoning_tokens"], 3);
         assert_eq!(fast, slow, "both paths must emit the same document");

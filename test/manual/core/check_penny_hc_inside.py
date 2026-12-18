@@ -51,8 +51,7 @@ def _boundary_callable():
         child
         for cls in (node for node in tree.body if isinstance(node, ast.ClassDef))
         for child in cls.body
-        if isinstance(child, ast.FunctionDef)
-        and child.name == "_prepare_qwen4_exp_mlp"
+        if isinstance(child, ast.FunctionDef) and child.name == "_prepare_qwen4_exp_mlp"
     )
     return compile(ast.Module([rows, method], type_ignores=[]), _MODEL, "exec")
 
@@ -202,15 +201,15 @@ def check_fused_prologue_source():
     ], "the gate interface is four args, no donor options"
     assert gate.args.defaults == [], "and no caller-supplied partials"
     body = "".join(_source(_COMBINE_PY).splitlines(True)[gate.lineno - 1 :])
-    assert "(n.shape[0], _SPLIT, hc_count), dtype=torch.float32" in body, (
-        "one fresh exact [rows, 8, hc] fp32 buffer, owned by the caller"
-    )
+    assert (
+        "(n.shape[0], _SPLIT, hc_count), dtype=torch.float32" in body
+    ), "one fresh exact [rows, 8, hc] fp32 buffer, owned by the caller"
     cuh = _source(_COMBINE_CUH)
     start = cuh.index("run_gate(")
     run_gate = cuh[start : cuh.index("  static void\n  run(", start)]
-    assert "TensorMatcher({M, kSplit, kHcCount})" in run_gate, (
-        "the partials buffer is verified to the same row count as the activations"
-    )
+    assert (
+        "TensorMatcher({M, kSplit, kHcCount})" in run_gate
+    ), "the partials buffer is verified to the same row count as the activations"
     assert "part_rows" not in run_gate, "not a looser symbolic row count"
 
     hyp = _source(_HYP)
@@ -231,12 +230,11 @@ def check_fused_prologue_source():
         "the last quotient is CUDA's correctly-rounded divide, as the split apply"
         " kernel computes it under normal (non-fast) math"
     )
-    assert "sigmoid_arg = libdevice.div_rn(-total, hc_32)" in prologue, (
-        "explicit fp32 operands, and the exponent's argument is rounded too"
-    )
     assert (
-        "a = libdevice.div_rn(two_32, one_32 + libdevice.exp(sigmoid_arg))"
-        in prologue
+        "sigmoid_arg = libdevice.div_rn(-total, hc_32)" in prologue
+    ), "explicit fp32 operands, and the exponent's argument is rounded too"
+    assert (
+        "a = libdevice.div_rn(two_32, one_32 + libdevice.exp(sigmoid_arg))" in prologue
     ), "expf on float32, not Triton's exp2 approximation"
     assert "tl.exp(" not in prologue, "Triton's own exp is a different float"
     assert prologue.index("tl.store(x_ptr") < prologue.index("x = xb.to"), (

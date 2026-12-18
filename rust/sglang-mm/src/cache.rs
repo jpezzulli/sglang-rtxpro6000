@@ -259,7 +259,10 @@ mod tests {
         cache.insert(key(2), &item(8, 2.0));
         assert!(cache.get(key(1)).is_some()); // key 1 is now the freshest
         cache.insert(key(3), &item(8, 3.0));
-        assert!(cache.get(key(2)).is_none(), "least-recently-used went first");
+        assert!(
+            cache.get(key(2)).is_none(),
+            "least-recently-used went first"
+        );
         assert!(cache.get(key(1)).is_some() && cache.get(key(3)).is_some());
         assert!(cache.retained_bytes() <= cache.budget_bytes());
     }

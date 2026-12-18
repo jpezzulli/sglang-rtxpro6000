@@ -88,16 +88,10 @@ def load_dispatch():
         "_gdn_ba_c1_logged": False,
         "_gdn_ba_c2_logged": False,
         "envs": SimpleNamespace(
-            SGLANG_PENNY_GDN_BA_C1=SimpleNamespace(
-                get=lambda: STATE.get("c1", False)
-            ),
-            SGLANG_PENNY_GDN_BA_C2=SimpleNamespace(
-                get=lambda: STATE.get("c2", False)
-            ),
+            SGLANG_PENNY_GDN_BA_C1=SimpleNamespace(get=lambda: STATE.get("c1", False)),
+            SGLANG_PENNY_GDN_BA_C2=SimpleNamespace(get=lambda: STATE.get("c2", False)),
         ),
-        "get_forward": lambda: FORWARD_READS.__setitem__(
-            "n", FORWARD_READS["n"] + 1
-        )
+        "get_forward": lambda: FORWARD_READS.__setitem__("n", FORWARD_READS["n"] + 1)
         or SimpleNamespace(penny_m16_both=STATE.get("proof", False)),
         "get_parallel": lambda: SimpleNamespace(tp_size=STATE.get("tp", 1)),
         "UnquantizedLinearMethod": UnquantizedLinearMethod,
@@ -138,31 +132,42 @@ def run(dispatch, hs=None, ba=None, **state):
     STATE.clear()
     STATE.update(c1=True, proof=4, tp=1)
     STATE.update(state)
-    return dispatch(ba if ba is not None else layer(),
-                    hs if hs is not None else t((4, 2560)))
+    return dispatch(
+        ba if ba is not None else layer(), hs if hs is not None else t((4, 2560))
+    )
 
 
 def check_eligible(dispatch):
     ba = layer()
     hs4 = t((4, 2560))
-    assert run(dispatch, hs4, ba) is SENTINEL, "eligible C1 did not return the GEMV tensor"
-    assert GEMV_CALLS == [(hs4, ba.in_proj_ba.weight)], "GEMV did not get the live input/weight"
+    assert (
+        run(dispatch, hs4, ba) is SENTINEL
+    ), "eligible C1 did not return the GEMV tensor"
+    assert GEMV_CALLS == [
+        (hs4, ba.in_proj_ba.weight)
+    ], "GEMV did not get the live input/weight"
     assert run(dispatch, hs4, ba) is SENTINEL
     hs8 = t((8, 2560))
-    assert run(dispatch, hs8, ba, proof=8, c1=False, c2=True) is SENTINEL, (
-        "eligible C2 did not return the GEMV tensor"
+    assert (
+        run(dispatch, hs8, ba, proof=8, c1=False, c2=True) is SENTINEL
+    ), "eligible C2 did not return the GEMV tensor"
+    assert GEMV_CALLS == [
+        (hs8, ba.in_proj_ba.weight)
+    ], "GEMV did not get the live input/weight"
+    assert (
+        run(dispatch, hs8, ba, proof=8, c2=True) is SENTINEL
+    ), "C2 with C1 also on did not reach the GEMV"
+    print(
+        "  eligible C1 and C2: GEMV in place of in_proj_ba, own weight, tensor returned"
     )
-    assert GEMV_CALLS == [(hs8, ba.in_proj_ba.weight)], "GEMV did not get the live input/weight"
-    assert run(dispatch, hs8, ba, proof=8, c2=True) is SENTINEL, (
-        "C2 with C1 also on did not reach the GEMV"
-    )
-    print("  eligible C1 and C2: GEMV in place of in_proj_ba, own weight, tensor returned")
 
 
 def check_marker(dispatch, ns):
     ba = layer()
     hs4, hs8 = t((4, 2560)), t((8, 2560))
-    run(dispatch, hs8, ba, proof=8, c2=True)  # eager warmups: GEMVs run, capture flag off
+    run(
+        dispatch, hs8, ba, proof=8, c2=True
+    )  # eager warmups: GEMVs run, capture flag off
     run(dispatch, hs4, ba)
     assert GEMV_CALLS and not LOGS, "a warmup logged a marker"
     assert ns["_gdn_ba_c1_logged"] is False, "warmup consumed the C1 marker"
@@ -178,9 +183,9 @@ def check_marker(dispatch, ns):
     assert len(LOGS) == 1, "first captured C2 call did not log its marker"
     c2_log = LOGS[0]
     wording(c2_log, "SGLANG_PENNY_GDN_BA_C2", "8x2560")
-    assert ns["_gdn_ba_c2_logged"] is True and ns["_gdn_ba_c1_logged"] is False, (
-        "C2 capture spent the wrong marker"
-    )
+    assert (
+        ns["_gdn_ba_c2_logged"] is True and ns["_gdn_ba_c1_logged"] is False
+    ), "C2 capture spent the wrong marker"
     run(dispatch, hs4, ba, capturing=True)
     assert len(LOGS) == 1, "first captured C1 call did not log its marker"
     wording(LOGS[0], "SGLANG_PENNY_GDN_BA_C1", "4x2560")
@@ -201,18 +206,12 @@ def check_rejections(dispatch):
     ba_f32w = layer()
     ba_f32w.in_proj_ba.weight = t((96, 2560), torch.float32)
     rejections = {
-        "switches off (default)": dict(
-            ba=layer(), hs=t((4, 2560)), c1=False
-        ),
+        "switches off (default)": dict(ba=layer(), hs=t((4, 2560)), c1=False),
         "no forward proof (ordinary routing, incl. plain 4- and 8-row batches)": dict(
             ba=layer(), hs=t((4, 2560)), proof=False, c2=True
         ),
-        "ordinary 8-row input": dict(
-            ba=layer(), hs=t((8, 2560)), proof=False, c2=True
-        ),
-        "C2 proof with C2 switch off": dict(
-            ba=layer(), hs=t((8, 2560)), proof=8
-        ),
+        "ordinary 8-row input": dict(ba=layer(), hs=t((8, 2560)), proof=False, c2=True),
+        "C2 proof with C2 switch off": dict(ba=layer(), hs=t((8, 2560)), proof=8),
         "C1 proof with only C2 on (isolation)": dict(
             ba=layer(), hs=t((4, 2560)), c1=False, c2=True
         ),
@@ -263,7 +262,9 @@ def check_source_shape():
         "                    projected_states_ba, _ = self.in_proj_ba(hidden_states)\n"
         "            current_stream.wait_stream(self.alt_stream)\n"
     )
-    assert text.count(block) == 1, "the trial is not hooked into the alt-stream block once"
+    assert (
+        text.count(block) == 1
+    ), "the trial is not hooked into the alt-stream block once"
     assert text.count("self._gdn_ba_c1_project(hidden_states)") == 1
     assert text.count("projected_states_ba, _ = self.in_proj_ba(hidden_states)") == 2
     assert text.count("projected_states_ba, _ = self.in_proj_ba(hs_bf16)") == 2
@@ -281,20 +282,22 @@ def check_source_shape():
             if isinstance(n, ast.FunctionDef) and n.name == "_gdn_ba_c1_project"
         ),
     )
-    assert not any(s in fn_src for s in (".item()", "synchronize(", ".cpu()")), (
-        "the trial reads or syncs the device"
-    )
+    assert not any(
+        s in fn_src for s in (".item()", "synchronize(", ".cpu()")
+    ), "the trial reads or syncs the device"
     # Both switches are private, declared off, and note their M16 dependency.
     env_src = (SRT / "environ.py").read_text()
     assert "SGLANG_PENNY_GDN_BA_C1 = EnvBool(False)" in env_src
     assert "SGLANG_PENNY_GDN_BA_C2 = EnvBool(False)" in env_src
-    c1_block = env_src[env_src.index("Private dev trial: during the Flash-Next"):]
+    c1_block = env_src[env_src.index("Private dev trial: during the Flash-Next") :]
     assert "SGLANG_PENNY_M16_BOTH=1" in c1_block[:800], "M16 dependency not noted"
     c2_at = env_src.index("SGLANG_PENNY_GDN_BA_C2 = EnvBool(False)")
-    c2_block = env_src[env_src.rindex("Private dev trial", 0, c2_at):c2_at]
+    c2_block = env_src[env_src.rindex("Private dev trial", 0, c2_at) : c2_at]
     assert "SGLANG_PENNY_M16_BOTH=1" in c2_block, "C2 M16 dependency not noted"
     assert "launcher" in c2_block, "C2 launcher dependency not noted"
-    print("  source: GEMV call sits in the alt-stream block, waits and splits untouched")
+    print(
+        "  source: GEMV call sits in the alt-stream block, waits and splits untouched"
+    )
 
 
 def main():

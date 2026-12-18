@@ -63,10 +63,19 @@ KERNEL_SIBLINGS = ("penny_m16_base", "penny_m8_fc1")
 #: Kept in step with ``sm12x_csf``, which is stubbed below: 4 down | 8 gate | 16 up.
 CSF_PACKED = {"csf": 28, "csf_verified": 28}
 
-GEOMETRY = {"num_local_experts": 512, "top_k": 10, "hidden_size": 2560,
-            "intermediate_size": 640}
-CONFIG = {"is_gated": True, "activation": "silu", "gemm1_clamp_limit": None,
-          "swiglu_limit": None, "intermediate_size_per_partition": 640}
+GEOMETRY = {
+    "num_local_experts": 512,
+    "top_k": 10,
+    "hidden_size": 2560,
+    "intermediate_size": 640,
+}
+CONFIG = {
+    "is_gated": True,
+    "activation": "silu",
+    "gemm1_clamp_limit": None,
+    "swiglu_limit": None,
+    "intermediate_size_per_partition": 640,
+}
 
 
 class _Rows:
@@ -88,8 +97,10 @@ class _Logger:
 
 
 #: The donor's positional order after ``hidden_states``.
-TAIL = tuple([_Rows(4), _Rows(4)] + ["w1", "s1", "g1", "w2", "s2", "g2", "a1", "a2",
-                                     "out", "workspace"])
+TAIL = tuple(
+    [_Rows(4), _Rows(4)]
+    + ["w1", "s1", "g1", "w2", "s2", "g2", "a1", "a2", "out", "workspace"]
+)
 
 
 #: What the outer line may not claim: the tile widths are the tested module's own
@@ -156,9 +167,7 @@ class _Trial:
         _stub("sglang.srt.utils", is_flashinfer_available=lambda: False)
         _stub(
             "torch",
-            cuda=SimpleNamespace(
-                is_current_stream_capturing=lambda: self.capturing[0]
-            ),
+            cuda=SimpleNamespace(is_current_stream_capturing=lambda: self.capturing[0]),
             compiler=SimpleNamespace(is_compiling=lambda: self.compiling[0]),
         )
         self.sm12x = _load(
@@ -177,6 +186,7 @@ class _Trial:
         self.sm12x._M16_BOTH_REPORTED.clear()
         records = []
         if kernel_present:
+
             def run_moe_w4a4(*args, **kwargs):
                 records.append((args, kwargs))
                 return "kernel"
@@ -191,9 +201,7 @@ class _Trial:
 
         runner = SimpleNamespace(incumbent=incumbent)
         runner._run = incumbent
-        self.sm12x._install_m16_both(
-            runner, SimpleNamespace(**config), **geometry
-        )
+        self.sm12x._install_m16_both(runner, SimpleNamespace(**config), **geometry)
         return runner, records
 
     def launch(self, runner, rows=4, flag=4, csf=CSF_PACKED, traced=False):
@@ -221,7 +229,14 @@ class _Trial:
 
 def check_both_eligible_pairs_take_the_tested_kernel_once_and_unchanged(trial):
     for logical, launch_rows in {
-        4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32, 28: 32, 32: 32
+        4: 4,
+        8: 8,
+        12: 16,
+        16: 16,
+        20: 32,
+        24: 32,
+        28: 32,
+        32: 32,
     }.items():
         runner, records = trial.layer()
         assert trial.verify(runner, logical) == "kernel", logical
@@ -293,8 +308,9 @@ def check_only_the_qualified_layer_gets_a_branch(trial):
         assert runner._run is runner.incumbent, label
         assert trial.verify(runner, 4) == "incumbent", label
         assert [r[0] for r in records] == ["incumbent"], label
-    trial.layer(kernel_present=False, intermediate_size=320,
-                intermediate_size_per_partition=320)
+    trial.layer(
+        kernel_present=False, intermediate_size=320, intermediate_size_per_partition=320
+    )
 
 
 def check_qualified_layer_without_the_module_fails_clearly(trial):
@@ -318,17 +334,21 @@ def check_qualified_layer_without_the_module_fails_clearly(trial):
     # The eight qualified pairs, and nothing else: C1 and C2 one-to-one, C3 and C4
     # at 16, C5 through C8 only at 32.
     assert trial.sm12x.M16_BOTH_LAUNCH_BY_LOGICAL == {
-        4: 4, 8: 8, 12: 16, 16: 16, 20: 32, 24: 32, 28: 32, 32: 32
+        4: 4,
+        8: 8,
+        12: 16,
+        16: 16,
+        20: 32,
+        24: 32,
+        28: 32,
+        32: 32,
     }
     # The only reader of the switch is the guarded install in build(), and it is
     # declared off: an unset launch never imports the module or changes the kernel.
     assert (
-        "if envs.SGLANG_PENNY_M16_BOTH.get():\n            _install_m16_both("
-        in source
+        "if envs.SGLANG_PENNY_M16_BOTH.get():\n            _install_m16_both(" in source
     )
-    assert "SGLANG_PENNY_M16_BOTH = EnvBool(False)" in (
-        SRT / "environ.py"
-    ).read_text()
+    assert "SGLANG_PENNY_M16_BOTH = EnvBool(False)" in (SRT / "environ.py").read_text()
 
 
 def check_selector_resolves_its_kernels_as_packaged_siblings(trial):
@@ -347,9 +367,9 @@ def check_selector_resolves_its_kernels_as_packaged_siblings(trial):
         if isinstance(node, ast.ImportFrom)
         and {alias.name for alias in node.names} & set(KERNEL_SIBLINGS)
     ]
-    assert len(imports) == 1 and imports[0].level == 1, (
-        "the selector does not import its kernels as packaged siblings"
-    )
+    assert (
+        len(imports) == 1 and imports[0].level == 1
+    ), "the selector does not import its kernels as packaged siblings"
     pkg = sys.modules[PACKAGE]
     dotted = tuple(f"{PACKAGE}.{leaf}" for leaf in KERNEL_SIBLINGS)
     originals = {name: sys.modules.get(name) for name in (TRIAL_MODULE, *dotted)}
@@ -408,7 +428,8 @@ def check_selection_is_reported_once_per_logical_shape_and_launch_kind(trial):
             lines = [line for line in logger.lines if f"layer's {logical}-row" in line]
             assert len(lines) == 2, (logical, logger.lines)
             assert all(
-                f"launch shape {launch_rows}" in line and "mask 28" in line
+                f"launch shape {launch_rows}" in line
+                and "mask 28" in line
                 and not any(word in line.partition(": ")[2] for word in TACTIC_WORDS)
                 for line in lines
             ), logical
@@ -425,7 +446,10 @@ def check_a_failed_launch_is_not_reported_as_ran(trial):
 
     logger = _Logger()
     original, trial.sm12x.logger = trial.sm12x.logger, logger
-    resolver, trial.sm12x._m16_both_kernel = trial.sm12x._m16_both_kernel, lambda: tested
+    resolver, trial.sm12x._m16_both_kernel = (
+        trial.sm12x._m16_both_kernel,
+        lambda: tested,
+    )
     try:
         runner, records = trial.layer()
         try:
@@ -514,9 +538,7 @@ def check_model_scopes_the_flag_around_the_decoder_forward(trial):
     assert "forward_batch.batch_size == input_ids.shape[0] // 4" in body
     # The pair table is the runner's own, reached only from the switch-on branch, and
     # the model never pulls the MoE runner in at module level.
-    assert (
-        "from sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4 import" in body
-    )
+    assert "from sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4 import" in body
 
     def module_names(node):
         if isinstance(node, ast.ImportFrom):

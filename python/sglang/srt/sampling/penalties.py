@@ -41,7 +41,6 @@ import torch
 
 from sglang.srt.sampling.penaltylib.repetition_penalty import apply_scaling_penalties
 from sglang.srt.utils.common import (
-    get_compiler_backend,
     get_device_sm,
     is_cuda,
     is_npu,
@@ -72,6 +71,7 @@ def verify_kernel_supported() -> bool:
     if _has_verify_kernel is None:
         _has_verify_kernel = _is_cuda and get_device_sm() >= 80
     return _has_verify_kernel
+
 
 _FREQUENCY = 1
 _PRESENCE = 2

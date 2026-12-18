@@ -187,8 +187,8 @@ impl Server {
             api_server::metrics::Provider::new(dir)
                 .with_accountant(api_server::metrics::Accountant::new(&cfg.server_args))
         });
-        let rt = runtime::start(cfg, metrics)
-            .map_err(|e| value_error("runtime start failed", e))?;
+        let rt =
+            runtime::start(cfg, metrics).map_err(|e| value_error("runtime start failed", e))?;
         Ok(Self { rt })
     }
 

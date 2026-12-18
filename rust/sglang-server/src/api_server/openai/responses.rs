@@ -195,7 +195,9 @@ async fn create_response(
 ) -> Response {
     let Json(request) = match body {
         Ok(body) => body,
-        Err(rejection) => return openai_error(StatusCode::BAD_REQUEST, rejection.body_text(), false),
+        Err(rejection) => {
+            return openai_error(StatusCode::BAD_REQUEST, rejection.body_text(), false);
+        }
     };
     let stream = flag(&request, "stream");
     let plan = match plan(&state, &request) {
@@ -305,8 +307,9 @@ async fn create(state: Arc<AppState>, plan: Plan, stream: bool) -> Response {
             // option this route never forwards.
             true,
         );
-        let events = response_events(plan, chunks, Some(termination_rx))
-            .map(|(kind, payload)| Ok::<_, Infallible>(Event::default().event(kind).data(payload.to_string())));
+        let events = response_events(plan, chunks, Some(termination_rx)).map(|(kind, payload)| {
+            Ok::<_, Infallible>(Event::default().event(kind).data(payload.to_string()))
+        });
         return Sse::new(events).into_response();
     }
 
@@ -321,7 +324,15 @@ async fn create(state: Arc<AppState>, plan: Plan, stream: bool) -> Response {
             return (status, Json(error_payload(status, message))).into_response();
         }
     };
-    unary_response(&plan, output, parser, reasoning_parser, tools, parallel_tool_calls).await
+    unary_response(
+        &plan,
+        output,
+        parser,
+        reasoning_parser,
+        tools,
+        parallel_tool_calls,
+    )
+    .await
 }
 
 /// Fold one submitted turn to its terminal output, disarming `guard` on a
@@ -417,7 +428,12 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
     }
     match request.get("truncation") {
         None | Some(Value::Null) | Some(Value::String(_)) => {}
-        Some(_) => return Err(Failure::bad("truncation must be a string", Some("truncation"))),
+        Some(_) => {
+            return Err(Failure::bad(
+                "truncation must be a string",
+                Some("truncation"),
+            ));
+        }
     }
     if request
         .get("truncation")
@@ -448,9 +464,10 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
             ));
         }
     }
-    if request.get("top_logprobs").is_some_and(|value| {
-        !value.is_null() && value.as_u64().is_none_or(|count| count != 0)
-    }) {
+    if request
+        .get("top_logprobs")
+        .is_some_and(|value| !value.is_null() && value.as_u64().is_none_or(|count| count != 0))
+    {
         return Err(Failure::bad(
             "logprobs are not emitted by the stateless route: omit top_logprobs",
             Some("top_logprobs"),
@@ -462,8 +479,7 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
     // choice, parsed calls and history never disagree on a spelling (Python's
     // `_tool_identities`).
     let declarations = declared_tools(request.get("tools"))?;
-    let identities =
-        ToolIdentities::new(&declarations, replayed_identities(request.get("input")));
+    let identities = ToolIdentities::new(&declarations, replayed_identities(request.get("input")));
     let messages = chat_messages(request, &identities)?;
     let max_output_tokens = match request.get("max_output_tokens") {
         None | Some(Value::Null) => None,
@@ -517,14 +533,19 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
                 ));
             }
         }
-        effort = reasoning.get("effort").cloned().filter(|value| !value.is_null());
-        summary = reasoning.get("summary").cloned().filter(|value| !value.is_null());
+        effort = reasoning
+            .get("effort")
+            .cloned()
+            .filter(|value| !value.is_null());
+        summary = reasoning
+            .get("summary")
+            .cloned()
+            .filter(|value| !value.is_null());
         reasoning_summary = summary.is_some();
         if let Some(effort) = &effort {
             // The chat request's own effort vocabulary; a value outside it is
             // refused here so the 400 names `reasoning`, not the whole body.
-            const EFFORTS: [&str; 7] =
-                ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+            const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
             let name = effort.as_str().ok_or_else(|| {
                 Failure::bad("reasoning.effort must be a string", Some("reasoning"))
             })?;
@@ -561,7 +582,10 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
                 Some("text"),
             ));
         }
-        let format = fields.get("format").cloned().unwrap_or(json!({"type": "text"}));
+        let format = fields
+            .get("format")
+            .cloned()
+            .unwrap_or(json!({"type": "text"}));
         let kind = format.get("type").and_then(Value::as_str);
         match kind {
             Some("text") | None => {}
@@ -623,10 +647,8 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
     };
     chat.insert("parallel_tool_calls".into(), json!(parallel_tool_calls));
 
-    let chat: CreateChatCompletionRequest =
-        serde_json::from_value(Value::Object(chat)).map_err(|error| {
-            Failure::bad(format!("invalid request: {error}"), None)
-        })?;
+    let chat: CreateChatCompletionRequest = serde_json::from_value(Value::Object(chat))
+        .map_err(|error| Failure::bad(format!("invalid request: {error}"), None))?;
 
     let echo = json!({
         "model": model,
@@ -693,7 +715,12 @@ fn chat_messages(request: &Value, identities: &ToolIdentities) -> Result<Vec<Val
         Some(Value::String(instructions)) => {
             messages.push(json!({"role": "system", "content": instructions}))
         }
-        Some(_) => return Err(Failure::bad("instructions must be a string", Some("instructions"))),
+        Some(_) => {
+            return Err(Failure::bad(
+                "instructions must be a string",
+                Some("instructions"),
+            ));
+        }
     }
     match request.get("input") {
         None | Some(Value::Null) => {
@@ -859,9 +886,7 @@ fn input_item(item: &Value, identities: &ToolIdentities) -> Result<Vec<Value>, F
                     {
                         arguments.clone()
                     }
-                    Some(Value::Object(arguments)) => {
-                        Value::Object(arguments.clone()).to_string()
-                    }
+                    Some(Value::Object(arguments)) => Value::Object(arguments.clone()).to_string(),
                     _ => "{}".to_owned(),
                 }
             };
@@ -1014,10 +1039,7 @@ fn merge_assistant_turns(messages: Vec<Value>) -> Vec<Value> {
 /// Python's `_merge_consecutive_assistant_messages`: one turn's text joins with
 /// a blank line (parts concatenate as parts), the trace likewise, and the calls
 /// append.
-fn merge_assistant_content(
-    previous: &mut Map<String, Value>,
-    incoming: &Map<String, Value>,
-) {
+fn merge_assistant_content(previous: &mut Map<String, Value>, incoming: &Map<String, Value>) {
     for key in ["content", "reasoning_content"] {
         let Some(text) = incoming.get(key).filter(|value| !value.is_null()) else {
             continue;
@@ -1084,7 +1106,9 @@ fn chat_tool_choice(
             Ok((json!(choice), json!(choice)))
         }
         Value::String(choice) => Err(Failure::bad(
-            format!("tool_choice must be \"auto\", \"required\", \"none\", or an object, got {choice:?}"),
+            format!(
+                "tool_choice must be \"auto\", \"required\", \"none\", or an object, got {choice:?}"
+            ),
             Some("tool_choice"),
         )),
         Value::Object(object)
@@ -1096,7 +1120,11 @@ fn chat_tool_choice(
             let kind = object["type"].as_str().unwrap_or("function");
             let name = object
                 .get("name")
-                .or_else(|| object.get("function").and_then(|function| function.get("name")))
+                .or_else(|| {
+                    object
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                })
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| {
@@ -1124,9 +1152,9 @@ fn chat_tool_choice(
                         Some(namespace) => format!(
                             "tool {name:?} in namespace {namespace:?} in tool_choice is not a declared callable tool"
                         ),
-                        None => format!(
-                            "tool {name:?} in tool_choice is not a declared callable tool"
-                        ),
+                        None => {
+                            format!("tool {name:?} in tool_choice is not a declared callable tool")
+                        }
                     },
                     Some("tool_choice"),
                 ));
@@ -1172,11 +1200,8 @@ async fn unary_response(
 ) -> Response {
     // The chat route's order: the trace splits out first, then calls parse from
     // the clean text (both shared with chat, not re-implemented here).
-    let (trace, text) = split_reasoning_unary(
-        reasoning_parser.as_deref(),
-        &output.text,
-        &output.token_ids,
-    );
+    let (trace, text) =
+        split_reasoning_unary(reasoning_parser.as_deref(), &output.text, &output.token_ids);
     let (content, calls) = parse_chat_tool_calls(
         text,
         parser.as_deref(),
@@ -1349,16 +1374,16 @@ fn tool_call_item(
 /// The client-facing identity behind a model-emitted name.
 fn wire_identity(identities: &ToolIdentities, model_name: &str) -> (String, Option<String>) {
     match identities.wire_identity(model_name) {
-        Some(identity) => (
-            identity.name.clone(),
-            identity.namespace.clone(),
-        ),
+        Some(identity) => (identity.name.clone(), identity.namespace.clone()),
         None => (model_name.to_owned(), None),
     }
 }
 
 fn new_item_id(prefix: &str) -> String {
-    format!("{prefix}_{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+    format!(
+        "{prefix}_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    )
 }
 
 type ResponsesEvent = (String, Value);
@@ -1568,9 +1593,7 @@ impl StreamState {
         usage: Option<&Value>,
         error: Value,
     ) -> ResponsesEvent {
-        let response = self
-            .plan
-            .response(self.done.clone(), status, usage, error);
+        let response = self.plan.response(self.done.clone(), status, usage, error);
         self.event(kind, json!({"response": response}))
     }
 
@@ -1617,10 +1640,7 @@ impl StreamState {
                 .iter()
                 .map(|call| {
                     let chat_index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
-                    !self
-                        .calls
-                        .iter()
-                        .any(|open| open.chat_index == chat_index)
+                    !self.calls.iter().any(|open| open.chat_index == chat_index)
                 })
                 .collect();
             let text = delta
@@ -1656,7 +1676,11 @@ impl StreamState {
         if self.failed.is_some() {
             return;
         }
-        if self.text.as_ref().is_some_and(|open| open.kind == TextKind::Message) {
+        if self
+            .text
+            .as_ref()
+            .is_some_and(|open| open.kind == TextKind::Message)
+        {
             self.close_text(events);
         }
         if self.text.is_none() {
@@ -1693,7 +1717,11 @@ impl StreamState {
         if self.failed.is_some() {
             return;
         }
-        if self.text.as_ref().is_some_and(|open| open.kind == TextKind::Reasoning) {
+        if self
+            .text
+            .as_ref()
+            .is_some_and(|open| open.kind == TextKind::Reasoning)
+        {
             self.close_text(events);
         }
         if self.text.is_none() {
@@ -1781,7 +1809,10 @@ impl StreamState {
         // yields nothing here and arrives whole at the next one.
         let (kind, delta) = if open.custom {
             let decoded = decode_custom_tool_input_prefix(&open.arguments);
-            let delta = decoded.strip_prefix(&open.payload).unwrap_or_default().to_owned();
+            let delta = decoded
+                .strip_prefix(&open.payload)
+                .unwrap_or_default()
+                .to_owned();
             open.payload = decoded;
             ("response.custom_tool_call_input.delta", delta)
         } else {
@@ -1801,7 +1832,11 @@ impl StreamState {
 
     /// Open a reasoning or message item: its `added` event plus its part's.
     fn open_text(&mut self, kind: TextKind) -> Vec<ResponsesEvent> {
-        let id = new_item_id(if kind == TextKind::Reasoning { "rs" } else { "msg" });
+        let id = new_item_id(if kind == TextKind::Reasoning {
+            "rs"
+        } else {
+            "msg"
+        });
         let index = self.next_index();
         let item = match kind {
             TextKind::Reasoning => json!({
@@ -1931,9 +1966,8 @@ impl StreamState {
                     // after it completes: this call reports no `done`, the calls
                     // still open behind it are dropped rather than closed, and the
                     // turn ends in one terminal failure.
-                    self.failed = Some(
-                        "Custom tool input conflicts with its streamed prefix.".to_owned(),
-                    );
+                    self.failed =
+                        Some("Custom tool input conflicts with its streamed prefix.".to_owned());
                     break;
                 }
                 let remainder = &payload[open.payload.len()..];

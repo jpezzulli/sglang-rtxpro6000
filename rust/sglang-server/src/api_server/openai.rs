@@ -101,7 +101,10 @@ pub(super) fn unix_seconds_u32() -> u32 {
 /// no such field, so both usage serializers add it here — one compatibility fix, no
 /// new surface: chat (unary and streamed) and the legacy completions wire alike.
 pub(super) fn add_sglang_usage_reasoning(value: &mut serde_json::Value) {
-    let Some(usage) = value.get_mut("usage").and_then(serde_json::Value::as_object_mut) else {
+    let Some(usage) = value
+        .get_mut("usage")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
         return;
     };
     let reasoning = usage

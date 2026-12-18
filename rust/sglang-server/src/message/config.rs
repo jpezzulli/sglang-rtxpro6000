@@ -754,10 +754,16 @@ mod tests {
         sa.disaggregation_mode = DisaggregationMode::Prefill;
         let err = sa.validate_api_key(&key).unwrap_err();
         assert!(err.contains("--api-key"), "{err}");
-        assert!(!err.contains("fake-launch-key"), "the value stays private: {err}");
+        assert!(
+            !err.contains("fake-launch-key"),
+            "the value stays private: {err}"
+        );
         // No key, and an empty one (which is no key), both still boot.
         assert!(sa.validate_api_key(&ApiKey::new(None)).is_ok());
-        assert!(sa.validate_api_key(&ApiKey::new(Some(String::new()))).is_ok());
+        assert!(
+            sa.validate_api_key(&ApiKey::new(Some(String::new())))
+                .is_ok()
+        );
         // Decode registers nothing, so a keyed decode node is fine.
         sa.disaggregation_mode = DisaggregationMode::Decode;
         assert!(sa.validate_api_key(&key).is_ok());

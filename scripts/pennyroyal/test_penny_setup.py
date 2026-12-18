@@ -1815,9 +1815,7 @@ class SetupSessionTests(FixtureMixin):
         )
         self.assertEqual(code, 0, output)
         self.assertIn("PENNY_GRAFANA_LIVE_URL must be a ws://", output)
-        self.assertIn(
-            "PENNY_GRAFANA_LIVE_TOKEN_FILE must be the absolute path", output
-        )
+        self.assertIn("PENNY_GRAFANA_LIVE_TOKEN_FILE must be the absolute path", output)
         self.assertNotIn(secret, output)
         saved = pc.read_env_file(path)
         self.assertEqual(
@@ -1939,10 +1937,7 @@ class SetupSessionTests(FixtureMixin):
             str(self.venv / "bin" / "python"),
         ]
         code, output, path = self.run_setup(
-            [""]
-            + self.basics(str(self.next_model))
-            + ["y"]
-            + advanced
+            [""] + self.basics(str(self.next_model)) + ["y"] + advanced
             # The menu names both halves; this row re-enters the destination, and
             # the word on it clears the pair. Then the ordinary save gate.
             + ["PENNY_GRAFANA_LIVE_URL", "none", "y"],

@@ -887,9 +887,7 @@ def validate_value(spec: KeySpec, value: str, source: str) -> str:
         # Again no value in the refusal, because the classic wrong value here is
         # the token itself.
         if not value.startswith("/"):
-            raise ConfigError(
-                f"{source}: {spec.name} {GRAFANA_LIVE_TOKEN_FILE_RULE}"
-            )
+            raise ConfigError(f"{source}: {spec.name} {GRAFANA_LIVE_TOKEN_FILE_RULE}")
         return value
     if kind == "int":
         if not _INT_RE.match(value):

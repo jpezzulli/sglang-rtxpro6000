@@ -147,13 +147,19 @@ async fn chat_completions(
     let request_top_k = match body.get("top_k").filter(|value| !value.is_null()) {
         None => None,
         Some(value) => {
-            let parsed = value
-                .as_i64()
-                .or_else(|| value.as_str().and_then(|text| text.trim().parse::<i64>().ok()));
+            let parsed = value.as_i64().or_else(|| {
+                value
+                    .as_str()
+                    .and_then(|text| text.trim().parse::<i64>().ok())
+            });
             match parsed {
                 Some(top_k) => Some(top_k),
                 None => {
-                    return openai_error(StatusCode::BAD_REQUEST, "top_k must be an integer", false)
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "top_k must be an integer",
+                        false,
+                    );
                 }
             }
         }
@@ -372,8 +378,7 @@ async fn chat_completions(
         // The choice's prompt-id cell, filled by the intake stage with the ids it
         // actually submits (see `to_scheduler::push_to_ring`). `None` when the
         // client asked for no echo: no allocation, no write, no wire change.
-        let cell = (return_token_ids || return_prompt_token_ids)
-            .then(|| Arc::new(OnceLock::new()));
+        let cell = (return_token_ids || return_prompt_token_ids).then(|| Arc::new(OnceLock::new()));
         let native = GenerateRequest {
             rid: rid.clone(),
             text: Some(choice_prompt),
@@ -383,7 +388,9 @@ async fn chat_completions(
             skip_special_tokens: true,
             // The same `image_data` a native `/generate` call would carry, so the
             // request enters the pipeline through the one door that exists.
-            mm: image_data.as_ref().map(|data| chat_mm(data, image_slots.as_deref())),
+            mm: image_data
+                .as_ref()
+                .map(|data| chat_mm(data, image_slots.as_deref())),
             sampling_params: sampling.clone(),
             stream,
             require_reasoning,
@@ -462,9 +469,7 @@ async fn chat_completions(
 /// The order of the returned sources is the order the chat template emits its
 /// image placeholders (message order, then part order), which is
 /// what the MM worker's placeholder expansion requires.
-pub(super) fn chat_image_data(
-    messages: &serde_json::Value,
-) -> Result<Vec<String>, String> {
+pub(super) fn chat_image_data(messages: &serde_json::Value) -> Result<Vec<String>, String> {
     let mut images = Vec::new();
     // Text-only turns — every request this endpoint served before images — take
     // the same cheap walk `contains_media` already performed.
@@ -708,7 +713,9 @@ fn image_slot_mask(
 /// tool-choice constraint, the unary parser and the streaming jail all take.
 /// Shared with `/v1/responses`, which reaches the same parser through the
 /// chat request it is translated into.
-pub(in crate::api_server) fn chat_tools(request: &CreateChatCompletionRequest) -> Option<Vec<ToolDefinition>> {
+pub(in crate::api_server) fn chat_tools(
+    request: &CreateChatCompletionRequest,
+) -> Option<Vec<ToolDefinition>> {
     request.tools.as_ref().map(|tools| {
         tools
             .iter()
@@ -764,7 +771,7 @@ fn normalized_chat_messages(request: &CreateChatCompletionRequest) -> Result<Val
                 }
                 Err(_) => {
                     return Err(
-                        "Assistant tool call function.arguments must be valid JSON.".to_string(),
+                        "Assistant tool call function.arguments must be valid JSON.".to_string()
                     );
                 }
             };
@@ -885,9 +892,15 @@ fn pydantic_bool(value: &Value) -> Option<bool> {
             .as_i64()
             .map(|i| matches!(i, 0 | 1).then_some(i == 1))
             .unwrap_or_else(|| {
-                number
-                    .as_f64()
-                    .and_then(|f| if f == 0.0 { Some(false) } else if f == 1.0 { Some(true) } else { None })
+                number.as_f64().and_then(|f| {
+                    if f == 0.0 {
+                        Some(false)
+                    } else if f == 1.0 {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                })
             }),
         _ => None,
     }
@@ -940,18 +953,16 @@ fn apply_reasoning_overrides(
             .filter(|value| !value.is_null());
         if let Some(effort) = nested_effort {
             let replacement = match effort {
-                Value::String(text) => match serde_json::from_value::<ReasoningEffort>(
-                    Value::String(text.clone()),
-                ) {
-                    Ok(tier) => serde_json::to_value(tier)
-                        .expect("reasoning effort re-serializes to its wire tier"),
-                    Err(_) => Value::from(validated_numeric_effort(
-                        text.trim().parse::<f64>().ok(),
-                    )?),
-                },
-                Value::Number(number) => {
-                    Value::from(validated_numeric_effort(number.as_f64())?)
+                Value::String(text) => {
+                    match serde_json::from_value::<ReasoningEffort>(Value::String(text.clone())) {
+                        Ok(tier) => serde_json::to_value(tier)
+                            .expect("reasoning effort re-serializes to its wire tier"),
+                        Err(_) => {
+                            Value::from(validated_numeric_effort(text.trim().parse::<f64>().ok())?)
+                        }
+                    }
                 }
+                Value::Number(number) => Value::from(validated_numeric_effort(number.as_f64())?),
                 other => return Err(format!("invalid reasoning effort: {other}")),
             };
             body.insert("reasoning_effort".to_string(), replacement);
@@ -961,10 +972,9 @@ fn apply_reasoning_overrides(
             .filter(|value| !value.is_null())
             .or_else(|| reasoning.get("enable"))
         {
-            Some(Value::String(text)) => [
-                "1", "true", "yes", "y", "on",
-            ]
-            .contains(&text.trim().to_ascii_lowercase().as_str()),
+            Some(Value::String(text)) => {
+                ["1", "true", "yes", "y", "on"].contains(&text.trim().to_ascii_lowercase().as_str())
+            }
             Some(value) => value.is_boolean() && value.as_bool().unwrap_or(false),
             None => false,
         };
@@ -985,7 +995,9 @@ fn apply_reasoning_overrides(
             kwargs
                 .entry("thinking".to_string())
                 .or_insert_with(|| thinking.clone());
-            kwargs.entry("enable_thinking".to_string()).or_insert(thinking);
+            kwargs
+                .entry("enable_thinking".to_string())
+                .or_insert(thinking);
         }
     }
 
@@ -1024,7 +1036,9 @@ fn apply_reasoning_overrides(
         {
             kwargs.insert("reasoning_effort".to_string(), Value::from(effort));
         }
-        kwargs.entry("thinking".to_string()).or_insert(Value::Bool(true));
+        kwargs
+            .entry("thinking".to_string())
+            .or_insert(Value::Bool(true));
         kwargs
             .entry("enable_thinking".to_string())
             .or_insert(Value::Bool(true));
@@ -1085,8 +1099,12 @@ fn resolve_chat_template_kwargs(
     // already picked them (`effort != "none"` → thinking).
     if let Some(effort) = &request.reasoning_effort {
         let thinking = Value::Bool(!matches!(effort, ReasoningEffort::None));
-        merged.entry("thinking".to_string()).or_insert_with(|| thinking.clone());
-        merged.entry("enable_thinking".to_string()).or_insert(thinking);
+        merged
+            .entry("thinking".to_string())
+            .or_insert_with(|| thinking.clone());
+        merged
+            .entry("enable_thinking".to_string())
+            .or_insert(thinking);
     }
     // A single bool toggle mirrors to the sibling key (other templates read
     // the other name).
@@ -1101,7 +1119,9 @@ fn resolve_chat_template_kwargs(
 
     // (2) The kwargs effort supersedes the explicit field; a JSON null is
     // "not set" (Python pops and only assigns non-None).
-    let effort = merged.remove("reasoning_effort").filter(|value| !value.is_null());
+    let effort = merged
+        .remove("reasoning_effort")
+        .filter(|value| !value.is_null());
     let effort = effort.or_else(|| {
         request
             .reasoning_effort
@@ -1174,7 +1194,9 @@ impl OAIChatLikeRequest for TemplatedChatRequest<'_> {
     fn tools(&self) -> Option<JinjaValue> {
         // Python-shaped declarations, not the renderer's repaired typed view
         // (see [`chat_template_tool_declarations`]).
-        self.tool_declarations.as_ref().map(JinjaValue::from_serialize)
+        self.tool_declarations
+            .as_ref()
+            .map(JinjaValue::from_serialize)
     }
 
     fn tool_choice(&self) -> Option<JinjaValue> {
@@ -2027,7 +2049,10 @@ pub(super) fn chat_logprobs(extras: Option<&ChunkExtras>) -> ChatChoiceLogprobs 
 /// An open `qwen3` suffix means generation starts inside reasoning. The
 /// scheduler uses that disposition for token accounting and to defer any
 /// structured-output grammar until the reasoning close.
-pub(in crate::api_server) fn reasoning_for_prompt(name: Option<&str>, prompt: &str) -> (Option<String>, bool) {
+pub(in crate::api_server) fn reasoning_for_prompt(
+    name: Option<&str>,
+    prompt: &str,
+) -> (Option<String>, bool) {
     match name {
         Some("qwen3") if prompt.trim_end().ends_with("\x3cthink\x3e") => {
             // Internal selector (see `reasoning::QWEN3_PROMPT_OPENED`): the
@@ -2046,20 +2071,20 @@ mod tests {
     use super::super::AppState;
     use super::super::template::ChatFormatter;
     use super::super::test_utils::{
-        body_json, chat_submitted, chunk, chunk_counted, mock_scheduler, post_json, senders, server_args,
-        take_generate,
+        body_json, chat_submitted, chunk, chunk_counted, mock_scheduler, post_json, senders,
+        server_args, take_generate,
     };
     use super::{
-        SamplingDefaults, chat_event_stream, chat_image_data, chat_image_payload, chat_logprobs,
-        chat_sampling_params, merge_template_stops, routes, unary_chat,
-        apply_reasoning_overrides, chat_template_tool_declarations, normalized_chat_messages,
-        resolve_chat_template_kwargs, take_body_flag, token_ids_stream_rejection,
+        SamplingDefaults, apply_reasoning_overrides, chat_event_stream, chat_image_data,
+        chat_image_payload, chat_logprobs, chat_sampling_params, chat_template_tool_declarations,
+        merge_template_stops, normalized_chat_messages, resolve_chat_template_kwargs, routes,
+        take_body_flag, token_ids_stream_rejection, unary_chat,
     };
     use crate::message::config::{ModelConfig, ServerArgs};
     use crate::message::request::RequestKind;
+    use crate::message::request::{HeapBytes, MAX_BROADCAST_CLONE_BYTES, check_broadcast_budget};
     use crate::message::response::{ChunkEvent, ResponseItem};
     use crate::utils::error::Error;
-    use crate::message::request::{MAX_BROADCAST_CLONE_BYTES, HeapBytes, check_broadcast_budget};
 
     /// Exactly what the route does with the packed payload before submitting.
     fn chat_over_budget(per_choice: usize, choices: usize) -> Option<String> {
@@ -2067,18 +2092,18 @@ mod tests {
             .err()
             .map(|error| error.to_string())
     }
-    use crate::tokenizer_manager::wiring::{AbortSource, Senders, TmEvent};
-    use std::sync::Arc;
-    use sglang_mm::driver::MAX_ITEMS_PER_REQUEST;
     use super::TemplatedChatRequest;
-    use serde_json::{Map, Value};
-    use std::path::Path;
     use crate::api_server::guard::AbortGuard;
     use crate::message::config::DefaultSamplingParams;
     use crate::message::response::ChunkExtras;
+    use crate::tokenizer_manager::wiring::{AbortSource, Senders, TmEvent};
     use axum::http::StatusCode;
     use dynamo_protocols::types::{CreateChatCompletionRequest, Stop};
     use futures::StreamExt;
+    use serde_json::{Map, Value};
+    use sglang_mm::driver::MAX_ITEMS_PER_REQUEST;
+    use std::path::Path;
+    use std::sync::Arc;
 
     fn request() -> CreateChatCompletionRequest {
         serde_json::from_value(serde_json::json!({
@@ -2135,12 +2160,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sampling.top_k, 40);
-        let sampling = chat_sampling_params(
-            &request,
-            &SamplingDefaults::CHAT,
-            None,
-        )
-        .unwrap();
+        let sampling = chat_sampling_params(&request, &SamplingDefaults::CHAT, None).unwrap();
         assert_eq!(sampling.top_k, crate::message::sampling::TOP_K_DISABLED);
     }
 
@@ -2284,9 +2304,8 @@ mod tests {
     /// or hang on another mime is rejected at the route, before a token is spent.
     #[test]
     fn chat_image_data_rejects_http_and_other_media() {
-        let with = |part: serde_json::Value| {
-            serde_json::json!([{"role": "user", "content": [part]}])
-        };
+        let with =
+            |part: serde_json::Value| serde_json::json!([{"role": "user", "content": [part]}]);
         let err = chat_image_data(&with(serde_json::json!(
             {"type": "image_url", "image_url": {"url": "https://x.example/y.png"}}
         )))
@@ -2339,8 +2358,8 @@ mod tests {
     fn vision_formatter() -> ChatFormatter {
         // `--chat-template <file>.jinja` still reads a tokenizer config first,
         // so the test supplies the empty one a bare model path would provide.
-        let config = std::env::temp_dir()
-            .join(format!("sglang-chat-image-{}.json", uuid::Uuid::new_v4()));
+        let config =
+            std::env::temp_dir().join(format!("sglang-chat-image-{}.json", uuid::Uuid::new_v4()));
         std::fs::write(&config, "{}").unwrap();
         let formatter = super::super::template::load_chat_formatter(
             Some(config.to_str().unwrap()),
@@ -2436,7 +2455,10 @@ mod tests {
         let fields = header.as_array().unwrap();
         assert_eq!(fields[3].as_str(), Some(prompt));
         assert_eq!(fields.len(), 34);
-        assert!(fields[32].is_nil(), "routing_key must precede require_reasoning");
+        assert!(
+            fields[32].is_nil(),
+            "routing_key must precede require_reasoning"
+        );
         assert_eq!(fields[33].as_bool(), Some(require_reasoning));
     }
 
@@ -2446,7 +2468,13 @@ mod tests {
         let closed = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
         for (content, effort, parser, suffix, required) in [
             ("hello", Value::Null, Some("qwen3"), opened, true),
-            ("literal <think>", "none".into(), Some("qwen3"), closed, false),
+            (
+                "literal <think>",
+                "none".into(),
+                Some("qwen3"),
+                closed,
+                false,
+            ),
             ("<|think_off|>", "high".into(), Some("qwen3"), closed, false),
             ("<|think_on|>", "none".into(), Some("qwen3"), opened, true),
             ("hello", Value::Null, Some("qwen3-thinking"), opened, false),
@@ -2597,7 +2625,8 @@ mod tests {
                 {"type": "text", "text": marker}, image,
                 {"type": "text", "text": "trailing <|image_pad|>"}
             ]}]
-        })).await;
+        }))
+        .await;
         let work = req.take_mm_work();
         let prompt = work.text.unwrap();
         assert!(prompt.contains(&code));
@@ -2612,7 +2641,8 @@ mod tests {
                 {"role": "assistant", "content": "Understood."},
                 {"role": "user", "content": [image, {"type": "text", "text": "Read it."}]}
             ]
-        })).await;
+        }))
+        .await;
         let work = history.take_mm_work();
         assert!(work.text.unwrap().contains(&code));
         assert_eq!(work.image_slots.unwrap(), [false, true]);
@@ -2799,7 +2829,9 @@ mod tests {
     #[tokio::test]
     async fn unary_chat_returns_prompt_and_response_token_ids() {
         let (choice, tx) = chat_submitted(0, "r0");
-        tx.send(chunk_counted("r0", "Paris", true, 3, 2)).await.unwrap();
+        tx.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
         let cell = Arc::new(OnceLock::new());
         cell.set(vec![10, 11, 12]).unwrap();
 
@@ -2837,7 +2869,9 @@ mod tests {
     #[tokio::test]
     async fn unary_chat_returns_prompt_token_ids_alone() {
         let (choice, tx) = chat_submitted(0, "r0");
-        tx.send(chunk_counted("r0", "Paris", true, 3, 2)).await.unwrap();
+        tx.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
         let cell = Arc::new(OnceLock::new());
         cell.set(vec![10, 11]).unwrap();
 
@@ -2875,8 +2909,12 @@ mod tests {
     async fn unary_chat_echoes_ids_choice_by_choice() {
         let (choice0, tx0) = chat_submitted(0, "r0");
         let (choice1, tx1) = chat_submitted(1, "r1");
-        tx0.send(chunk_counted("r0", "Paris", true, 3, 2)).await.unwrap();
-        tx1.send(chunk_counted("r1", "Rome", true, 3, 1)).await.unwrap();
+        tx0.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
+        tx1.send(chunk_counted("r1", "Rome", true, 3, 1))
+            .await
+            .unwrap();
         let first = Arc::new(OnceLock::new());
         first.set(vec![1, 2]).unwrap();
         let second = Arc::new(OnceLock::new());
@@ -2914,7 +2952,9 @@ mod tests {
         );
 
         let (choice, tx) = chat_submitted(0, "r2");
-        tx.send(chunk_counted("r2", "Paris", true, 3, 2)).await.unwrap();
+        tx.send(chunk_counted("r2", "Paris", true, 3, 2))
+            .await
+            .unwrap();
         let response = unary_chat(
             vec![choice],
             AbortGuard::new_empty(senders()),
@@ -3018,8 +3058,7 @@ mod tests {
             let text = frames.iter().map(|(text, _, _)| *text).collect::<String>();
             let counted = frames.iter().map(|(_, _, count)| count).sum::<u64>();
             let last = frames.len() - 1;
-            for (index, (text, token_ids, completion_tokens)) in frames.into_iter().enumerate()
-            {
+            for (index, (text, token_ids, completion_tokens)) in frames.into_iter().enumerate() {
                 let reason = serde_json::json!({ "type": "stop", "matched": matched });
                 let event = ChunkEvent {
                     rid: "r0".into(),
@@ -3027,8 +3066,7 @@ mod tests {
                     token_ids,
                     completion_tokens,
                     // Only the terminal frame carries one; the fold keeps it.
-                    finish_reason: (index == last)
-                        .then(|| serde_json::from_value(reason).unwrap()),
+                    finish_reason: (index == last).then(|| serde_json::from_value(reason).unwrap()),
                     ..Default::default()
                 };
                 tx.send(if index == last {
@@ -3074,8 +3112,12 @@ mod tests {
         let (choice1, tx1) = chat_submitted(1, "r1");
         // Two choices of ONE prompt, each with its own reasoning trace: the cache
         // hit is the prompt's (reported once), the trace is the choice's (summed).
-        tx0.send(chunk_counted("r0", "Paris", true, 3, 2)).await.unwrap();
-        tx1.send(chunk_counted("r1", "Paris", true, 3, 1)).await.unwrap();
+        tx0.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
+        tx1.send(chunk_counted("r1", "Paris", true, 3, 1))
+            .await
+            .unwrap();
 
         let response = unary_chat(
             vec![choice0, choice1],
@@ -3110,7 +3152,10 @@ mod tests {
         );
         // SGLang's chat usage states the split twice: the OpenAI details object and
         // the top-level field Python's `UsageInfo` always serializes.
-        assert_eq!(value["usage"]["completion_tokens_details"]["reasoning_tokens"], 3);
+        assert_eq!(
+            value["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
         assert_eq!(value["usage"]["reasoning_tokens"], 3);
     }
 
@@ -3120,7 +3165,9 @@ mod tests {
     #[tokio::test]
     async fn unary_usage_without_cache_report_withholds_only_the_cache_hit() {
         let (choice, tx) = chat_submitted(0, "r0");
-        tx.send(chunk_counted("r0", "Paris", true, 3, 2)).await.unwrap();
+        tx.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
 
         let response = unary_chat(
             vec![choice],
@@ -3144,9 +3191,18 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(value["usage"]["prompt_tokens_details"].is_null());
-        assert_eq!(value["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
-        assert_eq!(value["usage"]["reasoning_tokens"], 2, "gated away is not unstated");
-        assert_eq!(value["usage"]["total_tokens"], 6, "the bill itself never changes");
+        assert_eq!(
+            value["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(
+            value["usage"]["reasoning_tokens"], 2,
+            "gated away is not unstated"
+        );
+        assert_eq!(
+            value["usage"]["total_tokens"], 6,
+            "the bill itself never changes"
+        );
     }
 
     #[tokio::test]
@@ -3251,8 +3307,12 @@ mod tests {
         // reader that added them per frame would report 3 cached / 4 reasoning here
         // instead of 3 / 3. The hit only appears on the terminal frame, so a reader
         // that latched the first value it saw reports no details at all.
-        tx.send(chunk_counted("r0", "Par", false, 0, 1)).await.unwrap();
-        tx.send(chunk_counted("r0", "is", true, 3, 3)).await.unwrap();
+        tx.send(chunk_counted("r0", "Par", false, 0, 1))
+            .await
+            .unwrap();
+        tx.send(chunk_counted("r0", "is", true, 3, 3))
+            .await
+            .unwrap();
 
         let stream = chat_event_stream(
             vec![choice],
@@ -3333,10 +3393,14 @@ mod tests {
         for _ in 0..2 {
             assert!(stream.next().await.is_some(), "one role frame per choice");
         }
-        tx1.send(chunk_counted("r1", "Berlin", true, 8, 2)).await.unwrap();
+        tx1.send(chunk_counted("r1", "Berlin", true, 8, 2))
+            .await
+            .unwrap();
         let early = stream.next().await.expect("choice 1 streams first");
         assert!(early.contains("Berlin"), "{early}");
-        tx0.send(chunk_counted("r0", "Paris", true, 3, 1)).await.unwrap();
+        tx0.send(chunk_counted("r0", "Paris", true, 3, 1))
+            .await
+            .unwrap();
         let frames: Vec<String> = stream.collect().await;
 
         let usage: serde_json::Value = serde_json::from_str(&frames[frames.len() - 2]).unwrap();
@@ -3345,7 +3409,10 @@ mod tests {
             "choice 0 speaks for the prompt although choice 1 (hit 8) finished first"
         );
         assert_eq!(usage["usage"]["completion_tokens"], 2);
-        assert_eq!(usage["usage"]["completion_tokens_details"]["reasoning_tokens"], 3);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
     }
 
     /// An abort that carries a status code ends the turn with an error frame, but the
@@ -3355,7 +3422,9 @@ mod tests {
     #[tokio::test]
     async fn streaming_usage_counts_an_aborted_final_step() {
         let (choice, tx) = chat_submitted(0, "r0");
-        tx.send(chunk_counted("r0", "Par", false, 1, 1)).await.unwrap();
+        tx.send(chunk_counted("r0", "Par", false, 1, 1))
+            .await
+            .unwrap();
         tx.send(ResponseItem::Done(ChunkEvent {
             rid: "r0".into(),
             text: "is".into(),
@@ -3405,7 +3474,10 @@ mod tests {
         assert!(error.get("choices").is_none());
         assert_eq!(usage["usage"]["completion_tokens"], 2, "both steps counted");
         assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
-        assert_eq!(usage["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
         assert_eq!(usage["usage"]["reasoning_tokens"], 2);
         assert_eq!(frames[4], "[DONE]");
     }
@@ -3417,8 +3489,12 @@ mod tests {
     #[tokio::test]
     async fn streaming_continuous_usage_snapshots_deltas_without_a_final_frame() {
         let (choice, tx) = chat_submitted(0, "r0");
-        tx.send(chunk_counted("r0", "Par", false, 3, 1)).await.unwrap();
-        tx.send(chunk_counted("r0", "is", false, 3, 3)).await.unwrap();
+        tx.send(chunk_counted("r0", "Par", false, 3, 1))
+            .await
+            .unwrap();
+        tx.send(chunk_counted("r0", "is", false, 3, 3))
+            .await
+            .unwrap();
         // Terminal, empty: the text is already out, so this step ships a finish only.
         tx.send(chunk_counted("r0", "", true, 3, 3)).await.unwrap();
 
@@ -3452,11 +3528,17 @@ mod tests {
         assert!(role["usage"].is_null(), "the role frame precedes any usage");
         assert_eq!(first["usage"]["completion_tokens"], 1);
         assert_eq!(first["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
-        assert_eq!(first["usage"]["completion_tokens_details"]["reasoning_tokens"], 1);
+        assert_eq!(
+            first["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            1
+        );
         assert_eq!(first["usage"]["reasoning_tokens"], 1);
         // Cumulative per choice, not per frame: the trace grew to 3, it did not add up.
         assert_eq!(second["usage"]["completion_tokens"], 2);
-        assert_eq!(second["usage"]["completion_tokens_details"]["reasoning_tokens"], 3);
+        assert_eq!(
+            second["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
         assert_eq!(second["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
         // A finish-only frame has no payload, so Python sends no snapshot on it.
         assert_eq!(finish["choices"][0]["finish_reason"], "stop");
@@ -3532,14 +3614,26 @@ mod tests {
             serde_json::from_str(&stream.next().await.expect("the error frame")).unwrap();
         assert_eq!(error["error"]["code"], 503, "{error}");
         // The sibling starts only now, with the turn already over.
-        tx1.send(chunk_counted("r1", "Berlin", true, 8, 4)).await.unwrap();
+        tx1.send(chunk_counted("r1", "Berlin", true, 8, 4))
+            .await
+            .unwrap();
 
         let rest: Vec<String> = stream.collect().await;
-        assert_eq!(rest.len(), 2, "usage then DONE, never the sibling: {rest:?}");
+        assert_eq!(
+            rest.len(),
+            2,
+            "usage then DONE, never the sibling: {rest:?}"
+        );
         let usage: serde_json::Value = serde_json::from_str(&rest[0]).unwrap();
-        assert_eq!(usage["usage"]["completion_tokens"], 1, "the sibling is not billed");
+        assert_eq!(
+            usage["usage"]["completion_tokens"], 1,
+            "the sibling is not billed"
+        );
         assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
-        assert_eq!(usage["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
         assert_eq!(rest[1], "[DONE]");
         let abort = abort_rx.try_recv();
         assert!(
@@ -3586,14 +3680,19 @@ mod tests {
         // role, the closed-channel error, DONE — and no usage frame claiming anything.
         assert_eq!(frames.len(), 3, "{frames:?}");
         let truncated: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
-        assert_eq!(truncated["error"]["message"], "response truncated before completion");
+        assert_eq!(
+            truncated["error"]["message"],
+            "response truncated before completion"
+        );
 
         // The same for an error item, and a sibling that speaks up afterwards: its
         // counters fold (what the turn really did is kept) while its text is not sent
         // to a client that has already been told the request failed.
         let (choice0, tx0) = chat_submitted(0, "r0");
         let (choice1, tx1) = chat_submitted(1, "r1");
-        tx0.send(chunk_counted("r0", "Par", false, 3, 2)).await.unwrap();
+        tx0.send(chunk_counted("r0", "Par", false, 3, 2))
+            .await
+            .unwrap();
         tx0.send(ResponseItem::Error(Error::Internal("backend died".into())))
             .await
             .unwrap();
@@ -3639,22 +3738,31 @@ mod tests {
         // alive with a queued frame: the stream must still end at once, and that work
         // must not be billed. (With the sibling silent instead of queued the same
         // holds — the guidance stays at the ONE completion the failed choice produced.)
-        tx1.send(chunk_counted("r1", "late", true, 8, 9)).await.unwrap();
+        tx1.send(chunk_counted("r1", "late", true, 8, 9))
+            .await
+            .unwrap();
         let rest = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             stream.collect::<Vec<String>>(),
         )
-            .await
-            .expect("the error ends the stream without waiting for the pending sibling");
+        .await
+        .expect("the error ends the stream without waiting for the pending sibling");
         assert_eq!(rest.len(), 2, "usage then DONE: {rest:?}");
-        assert!(!rest[0].contains("late"), "no content after the error: {}", rest[0]);
+        assert!(
+            !rest[0].contains("late"),
+            "no content after the error: {}",
+            rest[0]
+        );
         let usage: serde_json::Value = serde_json::from_str(&rest[0]).unwrap();
         // The measured counts survive, once: the failed choice's own step, prompt and
         // hit, exactly as it reported them before the error.
         assert_eq!(usage["usage"]["completion_tokens"], 1, "one measured step");
         assert_eq!(usage["usage"]["prompt_tokens"], 5);
         assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
-        assert_eq!(usage["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
         assert_eq!(rest[1], "[DONE]");
     }
 
@@ -3707,11 +3815,26 @@ mod tests {
         let frames: Vec<String> = stream.collect().await;
         let content: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
         let finish: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
-        assert_eq!(content["choices"][0]["logprobs"]["content"].as_array().unwrap().len(), 1);
-        assert_eq!(content["usage"]["completion_tokens"], 1, "a real flush snapshots");
-        assert_eq!(finish["choices"][0]["logprobs"]["content"], serde_json::json!([]));
+        assert_eq!(
+            content["choices"][0]["logprobs"]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            content["usage"]["completion_tokens"], 1,
+            "a real flush snapshots"
+        );
+        assert_eq!(
+            finish["choices"][0]["logprobs"]["content"],
+            serde_json::json!([])
+        );
         assert_eq!(finish["choices"][0]["finish_reason"], "stop");
-        assert!(finish["usage"].is_null(), "an empty logprobs object is not payload");
+        assert!(
+            finish["usage"].is_null(),
+            "an empty logprobs object is not payload"
+        );
     }
 
     /// With a reasoning parser active, a step whose text the parser did not release
@@ -3781,10 +3904,17 @@ mod tests {
                     .map(|tokens| tokens.len())
             })
             .collect();
-        assert_eq!(positions, vec![1, 1], "both steps reported, none swallowed: {frames:?}");
+        assert_eq!(
+            positions,
+            vec![1, 1],
+            "both steps reported, none swallowed: {frames:?}"
+        );
         let terminal: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
         assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
-        assert_eq!(terminal["choices"][0]["logprobs"]["content"][0]["token_id"], 8);
+        assert_eq!(
+            terminal["choices"][0]["logprobs"]["content"][0]["token_id"],
+            8
+        );
     }
 
     // ------------------------------------------------------------------
@@ -3813,10 +3943,8 @@ mod tests {
     /// path would let one test truncate another's `tokenizer_config.json`
     /// mid-load (observed as an EOF error under `--test-threads=4`).
     fn froggeric_formatter() -> super::super::ChatFormatter {
-        let dir = std::env::temp_dir().join(format!(
-            "sglang-froggeric-render-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sglang-froggeric-render-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = dir.join("tokenizer_config.json");
         std::fs::write(&config, r#"{"chat_template": "unused"}"#).unwrap();
@@ -3824,12 +3952,8 @@ mod tests {
             .join("../../configs/pennyroyal/templates/froggeric-v22.5.jinja")
             .canonicalize()
             .unwrap();
-        super::super::template::load_chat_formatter(
-            config.to_str(),
-            None,
-            template.to_str(),
-        )
-        .unwrap()
+        super::super::template::load_chat_formatter(config.to_str(), None, template.to_str())
+            .unwrap()
     }
 
     /// What `chat_completions` does with one body: lift the raw
@@ -3880,13 +4004,16 @@ mod tests {
             }),
             Some(&penny_defaults()),
         );
-        assert_eq!(prompt, "<|im_start|>system
+        assert_eq!(
+            prompt,
+            "<|im_start|>system
 You are Penny.<|im_end|>
 <|im_start|>user
 Hello.<|im_end|>
 <|im_start|>assistant
 <think>
-");
+"
+        );
     }
 
     /// The launcher tier raised (``PENNY_REASONING_EFFORT=xhigh`` rewrites the
@@ -3907,7 +4034,10 @@ Hello.<|im_end|>
             }),
             Some(&defaults),
         );
-        assert_eq!(prompt, "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nYou are Penny.<|im_end|>\n<|im_start|>user\nHello.<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        assert_eq!(
+            prompt,
+            "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nYou are Penny.<|im_end|>\n<|im_start|>user\nHello.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
     }
 
     /// Tool history with explicit overrides: the request's
@@ -4095,7 +4225,10 @@ thanks<|im_end|>
             }),
             Some(&penny_defaults()),
         );
-        assert_eq!(prompt, "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"description\": \"Compute an arithmetic expression.\", \"name\": \"calculator\", \"parameters\": {\"type\": \"object\", \"properties\": {\"expression\": {\"description\": \"The expression to evaluate\", \"type\": \"string\"}}, \"required\": [\"expression\"]}, \"strict\": false}, \"defer_loading\": null}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<think>\nBrief explanation of tool call\n</think>\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- You can use the <think></think> block to plan your next tool call OR to synthesize data and formulate your final response to the user.\n- ALL explanation and reasoning MUST be placed strictly inside the <think></think> block.\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags.\n- If you choose to call a tool, you MUST output the <tool_call> block IMMEDIATELY after thinking, with NO conversational text before it.\n- The <tool_call> and <function> tags MUST be at the very beginning of a new line, with NO spaces or indentation before them.\n- To call multiple functions, output a separate, completely closed <tool_call></tool_call> block for EACH function. Do NOT nest <tool_call> blocks.\n- If you have all necessary data, provide your final answer directly to the user without any tool call.\n</IMPORTANT>\n\nCall tools when needed.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\nThe answer is 4.\n\n<tool_call>\n<function=calculator>\n<parameter=expression>\n2+2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response><|im_end|>\n<|im_start|>user\nthanks<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        assert_eq!(
+            prompt,
+            "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"description\": \"Compute an arithmetic expression.\", \"name\": \"calculator\", \"parameters\": {\"type\": \"object\", \"properties\": {\"expression\": {\"description\": \"The expression to evaluate\", \"type\": \"string\"}}, \"required\": [\"expression\"]}, \"strict\": false}, \"defer_loading\": null}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<think>\nBrief explanation of tool call\n</think>\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- You can use the <think></think> block to plan your next tool call OR to synthesize data and formulate your final response to the user.\n- ALL explanation and reasoning MUST be placed strictly inside the <think></think> block.\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags.\n- If you choose to call a tool, you MUST output the <tool_call> block IMMEDIATELY after thinking, with NO conversational text before it.\n- The <tool_call> and <function> tags MUST be at the very beginning of a new line, with NO spaces or indentation before them.\n- To call multiple functions, output a separate, completely closed <tool_call></tool_call> block for EACH function. Do NOT nest <tool_call> blocks.\n- If you have all necessary data, provide your final answer directly to the user without any tool call.\n</IMPORTANT>\n\nCall tools when needed.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\nThe answer is 4.\n\n<tool_call>\n<function=calculator>\n<parameter=expression>\n2+2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response><|im_end|>\n<|im_start|>user\nthanks<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
         assert!(prompt.contains("calculator") && !prompt.contains("get_weather"));
     }
 
@@ -4115,7 +4248,10 @@ thanks<|im_end|>
             }),
             Some(&penny_defaults()),
         );
-        assert_eq!(prompt, "<|im_start|>system\nYou are Penny.<|im_end|>\n<|im_start|>user\nHello.<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        assert_eq!(
+            prompt,
+            "<|im_start|>system\nYou are Penny.<|im_end|>\n<|im_start|>user\nHello.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
     }
 
     /// The whole lift -> typed-parse -> resolve chain for numeric efforts:
@@ -4138,8 +4274,12 @@ thanks<|im_end|>
             apply_reasoning_overrides(body.as_object_mut().unwrap(), &mut kwargs).unwrap();
             let request: CreateChatCompletionRequest =
                 serde_json::from_value(body.clone()).unwrap();
-            assert_eq!(request.reasoning_effort, None, "{wire} must not reach the enum");
-            let merged = resolve_chat_template_kwargs(&request, kwargs, Some(&penny_defaults())).unwrap();
+            assert_eq!(
+                request.reasoning_effort, None,
+                "{wire} must not reach the enum"
+            );
+            let merged =
+                resolve_chat_template_kwargs(&request, kwargs, Some(&penny_defaults())).unwrap();
             assert_eq!(merged.get("reasoning_effort"), Some(&expected));
             assert_eq!(merged.get("thinking"), Some(&serde_json::json!(true)));
         }
@@ -4161,8 +4301,12 @@ thanks<|im_end|>
         // stays unset; the kwargs effort — the one Python assigns to the
         // field — carries into the context regardless.
         assert_eq!(request.reasoning_effort, None);
-        let merged = resolve_chat_template_kwargs(&request, kwargs, Some(&penny_defaults())).unwrap();
-        assert_eq!(merged.get("reasoning_effort"), Some(&serde_json::json!("high")));
+        let merged =
+            resolve_chat_template_kwargs(&request, kwargs, Some(&penny_defaults())).unwrap();
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("high"))
+        );
         // A boolean effort stays for the typed parse, which rejects it (both
         // sides 400, as Python's before-validator does).
         let mut body = serde_json::json!({
@@ -4185,14 +4329,17 @@ thanks<|im_end|>
             }),
             Some(&penny_defaults()),
         );
-        assert_eq!(prompt, "<|im_start|>user
+        assert_eq!(
+            prompt,
+            "<|im_start|>user
 Hello.<|im_end|>
 <|im_start|>assistant
 <think>
 
 </think>
 
-");
+"
+        );
     }
 
     /// `xhigh` (and `max`) survive the Dynamo request type: the locked
@@ -4207,12 +4354,21 @@ Hello.<|im_end|>
         }))
         .unwrap();
         let merged = resolve_chat_template_kwargs(&request, None, Some(&penny_defaults())).unwrap();
-        assert_eq!(merged.get("reasoning_effort"), Some(&serde_json::json!("xhigh")));
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("xhigh"))
+        );
         // An explicit effort sets the thinking toggles; unrelated defaults
         // still fill the gaps.
         assert_eq!(merged.get("thinking"), Some(&serde_json::json!(true)));
-        assert_eq!(merged.get("enable_thinking"), Some(&serde_json::json!(true)));
-        assert_eq!(merged.get("preserve_thinking"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            merged.get("enable_thinking"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            merged.get("preserve_thinking"),
+            Some(&serde_json::json!(true))
+        );
     }
 
     /// The full precedence chain against the pinned defaults.
@@ -4234,8 +4390,14 @@ Hello.<|im_end|>
         let kwargs: Map<String, Value> =
             serde_json::from_value(serde_json::json!({"preserve_thinking": false})).unwrap();
         let merged = resolve_chat_template_kwargs(&request, Some(kwargs), Some(&defaults)).unwrap();
-        assert_eq!(merged.get("preserve_thinking"), Some(&serde_json::json!(false)));
-        assert_eq!(merged.get("enable_thinking"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            merged.get("preserve_thinking"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(
+            merged.get("enable_thinking"),
+            Some(&serde_json::json!(true))
+        );
 
         // `reasoning_effort` in the kwargs wins over the explicit field
         // (`_convert_to_internal_request` pops it first).
@@ -4249,27 +4411,38 @@ Hello.<|im_end|>
         let kwargs: Map<String, Value> =
             serde_json::from_value(serde_json::json!({"reasoning_effort": "high"})).unwrap();
         let merged = resolve_chat_template_kwargs(&request, Some(kwargs), Some(&defaults)).unwrap();
-        assert_eq!(merged.get("reasoning_effort"), Some(&serde_json::json!("high")));
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("high"))
+        );
 
         // An explicit field beats the default effort (request-first), and
         // sets the thinking toggles.
-        let request: CreateChatCompletionRequest =
-            serde_json::from_value(serde_json::json!({
-                "model": "test",
-                "messages": [{"role": "user", "content": "hi"}],
-                "reasoning_effort": "minimal"
-            }))
-            .unwrap();
+        let request: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "minimal"
+        }))
+        .unwrap();
         let merged = resolve_chat_template_kwargs(&request, None, Some(&defaults)).unwrap();
-        assert_eq!(merged.get("reasoning_effort"), Some(&serde_json::json!("minimal")));
-        assert_eq!(merged.get("enable_thinking"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("minimal"))
+        );
+        assert_eq!(
+            merged.get("enable_thinking"),
+            Some(&serde_json::json!(true))
+        );
 
         // A JSON-null effort is "not set" → the default fills it.
         let request: CreateChatCompletionRequest = serde_json::from_value(base.clone()).unwrap();
         let kwargs: Map<String, Value> =
             serde_json::from_value(serde_json::json!({"reasoning_effort": null})).unwrap();
         let merged = resolve_chat_template_kwargs(&request, Some(kwargs), Some(&defaults)).unwrap();
-        assert_eq!(merged.get("reasoning_effort"), Some(&serde_json::json!("medium")));
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("medium"))
+        );
 
         // A lone bool toggle mirrors to its sibling key and the default
         // cannot override the mirrored value.
@@ -4278,25 +4451,33 @@ Hello.<|im_end|>
             serde_json::from_value(serde_json::json!({"thinking": false})).unwrap();
         let merged = resolve_chat_template_kwargs(&request, Some(kwargs), Some(&defaults)).unwrap();
         assert_eq!(merged.get("thinking"), Some(&serde_json::json!(false)));
-        assert_eq!(merged.get("enable_thinking"), Some(&serde_json::json!(false)));
+        assert_eq!(
+            merged.get("enable_thinking"),
+            Some(&serde_json::json!(false))
+        );
 
         // Normalization never overwrites a toggle the request chose: effort
         // "none" leaves an explicit enable_thinking=true in place (the
         // template's own effort gate still turns thinking off).
-        let request: CreateChatCompletionRequest =
-            serde_json::from_value(serde_json::json!({
-                "model": "test",
-                "messages": [{"role": "user", "content": "hi"}],
-                "reasoning_effort": "none",
-                "chat_template_kwargs": {"enable_thinking": true}
-            }))
-            .unwrap();
+        let request: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"enable_thinking": true}
+        }))
+        .unwrap();
         let kwargs: Map<String, Value> =
             serde_json::from_value(serde_json::json!({"enable_thinking": true})).unwrap();
         let merged = resolve_chat_template_kwargs(&request, Some(kwargs), Some(&defaults)).unwrap();
-        assert_eq!(merged.get("enable_thinking"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            merged.get("enable_thinking"),
+            Some(&serde_json::json!(true))
+        );
         assert_eq!(merged.get("thinking"), Some(&serde_json::json!(false)));
-        assert_eq!(merged.get("reasoning_effort"), Some(&serde_json::json!("none")));
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("none"))
+        );
     }
 
     /// Without a server default (no `--default-chat-template-kwargs`) the
@@ -4317,7 +4498,10 @@ Hello.<|im_end|>
             merged.get("tool_call_format"),
             Some(&serde_json::json!("json"))
         );
-        assert_eq!(merged.get("reasoning_effort"), Some(&serde_json::json!("xhigh")));
+        assert_eq!(
+            merged.get("reasoning_effort"),
+            Some(&serde_json::json!("xhigh"))
+        );
         assert_eq!(merged.get("thinking"), Some(&serde_json::json!(true)));
     }
 
@@ -4363,7 +4547,10 @@ Hello.<|im_end|>
         assert!(outcome.is_ok());
         assert_eq!(effort, None);
         let kwargs = kwargs.unwrap();
-        assert_eq!(kwargs.get("reasoning_effort"), Some(&serde_json::json!(0.5)));
+        assert_eq!(
+            kwargs.get("reasoning_effort"),
+            Some(&serde_json::json!(0.5))
+        );
         assert_eq!(kwargs.get("thinking"), Some(&serde_json::json!(true)));
         // Out of the `[0.0, 0.99]` range (pydantic `confloat`) rejects.
         let (outcome, _, _) = apply(serde_json::json!({
@@ -4422,7 +4609,12 @@ Hello.<|im_end|>
             "messages": [{"role": "user", "content": "hi"}]
         }))
         .unwrap();
-        for key in ["messages", "tools", "chat_template", "add_generation_prompt"] {
+        for key in [
+            "messages",
+            "tools",
+            "chat_template",
+            "add_generation_prompt",
+        ] {
             let kwargs: Map<String, Value> =
                 serde_json::from_value(serde_json::json!({ (key): [] })).unwrap();
             let error = resolve_chat_template_kwargs(&request, Some(kwargs), None)
@@ -4437,7 +4629,10 @@ Hello.<|im_end|>
         let error = resolve_chat_template_kwargs(&request, None, Some(&defaults))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("messages") && error.contains("reserved"), "{error}");
+        assert!(
+            error.contains("messages") && error.contains("reserved"),
+            "{error}"
+        );
     }
 
     /// Python's strict `normalize_assistant_tool_call_arguments`: a string
@@ -4448,34 +4643,36 @@ Hello.<|im_end|>
     #[test]
     fn assistant_history_tool_call_arguments_are_normalized_or_rejected() {
         let history = |arguments: Value| {
-            let request: CreateChatCompletionRequest =
-                serde_json::from_value(serde_json::json!({
-                    "model": "test",
-                    "messages": [
-                        {"role": "user", "content": "hi"},
-                        {"role": "assistant", "tool_calls": [{
-                            "id": "c1",
-                            "type": "function",
-                            "function": {"name": "calc", "arguments": arguments}
-                        }]}
-                    ]
-                }))
-                .unwrap();
+            let request: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "test",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "calc", "arguments": arguments}
+                    }]}
+                ]
+            }))
+            .unwrap();
             normalized_chat_messages(&request)
         };
-        let arguments_of = |normalized: Value| {
-            normalized[1]["tool_calls"][0]["function"]["arguments"].clone()
-        };
+        let arguments_of =
+            |normalized: Value| normalized[1]["tool_calls"][0]["function"]["arguments"].clone();
         assert_eq!(
             arguments_of(history(serde_json::json!("{\"a\": 1}")).unwrap()),
             serde_json::json!({"a": 1})
         );
-        assert!(history(serde_json::json!("[1, 2]"))
-            .unwrap_err()
-            .contains("JSON object"));
-        assert!(history(serde_json::json!("nope"))
-            .unwrap_err()
-            .contains("valid JSON"));
+        assert!(
+            history(serde_json::json!("[1, 2]"))
+                .unwrap_err()
+                .contains("JSON object")
+        );
+        assert!(
+            history(serde_json::json!("nope"))
+                .unwrap_err()
+                .contains("valid JSON")
+        );
         // The Dynamo request type already re-serializes an object sent over
         // the wire back into its canonical string; normalization parses it
         // again, so the template still sees an object.

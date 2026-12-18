@@ -96,12 +96,13 @@ from check_penny_hc_fusion_gpu import (  # noqa: E402
     EPS,
     HC,
     HS,
-    K,
     LOWRANK,
+    K,
     States,
     load_transitions,
     raw,
 )
+
 from sglang.kernels.triton_pdl import PDL, pdl_at_exit  # noqa: E402
 from sglang.srt.layers.hc_mix2_triton import (  # noqa: E402
     _FP8_BLOCK_G,
@@ -414,7 +415,11 @@ def k2_sequence(arm, transitions, bufs, rows, rp):
 
 def reference_tile(proj, down, up):
     """The tile of the existing launcher for this projection, as an arm."""
-    return ((down[0], down[3], down[4]), False) if proj == "k1" else ((up[0], up[2], up[3]), False)
+    return (
+        ((down[0], down[3], down[4]), False)
+        if proj == "k1"
+        else ((up[0], up[2], up[3]), False)
+    )
 
 
 def freeze_k2_inputs(transitions, bufs, inputs, rows, rp, down, up):
@@ -535,7 +540,9 @@ def require_exact(proj, key, stats):
             )
 
 
-def check_arm(proj, arm, transitions, bufs, inputs, apply_state, rows, rp, ref_out, ref_in):
+def check_arm(
+    proj, arm, transitions, bufs, inputs, apply_state, rows, rp, ref_out, ref_in
+):
     """Correctness of one arm: eager A/B and a self-repeat, then A/B graph replays.
 
     Returns ``(stats, graph, reference)``, or ``(stats, None, None)`` if the arm failed
@@ -605,8 +612,16 @@ def check_arm(proj, arm, transitions, bufs, inputs, apply_state, rows, rp, ref_o
         require_finite(out(), f"rows={rows} {arm_id(proj, arm)} replay A")
         replay_a, in_a = [t.clone() for t in out()], inputs_of(bufs, proj, rows)
         stats["A"] = diff_layers(eager_a, replay_a, as_bytes)
-        stats["in"] = diff_layers(ref_in[0] + ref_in[1], in_a + in_b, True) if ref_in else (0, 0.0)
-        stats["vs"] = diff_layers(ref_out[0] + ref_out[1], replay_a + replay_b, as_bytes) if ref_out else (0, 0.0)
+        stats["in"] = (
+            diff_layers(ref_in[0] + ref_in[1], in_a + in_b, True)
+            if ref_in
+            else (0, 0.0)
+        )
+        stats["vs"] = (
+            diff_layers(ref_out[0] + ref_out[1], replay_a + replay_b, as_bytes)
+            if ref_out
+            else (0, 0.0)
+        )
         reference = (replay_a, replay_b, in_a, in_b)
     except Exception as exc:  # a bad tile is a result, not a pass
         torch.cuda.synchronize()
@@ -625,7 +640,11 @@ def time_arm(graph, ref_graph, pairs, replays):
     events = {slot: (torch.cuda.Event(True), torch.cuda.Event(True)) for slot in (0, 1)}
     base, cand, savings = [], [], []
     for pair in range(pairs):
-        order = ((0, ref_graph), (1, graph)) if pair % 2 == 0 else ((1, graph), (0, ref_graph))
+        order = (
+            ((0, ref_graph), (1, graph))
+            if pair % 2 == 0
+            else ((1, graph), (0, ref_graph))
+        )
         for slot, arm_graph in order:
             start, stop = events[slot]
             start.record()
@@ -673,7 +692,11 @@ def print_arm(proj, arm, stats, timing, coverage, index, total, pairs):
         return f" {field} {value[0]:>9}{total} {value[1]:.1e}"
 
     print(
-        f"{head} parity" + parity("A") + parity("B") + parity("self") + parity("vs")
+        f"{head} parity"
+        + parity("A")
+        + parity("B")
+        + parity("self")
+        + parity("vs")
         + parity("in")
     )
     if stats["error"] or timing is None:  # a failed variant is marked, never timed
@@ -693,7 +716,9 @@ def screen(proj, transitions, rows, rp, down, up, pairs, replays, only):
     ref = reference_tile(proj, down, up)
     arms = arm_set(K1_TILES if proj == "k1" else K2_TILES, ref[0])
     keys = [f"rows={rows} {proj} {arm_id(proj, a)}" for a in arms]
-    selected = [i for i, key in enumerate(keys) if not only or any(c in key for c in only)]
+    selected = [
+        i for i, key in enumerate(keys) if not only or any(c in key for c in only)
+    ]
     if not selected:
         print(f"\n=== rows={rows} {proj.upper()}: no arm matched --only")
         return
@@ -720,7 +745,9 @@ def screen(proj, transitions, rows, rp, down, up, pairs, replays, only):
             [t for state in (0, 1) for tensors in frozen[state] for t in tensors],
             f"rows={rows} {proj} frozen K1 output, both input states",
         )
-        apply_state = lambda state: load_k2_inputs(frozen, state, bufs, rows)
+        apply_state = lambda state, frozen=frozen, bufs=bufs: load_k2_inputs(
+            frozen, state, bufs, rows
+        )
         zeros = sum(int((t == 0).sum()) for _, t in frozen[0])
         print(
             f"  input: frozen K1 t_raw {len(transitions)}x{rows}x{LOWRANK} fp32,"
@@ -738,7 +765,16 @@ def screen(proj, transitions, rows, rp, down, up, pairs, replays, only):
     for index in selected:
         mark = len(ERRORS)
         stats, graph, reference = check_arm(
-            proj, arms[index], transitions, bufs, inputs, apply_state, rows, rp, ref_out, ref_in
+            proj,
+            arms[index],
+            transitions,
+            bufs,
+            inputs,
+            apply_state,
+            rows,
+            rp,
+            ref_out,
+            ref_in,
         )
         CHECKED.append(keys[index])
         if index == 0 and not stats["error"] and proj == "k1":
@@ -751,22 +787,36 @@ def screen(proj, transitions, rows, rp, down, up, pairs, replays, only):
                 gate(keys[index], stats, field, limit)
         if not stats["error"]:
             require_exact(proj, keys[index], stats)
-            if ERRORS[mark:]:  # a parity, finiteness or gross-error failure is this arm's alone
+            if ERRORS[
+                mark:
+            ]:  # a parity, finiteness or gross-error failure is this arm's alone
                 stats["error"] = "; ".join(ERRORS[mark:])
         if stats["error"]:
             FAILED.append(keys[index])
             graph = None
         if index == 0:
-            if graph is None:  # with no working reference arm there is nothing to pair against
-                print(f"  {keys[index]}: reference arm FAILED, case skipped, nothing timed")
+            if (
+                graph is None
+            ):  # with no working reference arm there is nothing to pair against
+                print(
+                    f"  {keys[index]}: reference arm FAILED, case skipped, nothing timed"
+                )
                 print(f"    {stats['error']}")
                 return
-            ref_out, ref_in, ref_graph = (reference[0], reference[1]), (reference[2], reference[3]), graph
+            ref_out, ref_in, ref_graph = (
+                (reference[0], reference[1]),
+                (reference[2], reference[3]),
+                graph,
+            )
             noise = stats["self"]
             print(
                 f"  control self-repeat noise (reference arm): {noise[0]}/{coverage}"
                 f" differing, max|d|={noise[1]:.1e}"
-                + (f"; every arm over max|d|={limit:.1e} is rejected, reference first" if limit is not None else "")
+                + (
+                    f"; every arm over max|d|={limit:.1e} is rejected, reference first"
+                    if limit is not None
+                    else ""
+                )
             )
         checked.append((index, arms[index], stats, graph))
     for index, arm, stats, graph in checked:
@@ -779,26 +829,44 @@ def screen(proj, transitions, rows, rp, down, up, pairs, replays, only):
         print_arm(proj, arm, stats, timing, coverage, index, len(arms), pairs)
     require_finite(bufs.normed, f"rows={rows} {proj} input after timing")
     require_finite(bufs.t_raw, f"rows={rows} {proj} t_raw after timing")
-    require_finite(outputs_of(proj, bufs, rows), f"rows={rows} {proj} output after timing")
+    require_finite(
+        outputs_of(proj, bufs, rows), f"rows={rows} {proj} output after timing"
+    )
     del inputs, bufs, frozen, checked, ref_out, ref_in, ref_graph, limit
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--model", required=True, help="checkpoint dir with model.safetensors.index.json")
-    parser.add_argument("--rows", default="4,8,12,16,20,24,28", help="CSV row counts (17..32 need QWEN_EP_HC_WIDE)")
+    parser.add_argument(
+        "--model",
+        required=True,
+        help="checkpoint dir with model.safetensors.index.json",
+    )
+    parser.add_argument(
+        "--rows",
+        default="4,8,12,16,20,24,28",
+        help="CSV row counts (17..32 need QWEN_EP_HC_WIDE)",
+    )
     parser.add_argument("--proj", choices=("k1", "k2", "both"), default="both")
     parser.add_argument("--pairs", type=int, default=24)
     parser.add_argument("--replays", type=int, default=6)
-    parser.add_argument("--only", default="", help="CSV substrings of the per-arm key, e.g. 'rows=16 k1 N=32'")
+    parser.add_argument(
+        "--only",
+        default="",
+        help="CSV substrings of the per-arm key, e.g. 'rows=16 k1 N=32'",
+    )
     args = parser.parse_args()
     if args.pairs < 20 or args.replays < 5:
         parser.error("--pairs >= 20 and --replays >= 5")
     rows = [int(chunk) for chunk in args.rows.split(",") if chunk.strip()]
     if not rows or not all(1 <= r <= 64 for r in rows):
-        parser.error("--rows: comma separated, 1..64 (geometry() refuses the 64-row bucket)")
+        parser.error(
+            "--rows: comma separated, 1..64 (geometry() refuses the 64-row bucket)"
+        )
     if any(r > 16 for r in rows) and not _hillclimb_hc_wide():
-        parser.error("--rows above 16 needs QWEN_EP_HC_WIDE=1: those rows are the wide launch")
+        parser.error(
+            "--rows above 16 needs QWEN_EP_HC_WIDE=1: those rows are the wide launch"
+        )
     torch.manual_seed(0)
 
     model_dir = Path(args.model).expanduser()
@@ -827,7 +895,17 @@ def main():
     for row_count in rows:
         down, up, rp = geometry(row_count)
         for proj in (("k1", "k2") if args.proj == "both" else (args.proj,)):
-            screen(proj, transitions, row_count, rp, down, up, args.pairs, args.replays, only)
+            screen(
+                proj,
+                transitions,
+                row_count,
+                rp,
+                down,
+                up,
+                args.pairs,
+                args.replays,
+                only,
+            )
         torch.cuda.synchronize()
         torch.cuda.empty_cache()  # one row count's buffers at a time, never all of them
 

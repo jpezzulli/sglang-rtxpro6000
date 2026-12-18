@@ -247,8 +247,8 @@ impl Tracker {
 /// collector gets too unless `--bucket-time-to-first-token` said otherwise (a
 /// knob this server does not read; the bounds below are the documented ones).
 const TTFT_BOUNDS: &[f64] = &[
-    0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0, 20.0, 40.0, 60.0, 80.0, 100.0,
-    200.0, 400.0,
+    0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0, 20.0, 40.0, 60.0, 80.0, 100.0, 200.0,
+    400.0,
 ];
 
 /// `sglang:e2e_request_latency_seconds` bounds: TTFT's, extended — a generation's
@@ -273,7 +273,10 @@ const MAX_BOUNDS: usize = 24;
 /// `bounds.len()` when it overflowed the table (the `+Inf` bucket, which the
 /// rendered count covers without needing a slot of its own). Python's `<=`.
 fn bound_at(bounds: &[f64], value: f64) -> usize {
-    bounds.iter().position(|&bound| bound >= value).unwrap_or(bounds.len())
+    bounds
+        .iter()
+        .position(|&bound| bound >= value)
+        .unwrap_or(bounds.len())
 }
 
 /// One histogram, held the way `prometheus_client` holds one: counts per bucket
@@ -375,7 +378,11 @@ impl Accountant {
         let a = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = String::new();
         for (name, help, values) in [
-            ("sglang:num_requests_total", "Number of requests processed.", &a.requests),
+            (
+                "sglang:num_requests_total",
+                "Number of requests processed.",
+                &a.requests,
+            ),
             (
                 "sglang:prompt_tokens_total",
                 "Number of prefill tokens processed.",
@@ -402,7 +409,12 @@ impl Accountant {
         );
         let mut labels = self.base().to_vec();
         labels.push(("cache_source", "total"));
-        sample(&mut out, "sglang:cached_tokens_total", &labels, &a.cached_tokens.to_string());
+        sample(
+            &mut out,
+            "sglang:cached_tokens_total",
+            &labels,
+            &a.cached_tokens.to_string(),
+        );
 
         for (name, help, values) in [
             (
@@ -430,7 +442,8 @@ impl Accountant {
             "histogram",
             "Histogram of inter-token latency in seconds.",
         );
-        a.itl.render(&mut out, "sglang:inter_token_latency_seconds", &self.base());
+        a.itl
+            .render(&mut out, "sglang:inter_token_latency_seconds", &self.base());
         out
     }
 }
@@ -483,7 +496,12 @@ async fn scrape(provider: Provider) -> Response {
                 }
                 body.extend_from_slice(accountant.exposition().as_bytes());
             }
-            (StatusCode::OK, [(CONTENT_TYPE, multiproc::CONTENT_TYPE)], body).into_response()
+            (
+                StatusCode::OK,
+                [(CONTENT_TYPE, multiproc::CONTENT_TYPE)],
+                body,
+            )
+                .into_response()
         }
         Ok(Err(reason)) => collection_failed(&reason),
         // The reader panicked: the router survives, the sample is lost.
@@ -496,7 +514,11 @@ async fn scrape(provider: Provider) -> Response {
 /// helps nobody who is not already watching the server's logs.
 fn collection_failed(reason: &str) -> Response {
     tracing::warn!(reason, "metrics scrape failed");
-    (StatusCode::INTERNAL_SERVER_ERROR, "metrics collection failed\n").into_response()
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "metrics collection failed\n",
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -537,10 +559,12 @@ mod tests {
     }
 
     async fn body_of(response: Response) -> String {
-        String::from_utf8(axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap()
-            .to_vec())
+        String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
         .unwrap()
     }
 
@@ -548,8 +572,8 @@ mod tests {
     /// looks like before the scheduler has written a sample.
     fn provider_for(tag: &str) -> (Provider, PathBuf) {
         let dir = temp_metrics_dir(tag);
-        let provider = Provider::new(dir.clone())
-            .with_accountant(Accountant::new(&ServerArgs::default()));
+        let provider =
+            Provider::new(dir.clone()).with_accountant(Accountant::new(&ServerArgs::default()));
         (provider, dir)
     }
 
@@ -570,8 +594,11 @@ mod tests {
     async fn serves_the_dir_on_both_paths() {
         let (provider, dir) = provider_for("both-paths");
         for (i, pid) in [(3.0f64, "1"), (5.0, "2")] {
-            std::fs::write(dir.join(format!("counter_{pid}.db")), counter_db("sglang:test_total_partial", i))
-                .unwrap();
+            std::fs::write(
+                dir.join(format!("counter_{pid}.db")),
+                counter_db("sglang:test_total_partial", i),
+            )
+            .unwrap();
         }
         for path in ["/metrics", "/metrics/"] {
             let response = get_metrics(Some(provider.clone()), path).await;
@@ -778,13 +805,17 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {prefix} line: {itl:?}"))
         };
         assert!(
-            at("sglang:inter_token_latency_seconds_bucket") < at("sglang:inter_token_latency_seconds_count")
-                && at("sglang:inter_token_latency_seconds_count") < at("sglang:inter_token_latency_seconds_sum"),
+            at("sglang:inter_token_latency_seconds_bucket")
+                < at("sglang:inter_token_latency_seconds_count")
+                && at("sglang:inter_token_latency_seconds_count")
+                    < at("sglang:inter_token_latency_seconds_sum"),
             "buckets, then count, then sum: {itl:?}"
         );
         // And nothing else: the scheduler's families stay Python's to render.
         assert!(
-            !lines.iter().any(|l| l.contains("generation_tokens_histogram")),
+            !lines
+                .iter()
+                .any(|l| l.contains("generation_tokens_histogram")),
             "an unwanted family in {lines:#?}"
         );
     }
@@ -858,19 +889,27 @@ mod tests {
         let lines = lines_of(&acc);
         let has = |want: &str| lines.iter().any(|l| l == want);
         assert!(
-            has(r##"sglang:time_to_first_token_seconds_sum{engine_type="unified",is_streaming="true",model_name="m"} 0.5"##),
+            has(
+                r##"sglang:time_to_first_token_seconds_sum{engine_type="unified",is_streaming="true",model_name="m"} 0.5"##
+            ),
             "the tokenless frame answered for the first token: {lines:#?}"
         );
         // One span — the full 1.0s to the second token, the idle 0.2s before the
         // tokenless frame charged to nothing — landing on the 1.0 bound.
         assert!(
-            has(r##"sglang:inter_token_latency_seconds_bucket{engine_type="unified",le="1.0",model_name="m"} 1.0"##)
-                && has(r##"sglang:inter_token_latency_seconds_sum{engine_type="unified",model_name="m"} 1.0"##)
-                && has(r##"sglang:inter_token_latency_seconds_count{engine_type="unified",model_name="m"} 1.0"##),
+            has(
+                r##"sglang:inter_token_latency_seconds_bucket{engine_type="unified",le="1.0",model_name="m"} 1.0"##
+            ) && has(
+                r##"sglang:inter_token_latency_seconds_sum{engine_type="unified",model_name="m"} 1.0"##
+            ) && has(
+                r##"sglang:inter_token_latency_seconds_count{engine_type="unified",model_name="m"} 1.0"##
+            ),
             "the empty frame moved the clocks: {lines:#?}"
         );
         assert!(
-            has(r##"sglang:generation_tokens_total{engine_type="unified",is_streaming="true",model_name="m"} 2"##),
+            has(
+                r##"sglang:generation_tokens_total{engine_type="unified",is_streaming="true",model_name="m"} 2"##
+            ),
             "both real deltas still count: {lines:#?}"
         );
     }
@@ -885,7 +924,10 @@ mod tests {
             text.contains(r##"model_name="q\"x\\y\nz""##),
             "unescaped, or escaped wrongly: {text}"
         );
-        assert!(!text.contains("\ny\n"), "a raw newline inside a label: {text:?}");
+        assert!(
+            !text.contains("\ny\n"),
+            "a raw newline inside a label: {text:?}"
+        );
     }
 
     /// A PD node's request series say which half of it they are, as the Python

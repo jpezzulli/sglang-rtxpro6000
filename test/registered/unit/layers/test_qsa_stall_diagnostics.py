@@ -296,7 +296,9 @@ def test_prefill_retains_previous_layers_at_next_sparse_readback(monkeypatch, ca
                     now[0] += 31
                     assert monitor._check_once()
                     break
-                mark_decoder_stage("sparse_attention" if i == 35 else "linear_attention")
+                mark_decoder_stage(
+                    "sparse_attention" if i == 35 else "linear_attention"
+                )
                 x = runner._fc1_module.cute_dsl_sm12x_route_fc1_act_q1_nvfp4(hidden)
                 assert runner._fc2_module.cute_dsl_sm12x_fc2_finalize_nvfp4(x) is hidden
     assert "L35.sparse_attention=ready" in caplog.text

@@ -67,7 +67,7 @@ struct AddedToken {
 /// tokenizer: `added_tokens_decoder` entries with `special: true` and a
 /// non-empty `content`.
 fn config_promotes_unregistered(config_file: &Path, tokens: &[AddedToken]) -> bool {
-    // The merge swallows a missing or unparseable config, so it promotes
+    // The merge swallows a missing or unparsable config, so it promotes
     // nothing and this declines nothing either.
     let Ok(raw) = std::fs::read_to_string(config_file) else {
         return false;
@@ -81,12 +81,14 @@ fn config_promotes_unregistered(config_file: &Path, tokens: &[AddedToken]) -> bo
     decoder.values().any(|spec| {
         spec.as_object().is_some_and(|o| {
             o.get("special").and_then(|v| v.as_bool()) == Some(true)
-                && o.get("content").and_then(|v| v.as_str()).is_some_and(|content| {
-                    !content.is_empty()
-                        && !tokens.iter().any(|t| t.special && t.content == content)
-                    // ^ not registered as special in the manifest: a
-                    // config-only special that changes the known vocabulary.
-                })
+                && o.get("content")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|content| {
+                        !content.is_empty()
+                            && !tokens.iter().any(|t| t.special && t.content == content)
+                        // ^ not registered as special in the manifest: a
+                        // config-only special that changes the known vocabulary.
+                    })
         })
     })
 }
@@ -129,7 +131,8 @@ impl PrefixReuse {
         observer: Option<dynamo_tokenizers::CacheTokenUsageFn>,
     ) -> Result<Self, String> {
         let manifest: TokenizerJson = serde_json::from_reader(BufReader::new(
-            File::open(tokenizer_json).map_err(|e| format!("token reuse off ({tokenizer_json}): {e}"))?,
+            File::open(tokenizer_json)
+                .map_err(|e| format!("token reuse off ({tokenizer_json}): {e}"))?,
         ))
         .map_err(|e| format!("token reuse off ({tokenizer_json}): {e}"))?;
         let tokens = manifest.added_tokens;
@@ -228,9 +231,7 @@ impl TextTokenizer for PrefixReuse {
         Some(
             self.cache
                 .encode(text)
-                .map(|encoding| {
-                    encoding.token_ids().iter().map(|&id| id as i32).collect()
-                })
+                .map(|encoding| encoding.token_ids().iter().map(|&id| id as i32).collect())
                 .map_err(|e| Error::Tokenize(e.to_string())),
         )
     }
@@ -258,15 +259,13 @@ pub(crate) fn build(
     enabled: bool,
     observer: Option<dynamo_tokenizers::CacheTokenUsageFn>,
 ) -> Arc<dyn TextTokenizer> {
-    let plain = || -> Arc<dyn TextTokenizer> {
-        Arc::new(DynamoTokenizer::new(tokenizer.clone()))
-    };
+    let plain = || -> Arc<dyn TextTokenizer> { Arc::new(DynamoTokenizer::new(tokenizer.clone())) };
     if !enabled {
         return plain();
     }
     // Same resolution as `load_tokenizer`: dir, file sibling, or offline hub cache.
-    let Some(file) = tokenizer_path
-        .and_then(|path| resolve_model_file(path, revision, "tokenizer.json"))
+    let Some(file) =
+        tokenizer_path.and_then(|path| resolve_model_file(path, revision, "tokenizer.json"))
     else {
         tracing::warn!("token reuse opt-in ignored: no local tokenizer.json");
         return plain();

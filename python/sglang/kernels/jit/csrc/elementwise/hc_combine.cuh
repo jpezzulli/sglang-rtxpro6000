@@ -351,8 +351,7 @@ struct HcCombineSplitKernel {
   /// so a shorter buffer is written past its end. Provenance:
   /// aiueo52/sglang-rtxpro6000@5105985116eb00dea8e6138aabeb5363387cb9de,
   /// `HcCombineSplitKernel::run_gate`.
-  static void
-  run_gate(
+  static void run_gate(
       const tvm::ffi::TensorView normed_residual,
       const tvm::ffi::TensorView inject_weight,
       const tvm::ffi::TensorView partials) {

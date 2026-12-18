@@ -141,9 +141,7 @@ class TestRustServerApiKey(CustomTestCase):
             self.ext, self.host, self.port, mode=self.ext.DisaggregationMode.Prefill
         )
         with self.assertRaisesRegex(ValueError, "api-key"):
-            self.ext.Server(
-                args, http_addr=f"{self.host}:{self.port}", api_key=_KEY
-            )
+            self.ext.Server(args, http_addr=f"{self.host}:{self.port}", api_key=_KEY)
         # Nothing was bound, so the port is still the next launch's to take.
         probe = socket.socket()
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

@@ -151,11 +151,7 @@ def _samples(text: str):
     label the escaper legitimately produces for a utf-8 label name, so the
     set of *rendered sample lines* is the strongest shared ground — every
     le spelling, every escaped identity, every value, text for text."""
-    return {
-        line
-        for line in text.splitlines()
-        if line.startswith("test_rust_scrape")
-    }
+    return {line for line in text.splitlines() if line.startswith("test_rust_scrape")}
 
 
 def _le_values(samples, family: str):
@@ -188,9 +184,7 @@ class TestRustServerMetricsScrape(CustomTestCase):
         multiproc_dir = tempfile.TemporaryDirectory()
         self.addCleanup(multiproc_dir.cleanup)
         self.dir = multiproc_dir.name
-        env = mock.patch.dict(
-            os.environ, {"PROMETHEUS_MULTIPROC_DIR": self.dir}
-        )
+        env = mock.patch.dict(os.environ, {"PROMETHEUS_MULTIPROC_DIR": self.dir})
         env.start()
         self.addCleanup(env.stop)
         self.host, self.port = _free_host_port()
@@ -295,9 +289,7 @@ class TestRustServerMetricsScrape(CustomTestCase):
         self._write(counter=1, observe=0.5, gauge=9, queue=2)
         samples = self._samples_of(self._scrape())
         pids = _label_values(samples, "test_rust_scrape_queue", "pid")
-        self.assertEqual(
-            len(pids), 2, f"liveall gauges lost a pid: {pids}"
-        )
+        self.assertEqual(len(pids), 2, f"liveall gauges lost a pid: {pids}")
         running = {
             float(line.rsplit(" ", 1)[1])
             for line in samples

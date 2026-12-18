@@ -66,10 +66,7 @@ impl ChatFormatter {
     /// kwargs (see `dynamo_renderer::OAIChatLikeRequest::chat_template_args`,
     /// the chat route's `TemplatedChatRequest`); legacy templates read the
     /// typed messages through the same trait.
-    pub(super) fn render(
-        &self,
-        request: &dyn OAIChatLikeRequest,
-    ) -> Result<String, TemplateError> {
+    pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {
         match self {
             ChatFormatter::HuggingFace(formatter) => {
                 let PromptFormatter::OAI(formatter) = formatter;
@@ -142,15 +139,14 @@ pub struct LegacyFormatter {
 }
 
 impl LegacyFormatter {
-    pub(super) fn render(
-        &self,
-        request: &dyn OAIChatLikeRequest,
-    ) -> Result<String, TemplateError> {
+    pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {
         // The legacy path formats from the typed messages; every request type
         // the OpenAI adapter renders (bare or kwargs-wrapped) exposes them.
-        let messages = request.typed_messages().ok_or_else(|| TemplateError::Renderer {
-            message: "legacy chat templates need typed messages".into(),
-        })?;
+        let messages = request
+            .typed_messages()
+            .ok_or_else(|| TemplateError::Renderer {
+                message: "legacy chat templates need typed messages".into(),
+            })?;
         let mut system_message = self.spec.system_message.clone();
         let mut rendered: Vec<(String, String)> = Vec::new();
         for message in messages {

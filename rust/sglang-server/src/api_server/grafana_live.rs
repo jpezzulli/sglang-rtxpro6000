@@ -44,11 +44,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{SinkExt, StreamExt};
+use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::MaybeTlsStream;
 use tracing::instrument::WithSubscriber;
 use tracing::subscriber::NoSubscriber;
 use tracing::{debug, info, warn};
@@ -132,7 +132,11 @@ fn configured(url: Option<String>, token_file: Option<String>) -> Result<Option<
         (None, Some(_)) => Err(format!("{TOKEN_FILE_ENV} is set without {URL_ENV}")),
         (Some(url), Some(token_file)) => {
             let (url, channel) = validate(&url)?;
-            Ok(Some(Config { url, channel, token_file }))
+            Ok(Some(Config {
+                url,
+                channel,
+                token_file,
+            }))
         }
     }
 }
@@ -203,11 +207,9 @@ fn well_formed(authority: &str) -> bool {
         _ => (authority, None),
     };
     !host.is_empty()
-        && host
-            .bytes()
-            .all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'[' | b']' | b':')
-            })
+        && host.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'[' | b']' | b':')
+        })
         && port.is_none_or(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -528,13 +530,20 @@ async fn goodbye(ws: &mut Live) {
 /// which is the lie this whole module has to avoid telling.
 async fn push_once(snapshot: &Snapshot, prefill: &mut Prefill) -> Option<String> {
     let read = snapshot.clone();
-    let bytes = tokio::task::spawn_blocking(move || read()).await.ok()?.ok()?;
+    let bytes = tokio::task::spawn_blocking(move || read())
+        .await
+        .ok()?
+        .ok()?;
     let values = select(&bytes)?;
     let at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    Some(line(&values, prefill.rate(values.prefill_total, Instant::now()), at))
+    Some(line(
+        &values,
+        prefill.rate(values.prefill_total, Instant::now()),
+        at,
+    ))
 }
 
 /// The selected numbers of one snapshot, or `None` when none of the families this
@@ -547,7 +556,9 @@ fn select(bytes: &[u8]) -> Option<Values> {
     let mut out = Values::default();
     let mut matched = false;
     for line in String::from_utf8_lossy(bytes).lines() {
-        let Some((name, labels, value)) = parse(line) else { continue };
+        let Some((name, labels, value)) = parse(line) else {
+            continue;
+        };
         if !owning_rank(&labels) || !value.is_finite() {
             // A rank other than zero is another replica's number, and
             // `NaN`/`±Inf` have no spelling in line protocol: publishing one
@@ -663,7 +674,10 @@ fn labels_of(section: &str) -> Option<Vec<(&str, &str)>> {
 }
 
 fn label<'a>(labels: &[(&'a str, &'a str)], key: &str) -> &'a str {
-    labels.iter().find(|(k, _)| *k == key).map_or("", |(_, v)| v)
+    labels
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or("", |(_, v)| v)
 }
 
 /// One owning rank per replica set: a series that declares `tp_rank` or `pp_rank`
@@ -671,7 +685,9 @@ fn label<'a>(labels: &[(&'a str, &'a str)], key: &str) -> &'a str {
 /// here is ever multiplied by the tensor-parallel width — a rank's gauge is that
 /// rank's view of one shared cache, not a share of it.
 fn owning_rank(labels: &[(&str, &str)]) -> bool {
-    !labels.iter().any(|(k, v)| (*k == "tp_rank" || *k == "pp_rank") && *v != "0")
+    !labels
+        .iter()
+        .any(|(k, v)| (*k == "tp_rank" || *k == "pp_rank") && *v != "0")
 }
 
 /// A number as the scheduler reported it, or the zero its own `MetricsStats`
@@ -775,7 +791,10 @@ mod tests {
             ("sglang:hicache_host_total_tokens", "4096"),
             ("sglang:spec_accept_rate", "0.75"),
             ("sglang:spec_accept_length", "2.5"),
-            ("sglang:realtime_tokens_total{mode=\"prefill_compute\"}", "1000"),
+            (
+                "sglang:realtime_tokens_total{mode=\"prefill_compute\"}",
+                "1000",
+            ),
         ]
         .into_iter()
         .map(|(name, value)| format!("# TYPE {name} gauge\n{name}{{{OWNER}}} {value}\n"))
@@ -867,14 +886,26 @@ mod tests {
         ]
         .join("\n");
         let values = select(text.as_bytes()).unwrap();
-        assert_eq!(values.kv_used, Some(94.0), "the owning rank, not the first line");
+        assert_eq!(
+            values.kv_used,
+            Some(94.0),
+            "the owning rank, not the first line"
+        );
         assert_eq!(values.gen_tps, Some(92.0), "pipeline rank zero");
         assert_eq!(
-            values.prefill_total, Some(100.0),
+            values.prefill_total,
+            Some(100.0),
             "the cooperative family is a different family, and only compute counts"
         );
-        assert_eq!(values.kv_capacity, None, "the swa gauge is a different family");
-        assert_eq!(values.accept_length, Some(2.5), "tokens per step, as reported");
+        assert_eq!(
+            values.kv_capacity, None,
+            "the swa gauge is a different family"
+        );
+        assert_eq!(
+            values.accept_length,
+            Some(2.5),
+            "tokens per step, as reported"
+        );
     }
 
     #[test]
@@ -885,7 +916,10 @@ mod tests {
             );
             select(text.as_bytes()).unwrap().prefill_total
         };
-        assert_eq!(with_a_counter("mode=\"prefill_compute\",{OWNER}"), Some(90.0));
+        assert_eq!(
+            with_a_counter("mode=\"prefill_compute\",{OWNER}"),
+            Some(90.0)
+        );
         assert_eq!(with_a_counter("mode=\"decode\",{OWNER}"), None);
         assert_eq!(with_a_counter("mode=\"prefill_cache\",{OWNER}"), None);
         // The family with no `mode` label at all is not a compute child either.
@@ -895,8 +929,7 @@ mod tests {
     #[test]
     fn a_snapshot_with_nothing_to_say_is_nothing_to_push() {
         assert!(select(b"").is_none());
-        let help_only =
-            b"# HELP sglang:gen_throughput t\n# TYPE sglang:gen_throughput gauge\n";
+        let help_only = b"# HELP sglang:gen_throughput t\n# TYPE sglang:gen_throughput gauge\n";
         assert!(select(help_only).is_none());
         // Not a sample either: a value that is not a number, and a line with a
         // timestamp on it (which would otherwise read as a huge one).
@@ -945,15 +978,31 @@ mod tests {
         assert_eq!(prefill.rate(Some(150.0), t + Duration::from_secs(2)), 25.0);
         // A slow snapshot that skipped seconds widened the window with it.
         assert_eq!(prefill.rate(Some(250.0), t + Duration::from_secs(6)), 25.0);
-        assert_eq!(prefill.rate(Some(9.0), t + Duration::from_secs(7)), 0.0, "reset");
-        assert_eq!(prefill.rate(Some(29.0), t + Duration::from_secs(9)), 10.0, "re-based");
-        assert_eq!(prefill.rate(None, t + Duration::from_secs(20)), 0.0, "not reported");
+        assert_eq!(
+            prefill.rate(Some(9.0), t + Duration::from_secs(7)),
+            0.0,
+            "reset"
+        );
+        assert_eq!(
+            prefill.rate(Some(29.0), t + Duration::from_secs(9)),
+            10.0,
+            "re-based"
+        );
+        assert_eq!(
+            prefill.rate(None, t + Duration::from_secs(20)),
+            0.0,
+            "not reported"
+        );
         assert_eq!(
             prefill.rate(Some(49.0), t + Duration::from_secs(22)),
             (49.0 - 29.0) / 13.0,
             "a missing second stretched the window, it did not lose the baseline"
         );
-        assert_eq!(prefill.rate(Some(49.0), t), 0.0, "never a negative rate, never a rewind");
+        assert_eq!(
+            prefill.rate(Some(49.0), t),
+            0.0,
+            "never a negative rate, never a rewind"
+        );
     }
 
     #[test]
@@ -1008,7 +1057,10 @@ mod tests {
                 .map(|_| ())
                 .unwrap_err();
             assert!(error.starts_with(URL_ENV), "{error}");
-            assert!(!error.contains("opaque"), "{error} repeats the rejected value");
+            assert!(
+                !error.contains("opaque"),
+                "{error} repeats the rejected value"
+            );
             assert!(!error.contains(url), "{error} repeats the rejected value");
         }
         for url in [
@@ -1023,20 +1075,30 @@ mod tests {
             assert_eq!(validate(url).unwrap().0, url);
         }
         // Blank counts as absent, on both halves.
-        assert!(configured(None, Some(" ".to_owned())).map(|_| ()).unwrap_err().contains(URL_ENV));
+        assert!(
+            configured(None, Some(" ".to_owned()))
+                .map(|_| ())
+                .unwrap_err()
+                .contains(URL_ENV)
+        );
     }
 
     #[test]
     fn the_credential_is_one_trimmed_sensitive_bearer_header() {
         let header = bearer(&format!("{TOKEN}\n")).unwrap();
         assert_eq!(header.to_str().unwrap(), format!("Bearer {TOKEN}"));
-        assert!(header.is_sensitive(), "the value should not be printable elsewhere");
+        assert!(
+            header.is_sensitive(),
+            "the value should not be printable elsewhere"
+        );
         assert_eq!(
             bearer(&format!("  {TOKEN}\r\n")).unwrap().to_str().unwrap(),
             format!("Bearer {TOKEN}")
         );
         for contents in ["", "\n \n", "opaque\nmore\n", "opaque\0", "opaque\u{1}"] {
-            let error = bearer(contents).err().unwrap_or_else(|| panic!("{contents:?} accepted"));
+            let error = bearer(contents)
+                .err()
+                .unwrap_or_else(|| panic!("{contents:?} accepted"));
             assert!(!error.contains("opaque"), "{error} leaks the token");
         }
     }
@@ -1081,12 +1143,18 @@ mod tests {
             "wss://user:{TOKEN}@grafana.local/api/live/push/pennyroyal"
         )));
         let reason = ws_reason(&quoted);
-        assert!(!reason.contains(TOKEN) && !reason.contains("wss://"), "{reason}");
+        assert!(
+            !reason.contains(TOKEN) && !reason.contains("wss://"),
+            "{reason}"
+        );
         assert!(reason.contains("the URL"), "{reason}");
         // A refused token, on the other hand, is worth a number: it is the answer
         // the operator will ask for, and it is not a secret.
         let denied = WsError::Http(Box::new(
-            Response::builder().status(StatusCode::UNAUTHORIZED).body(None).unwrap(),
+            Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .body(None)
+                .unwrap(),
         ));
         assert!(ws_reason(&denied).contains("401"), "{}", ws_reason(&denied));
         // And an IO failure is a kind, never the OS's sentence about it.
@@ -1117,7 +1185,6 @@ mod tests {
         }
     }
 
-
     impl tracing::Subscriber for Logged {
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
             true
@@ -1129,7 +1196,6 @@ mod tests {
         ) -> tracing::subscriber::Interest {
             tracing::subscriber::Interest::always()
         }
-
 
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::Id {
             tracing::Id::from_u64(1)
@@ -1156,7 +1222,11 @@ mod tests {
         let logged = Logged::default();
         let _server = tracing::subscriber::set_default(logged.clone());
         quiet(async { tracing::info!("opaque") }).await;
-        assert_eq!(logged.seen(), 0, "the socket logged where the credential could be seen");
+        assert_eq!(
+            logged.seen(),
+            0,
+            "the socket logged where the credential could be seen"
+        );
         tracing::info!("opaque");
         assert_eq!(logged.seen(), 1, "the quiet scope outlived the socket work");
         quiet(async { quiet(async { tracing::info!("opaque") }).await }).await;

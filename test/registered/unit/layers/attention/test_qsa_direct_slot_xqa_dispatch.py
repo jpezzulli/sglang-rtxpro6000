@@ -260,9 +260,9 @@ def _dispatch(backend, seen, concurrency, decode=_no_fallback, **kw):
 
 def test_the_served_w4_concurrencies_dispatch_and_c1_c2_do_not():
     for concurrency in STOCK_C:
-        assert not _qualified(concurrency * W4, batch=concurrency), (
-            f"C{concurrency} must stay on the paged-decode launch it is qualified on"
-        )
+        assert not _qualified(
+            concurrency * W4, batch=concurrency
+        ), f"C{concurrency} must stay on the paged-decode launch it is qualified on"
     for concurrency in DIRECT_C + (33, 256):
         assert _qualified(concurrency * W4, batch=concurrency), (
             f"C{concurrency} is the served fixed-W4 shape: the direct path has no "
@@ -310,9 +310,7 @@ def test_the_switch_imports_the_module_but_the_build_waits_for_a_qualified_call(
     builds = []
     monkeypatch.setattr(sglang_utils, "is_sm120", lambda: True)
     monkeypatch.setattr(slot_xqa, "is_built", lambda: False)
-    monkeypatch.setattr(
-        slot_xqa, "build", lambda *a, **k: builds.append(1) or "module"
-    )
+    monkeypatch.setattr(slot_xqa, "build", lambda *a, **k: builds.append(1) or "module")
     try:
         monkeypatch.delenv("SGLANG_PENNY_QSA_DIRECT", raising=False)
         assert qsa._penny_direct_slot_xqa() is None
@@ -327,9 +325,9 @@ def test_the_switch_imports_the_module_but_the_build_waits_for_a_qualified_call(
             "only, TP2, C1/C2) must pay an import, not a build"
         )
         monkeypatch.setenv("SGLANG_PENNY_QSA_DIRECT", "0")
-        assert qsa._penny_direct_slot_xqa() is None, (
-            "the switch must be read per forward, not frozen into the import cache"
-        )
+        assert (
+            qsa._penny_direct_slot_xqa() is None
+        ), "the switch must be read per forward, not frozen into the import cache"
         monkeypatch.setenv("SGLANG_PENNY_QSA_DIRECT", "1")
 
         seen = _direct_env(monkeypatch, built=False)
@@ -365,12 +363,12 @@ def test_a_first_build_inside_a_capture_is_a_refusal_not_a_built_kernel(monkeypa
     else:
         raise AssertionError("a first build inside a capture was allowed")
     assert seen == [], "the refusal happened after the build or after scratch was taken"
-    assert backend._direct_slot_scratch == {}, (
-        "a refused first build left capture-pool scratch behind"
-    )
-    assert backend._direct_slot_logged == set(), (
-        "a refused first build logged dispatch evidence it did not produce"
-    )
+    assert (
+        backend._direct_slot_scratch == {}
+    ), "a refused first build left capture-pool scratch behind"
+    assert (
+        backend._direct_slot_logged == set()
+    ), "a refused first build logged dispatch evidence it did not produce"
 
 
 def test_the_direct_launch_replaces_the_count_and_compact_packs(monkeypatch):
@@ -399,23 +397,23 @@ def test_the_direct_launch_replaces_the_count_and_compact_packs(monkeypatch):
         assert (
             backend._trtllm_workspace is launch[7]
         ), "the direct launch took a workspace of its own"
-        assert resolve[0] is req_to_token, (
-            "the resolve pass was handed a copy instead of the pool's own table"
-        )
+        assert (
+            resolve[0] is req_to_token
+        ), "the resolve pass was handed a copy instead of the pool's own table"
         assert resolve[2].dtype is torch.int32 and resolve[2].is_contiguous()
-        assert resolve[1].shape == resolve[3].shape == (rows,), (
-            "the resolve pass needs the expanded per-row request ids and lengths"
-        )
+        assert (
+            resolve[1].shape == resolve[3].shape == (rows,)
+        ), "the resolve pass needs the expanded per-row request ids and lengths"
         assert resolve[6] == POOL_ROWS
         assert torch.equal(resolve[3], call[1].sequence_lengths)
         assert resolve[4].shape == (rows,) + SLOT_ROW
         assert resolve[5].shape == (rows,)
-        assert torch.equal(resolve[4], launch[4]), (
-            "the launch reads slot rows other than the ones resolve wrote"
-        )
-        assert backend._fa2_scratch == {}, (
-            "the direct path allocated packed K/V scratch"
-        )
+        assert torch.equal(
+            resolve[4], launch[4]
+        ), "the launch reads slot rows other than the ones resolve wrote"
+        assert (
+            backend._fa2_scratch == {}
+        ), "the direct path allocated packed K/V scratch"
 
     # One line of dispatch evidence per shape, and a graph capture is its own
     # shape: a repeated eager call must not log again.
@@ -423,9 +421,9 @@ def test_the_direct_launch_replaces_the_count_and_compact_packs(monkeypatch):
     _dispatch(backend, seen, DIRECT_C[0])
     _dispatch(backend, seen, DIRECT_C[0], in_graph=True)
     assert len(backend._direct_slot_logged) == len(DIRECT_C) + 1
-    assert sum("resolve" in call for call in seen) == len(DIRECT_C) + 2, (
-        "a qualified verify forward did not resolve its slots"
-    )
+    assert (
+        sum("resolve" in call for call in seen) == len(DIRECT_C) + 2
+    ), "a qualified verify forward did not resolve its slots"
 
 
 def test_descending_capture_shapes_get_their_own_table_rows(monkeypatch):
@@ -460,9 +458,9 @@ def test_descending_capture_shapes_get_their_own_table_rows(monkeypatch):
     _dispatch(backend, seen, 3)
     shrunk = seen[-2]["resolve"][4]
     assert shrunk.shape == (12,) + SLOT_ROW
-    assert shrunk.data_ptr() == grown.data_ptr(), (
-        "a smaller call reallocated instead of viewing the high-water tables"
-    )
+    assert (
+        shrunk.data_ptr() == grown.data_ptr()
+    ), "a smaller call reallocated instead of viewing the high-water tables"
     # Every captured graph keeps its own backing allocation.
     _dispatch(backend, seen, 8, in_graph=True)
     assert len(backend._direct_slot_graph_scratch) == 2
@@ -485,9 +483,9 @@ def test_captured_slot_tables_outlive_the_bigger_eager_batch(monkeypatch):
     del retained
     seen.clear()  # drop every reference the recorders took to the captured views
     gc.collect()
-    assert alive() is not None and alive_counts() is not None, (
-        "only the caller's view was keeping the captured tables alive"
-    )
+    assert (
+        alive() is not None and alive_counts() is not None
+    ), "only the caller's view was keeping the captured tables alive"
 
     _dispatch(backend, seen, 16)
     gc.collect()

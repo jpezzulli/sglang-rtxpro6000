@@ -1134,7 +1134,10 @@ mod tests {
         assert_eq!(cell.get(), Some(&vec![7, 8, 9]), "the cell got the ids");
         let batch = consumer.drain(8);
         assert_eq!(batch.headers.len(), 1, "one request on the ring");
-        let expected: Vec<u8> = [7i64, 8, 9].iter().flat_map(|id| id.to_le_bytes()).collect();
+        let expected: Vec<u8> = [7i64, 8, 9]
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
         assert_eq!(
             batch.ids[0].as_ref(),
             expected.as_slice(),

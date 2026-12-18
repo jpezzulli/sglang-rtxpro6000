@@ -58,9 +58,7 @@ def dnf_packages(section: str) -> set:
     joined = re.sub(r"\\\n\s*", " ", section)
     command = re.search(r"dnf install[^\n]*", joined).group(0)
     return {
-        name
-        for name in command.split()
-        if re.fullmatch(r"[a-z0-9][a-z0-9+-]*", name)
+        name for name in command.split() if re.fullmatch(r"[a-z0-9][a-z0-9+-]*", name)
     }
 
 

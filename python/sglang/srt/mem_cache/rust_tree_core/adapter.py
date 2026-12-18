@@ -471,7 +471,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             swa_uuid_for_lock=params.swa_uuid_for_lock,
             swa_uuid_for_host_lock=params.swa_uuid_for_host_lock,
             full_uuid_for_host_lock=params.full_uuid_for_host_lock,
-            skip_lock_node_ids=_skip_lock_node_ids_to_binding(params.skip_lock_node_ids),
+            skip_lock_node_ids=_skip_lock_node_ids_to_binding(
+                params.skip_lock_node_ids
+            ),
         )
 
     def dec_swa_lock_only(

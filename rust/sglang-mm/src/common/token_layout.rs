@@ -175,11 +175,7 @@ pub fn layout_by_placeholder(
 mod tests {
     use super::*;
 
-    fn expand(
-        ids: &[i32],
-        placeholder: i32,
-        counts: &[usize],
-    ) -> Result<ExpandedPrompt, String> {
+    fn expand(ids: &[i32], placeholder: i32, counts: &[usize]) -> Result<ExpandedPrompt, String> {
         apply_layout(
             ids,
             &layout_by_placeholder(ids, placeholder, counts, None)?,

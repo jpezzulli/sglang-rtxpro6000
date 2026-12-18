@@ -41,10 +41,7 @@ pub(super) fn apply(app: Router, api_key: ApiKey) -> Router {
     tracing::info!(
         "api listener: enforcing the api key on every route except /health*, /metrics* and OPTIONS"
     );
-    app.layer(axum::middleware::from_fn_with_state(
-        Arc::new(key),
-        gate,
-    ))
+    app.layer(axum::middleware::from_fn_with_state(Arc::new(key), gate))
 }
 
 /// One request, one look at its `Authorization` header, no body read.
@@ -62,9 +59,7 @@ async fn gate(State(key): State<Arc<String>>, req: Request, next: Next) -> Respo
 /// which is what makes `/health_generate` and `/metrics/` public as well.
 fn is_public(req: &Request) -> bool {
     let path = req.uri().path();
-    *req.method() == Method::OPTIONS
-        || path.starts_with("/health")
-        || path.starts_with("/metrics")
+    *req.method() == Method::OPTIONS || path.starts_with("/health") || path.starts_with("/metrics")
 }
 
 /// `Authorization: Bearer <key>`, parsed the way Python parses it (split at the
@@ -196,7 +191,13 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         // A real generate reaches the (gone) scheduler: a 503 from submission,
         // not a 401 from a gate nobody configured.
-        let response = post(app(ApiKey::new(None)), "/generate", None, "{\"text\":\"hi\"}").await;
+        let response = post(
+            app(ApiKey::new(None)),
+            "/generate",
+            None,
+            "{\"text\":\"hi\"}",
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
@@ -224,7 +225,12 @@ mod tests {
             assert!(!body.contains(KEY), "the key must not be echoed: {body}");
         }
 
-        let response = get(app(keyed()), "/get_model_info", Some(&format!("Bearer {KEY}"))).await;
+        let response = get(
+            app(keyed()),
+            "/get_model_info",
+            Some(&format!("Bearer {KEY}")),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         // The scheme is case-insensitive, as in Python.
         let response = get(app(keyed()), "/model_info", Some(&format!("BEARER {KEY}"))).await;
@@ -256,7 +262,14 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK, "{path}");
             std::fs::remove_dir_all(dir).ok();
         }
-        let response = ask(app(keyed()), Method::OPTIONS, "/v1/chat/completions", None, "").await;
+        let response = ask(
+            app(keyed()),
+            Method::OPTIONS,
+            "/v1/chat/completions",
+            None,
+            "",
+        )
+        .await;
         assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
@@ -283,7 +296,11 @@ mod tests {
         ];
         for (method, path) in unauthorized {
             let response = ask(app(keyed()), method.clone(), path, None, "{}").await;
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
         }
 
         let authorized = [
@@ -333,7 +350,8 @@ mod tests {
     /// with the router because "cleaned up after" cannot run while the
     /// scrape still needs the path it was given.
     fn scraping_app() -> (Router, std::path::PathBuf) {
-        let dir = crate::api_server::metrics::multiproc::test_support::temp_metrics_dir("auth-gate");
+        let dir =
+            crate::api_server::metrics::multiproc::test_support::temp_metrics_dir("auth-gate");
         (
             build_app(state(), Some(Provider::new(dir.clone())), keyed()),
             dir,

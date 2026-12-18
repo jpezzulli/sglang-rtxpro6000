@@ -85,7 +85,6 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
-
 from triton.language.extra.cuda import libdevice
 
 from sglang.kernels.triton_pdl import PDL, pdl_at_exit, pdl_trigger, pdl_wait
