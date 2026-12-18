@@ -3,8 +3,8 @@
 This experimental path targets compressed QSA on a single RTX PRO 6000
 Blackwell (SM120). It changes KV storage, independently of weight quantization.
 Use the Flash-Next native MTP launch recipe, export `SGLANG_QSA_NVFP4_KV=1`
-in the server process and replace the recipe's KV dtype with the following
-settings (do not pass duplicate flags):
+in the server process and, in a private copy of that recipe, replace its KV
+dtype with the following settings (do not pass duplicate flags):
 
 ```bash
 --kv-cache-dtype nvfp4 --attention-backend flashinfer --page-size 64 \
@@ -12,19 +12,22 @@ settings (do not pass duplicate flags):
 --hicache-io-backend kernel --hicache-mem-layout page_first
 ```
 
-Set `--hicache-size` in decimal GB. Disk storage is rejected both at launch
-and at runtime. Use FlashInfer for both prefill and decode. Leave the draft
-KV dtype unset so it inherits the target format. SM121 is not supported.
-Keep the linear attention flags and native MTP policy from the recipe. To return to FP8,
-unset the environment variable and restore `--kv-cache-dtype fp8_e4m3`.
+Set `--hicache-size` in decimal GB. Disk storage is rejected both at launch and
+at runtime, and the RAM tier is screened with NIXL disabled. Run one GPU (TP1):
+this is a single-card path, and SM100 and SM121 are not supported. Use
+FlashInfer for both prefill and decode. Leave the draft KV dtype unset so it
+inherits the target format. Keep the linear attention flags and native MTP
+policy from the recipe. To return to FP8, unset the environment variable and
+restore `--kv-cache-dtype fp8_e4m3`.
 
 Each group of 16 values uses eight E2M1 bytes and one E4M3 scale byte.
 The QSA prefix and top-k gathers unpack the selected rows into attention
 scratch rather than reserving a pool-wide FP8 workspace. The RAM cache
 uses the same page indices for packed values and scales across target and
 draft layers. Compressed index keys and recurrent state retain their own
-host pools. Capacity depends on all of these pools; check model quality
-with representative prompts before changing the default KV precision.
+host pools. Capacity depends on all of these pools, and no fixed capacity or
+decode-speed gain follows from the format alone; check model quality with
+representative prompts before changing the default KV precision.
 
 ### Experimental SM120 direct attention
 
