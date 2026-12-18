@@ -699,6 +699,66 @@ class SetupSessionTests(FixtureMixin):
             [line for line in plan.summary if "MTP width policy" in line], []
         )
 
+    def test_entering_the_width_policy_leaves_the_choice_to_the_recipe(self):
+        # The width policy is the one closed-set setting with no default of this
+        # utility's own, so Enter cannot be asked to freeze one of the three rows:
+        # it has to mean 'the recipe answers'. Nothing is saved and the plan says
+        # so for the topology in hand; a saved choice is still kept by Enter, and a
+        # saved blank stays a blank, which suppresses the shell in a way that
+        # absence does not.
+        advanced = [
+            "",  # PLE placement
+            str(self.base / "ple-snap"),  # snapshot path
+            "",  # WSL2 host memory
+            "",  # image cache directory
+            "",  # image cache budget
+            "",  # forward tools
+            "",  # MTP width policy: Enter, no row chosen
+            "",
+            "",
+            "",  # capacity, slots, KV cap
+            "",  # TP ranks
+            "",  # build jobs
+            "/opt/nixl",
+            str(self.venv / "bin" / "sglang"),
+            str(self.venv / "bin" / "python"),
+        ]
+        code, output, path = self.run_setup(
+            ["next"] + self.basics(str(self.next_model)) + ["y"] + advanced + ["y"]
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("Choice (Enter keeps the default", output)
+        self.assertNotIn("PENNY_MTP_POLICY", pc.read_env_file(path))
+        plan = pc.build_plan(
+            "native",
+            pc.load_config("native", path, {}, self.repo),
+            {},
+            repo_root=self.repo,
+        )
+        self.assertEqual(plan.errors, [])
+        self.assertEqual(plan.origins["PENNY_MTP_POLICY"], "not set")
+        line = [line for line in plan.summary if "MTP width policy" in line][0]
+        self.assertIn("MTP width policy: recipe default", line)
+        self.assertIn("(unset: 3.3 single-GPU FR-Spec uses fixed-w4", line)
+        self.assertNotIn("--speculative", line)
+        # The blank the file already carries is a decision, so Enter keeps the
+        # blank (and the suppression it buys) instead of dropping the line.
+        for existing_value, wanted in (("", ""), ("adaptive", "adaptive")):
+            with self.subTest(existing=existing_value):
+                code, output, path = self.run_setup(
+                    [""] + self.basics(str(self.next_model)) + ["y"] + advanced + ["y"],
+                    existing=f"{pc.PROFILE_KEY}=next\n"
+                    f"TARGET_MODEL={pc.quote_value(str(self.next_model))}\n"
+                    f"CACHE_BASE={pc.quote_value(str(self.cache))}\n"
+                    f"NIXL_STORAGE_BASE={pc.quote_value(str(self.nixl))}\n"
+                    f"PENNY_MTP_POLICY={existing_value}\n",
+                    config_path=self.base / f"kept-{wanted or 'blank'}.env",
+                )
+                self.assertEqual(code, 0, output)
+                saved = pc.read_env_file(path)
+                self.assertIn("PENNY_MTP_POLICY", saved)
+                self.assertEqual(saved["PENNY_MTP_POLICY"], wanted)
+
     def test_media_menu_shows_cpu_model_gpu_saved_and_manual_rows(self):
         base = self.basics(str(self.next_model))
         # cuda:1 is a dedicated second card, so the device selection has to name

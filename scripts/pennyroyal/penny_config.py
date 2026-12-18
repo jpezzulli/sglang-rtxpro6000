@@ -155,7 +155,14 @@ WHOLE_MIB_RE = re.compile(r"^[0-9]+$")
 # have it at all: the DFlash2 profiles route their own widths and never read it.
 MTP_POLICY_KEY = "PENNY_MTP_POLICY"
 MTP_POLICY_CHOICES = ("tiered", "adaptive", "fixed-w4")
+# What one of these launches routes when no policy is named: fixed-w4 for the
+# single-GPU FR-Spec Next launch, tiered for every other native-MTP topology (TP2
+# and up, and next-plain). The key carries no KeySpec default, so an answer of
+# nothing saves nothing and lets the launch's own files answer -- which is also how
+# an image predating that resolution keeps the tiered it was qualified with. An
+# explicit saved or inherited value, tiered included, keeps precedence.
 MTP_POLICY_DEFAULT = "tiered"
+MTP_POLICY_DEFAULT_TP1 = "fixed-w4"
 MTP_POLICY_PROFILES = ("next", "next-plain")
 # name: (bundled policy file, --speculative-num-steps, --speculative-num-draft-tokens)
 # Kept in step with configs/pennyroyal/mtp-policy.sh, which is what the launch
@@ -375,13 +382,14 @@ SHARED_KEYS: tuple[KeySpec, ...] = (
         MTP_POLICY_KEY,
         "native-MTP width policy: "
         + ", ".join(MTP_POLICY_CHOICES)
-        + " (the native-MTP profiles only)",
+        + " (the native-MTP profiles only; blank = the recipe's own policy for "
+        "this topology)",
         "choice",
         MTP_POLICY_CHOICES,
-        default=MTP_POLICY_DEFAULT,
         advanced=True,
-        prompt="MTP width policy (tiered is the recipe default; "
-        "adaptive or fixed-w4 to choose the other policies)",
+        prompt="MTP width policy (blank = the recipe's own policy for this "
+        "topology: fixed-w4 for single-GPU next, tiered otherwise; name "
+        "tiered or adaptive to choose a different one)",
     ),
     KeySpec(
         "MAX_RUNNING_REQUESTS",
@@ -1496,11 +1504,13 @@ def _plan_native(
         _mm_preprocess_cache_line(plan),
     ]
     # The width policy is a setting of the native-MTP profiles only, so the
-    # DFlash2 summaries keep saying what they said before.
+    # DFlash2 summaries keep saying what they said before, and what they say for
+    # a policy nobody chose is the default for the ranks this launch names.
     policy_line = _mtp_policy_line(
         plan.env.get(MTP_POLICY_KEY, ""),
         config.profile,
         plan.origins.get(MTP_POLICY_KEY, ""),
+        _tp_ranks(plan)[1],
     )
     if policy_line:
         plan.summary.append(policy_line)
@@ -1765,6 +1775,29 @@ def _packed_scales_issue(plan: Plan, environ: dict[str, str], tp: int) -> None:
     plan.issues.append(Issue("error", message, key=issue_key, overridable=False))
 
 
+def _tp_ranks(plan: Plan) -> tuple[str, int]:
+    """The TP_SIZE text this launch uses and the ranks it says (0 when invalid).
+
+    The one reading of the setting the topology refusals and the width-policy
+    summary share: a recipe that pins its own TP1 is not moved by a saved
+    TP_SIZE, an unset or blank selector is the recipe's qualified TP1, and a
+    generated startup is judged on the literal it froze (its own guard reads
+    that line, an invalid one included).
+    """
+    pinned = PROFILE_PINNED_KEYS.get(plan.config.profile, {}).get("TP_SIZE", "")
+    wanted = plan.env.get("TP_SIZE", "")
+    if plan.origins.get("TP_SIZE") != "generated launch files":
+        wanted = pinned or wanted or "1"
+    try:
+        return wanted, int(
+            validate_value(
+                specs_for(plan.config.mode)["TP_SIZE"], wanted, "launch settings"
+            )
+        )
+    except (ConfigError, ValueError):
+        return wanted, 0
+
+
 def _topology_issues(plan: Plan, environ: dict[str, str]) -> None:
     """Refuse a topology these settings ask for but cannot house, with no GPU.
 
@@ -1776,21 +1809,8 @@ def _topology_issues(plan: Plan, environ: dict[str, str]) -> None:
     """
     native = plan.config.mode == "native"
     key = "GPU" if native else "NVIDIA_GPU"
-    # A recipe that pins its own TP1 is not moved by a saved TP_SIZE (the pinned
-    # check above says so), and a preprocessor outside the model ranks is one
-    # device more rather than one of the ranks.
-    pinned = PROFILE_PINNED_KEYS.get(plan.config.profile, {}).get("TP_SIZE", "")
-    wanted = plan.env.get("TP_SIZE", "")
-    if plan.origins.get("TP_SIZE") != "generated launch files":
-        # Native recipes and fresh saves supply a default. A generated startup
-        # passes its literal assignment (including an invalid blank) to its guard.
-        wanted = pinned or wanted or "1"
-    try:
-        rank_count = validate_value(
-            specs_for(plan.config.mode)["TP_SIZE"], wanted, "launch settings"
-        )
-        tp = int(rank_count)
-    except (ConfigError, ValueError):
+    wanted, tp = _tp_ranks(plan)
+    if tp == 0:
         plan.issues.append(
             Issue(
                 "error",
@@ -1837,6 +1857,13 @@ _FROZEN_STARTUP_RES = {
     "SGLANG_MM_PREPROCESS_DEVICE": re.compile(
         r"^[ \t]*export[ \t]+SGLANG_MM_PREPROCESS_DEVICE=([^$\n]*)$", re.MULTILINE
     ),
+    # The width policy is a settings-block line like the rank count beside it, so
+    # it is read the same way: the container sees only this file. A folder that
+    # froze a policy keeps it however the settings file was edited afterwards; a
+    # blank line asks the recipe (see the refusal below for a frozen typo).
+    MTP_POLICY_KEY: re.compile(
+        rf"^[ \t]*(?:export[ \t]+)?{MTP_POLICY_KEY}=([^$\n]*)$", re.MULTILINE
+    ),
 }
 _FROZEN_SELECTOR_RE = re.compile(
     r"^[ \t]*-e PENNY_MOE_RUNNER_BACKEND=([^\s]*)$", re.MULTILINE
@@ -1847,16 +1874,20 @@ def _frozen_assignment(text: str, pattern: re.Pattern) -> Optional[str]:
     """One literal assignment this configurator emitted, or nothing at all.
 
     Only the exact shape `container_launch_files` writes is read -- one line,
-    plain or single-quoted, never a shell expansion -- so the shipped example
-    (`GPU="${NVIDIA_GPU:-0}"`), an edit that computes the value, an edit holding
-    a list with a space in it, and a repeated line are all simply not a frozen
-    setting. No shell is parsed and no user code runs.
+    plain, single-quoted or double-quoted, never a shell expansion -- so the
+    shipped example (`GPU="${NVIDIA_GPU:-0}"`), an edit that computes the value,
+    an edit holding a list with a space in it, and a repeated line are all simply
+    not a frozen setting. The pair of quotes around a hand-typed value is quoting
+    for the shell, not a different value, so it comes off (and the pattern's
+    ban on '$' is what keeps that literal from being an expansion waiting to
+    happen: a backtick in it stays the literal character it is here, because no
+    shell is parsed and no user code runs).
     """
     found = pattern.findall(text)
     if len(found) != 1:
         return None
     value = found[0].strip()
-    if value.startswith("'") and value.endswith("'") and len(value) > 1:
+    if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
         value = value[1:-1]
     if "$" in value or " " in value:
         return None
@@ -1938,6 +1969,27 @@ def _adopt_generated_launch_settings(
         plan.origins[name] = (
             selector_origin if name == MOE_RUNNER_KEY else ("generated launch files")
         )
+    policy = frozen.get(MTP_POLICY_KEY, "")
+    if (
+        policy
+        and plan.config.profile in MTP_POLICY_PROFILES
+        and policy not in MTP_POLICY_SPEC
+    ):
+        # The image's shared selector stops the launch on a name it does not carry
+        # and nothing else validates this file, so a frozen typo is refused here
+        # rather than by the first ./run.sh. A blank means "the image answers" and
+        # is not an error; a profile without the knob never reads the line.
+        plan.issues.append(
+            Issue(
+                "error",
+                f"{MTP_POLICY_KEY}={policy!r} in "
+                f"{directory / 'config' / startup_name} is not one of "
+                f"{', '.join(MTP_POLICY_CHOICES)}; name a policy or nothing in that "
+                f"file, or regenerate the folder",
+                key=MTP_POLICY_KEY,
+                overridable=False,
+            )
+        )
 
 
 def profile_unavailable(profile: str, name: str) -> bool:
@@ -1973,7 +2025,23 @@ def _hicache_size_line(chosen: str, profile: str) -> str:
     )
 
 
-def _mtp_policy_line(chosen: str, profile: str, origin: str = "") -> str:
+def mtp_policy_default(profile: str, tp_ranks: int) -> str:
+    """The policy this profile routes at this topology when nothing names one.
+
+    Owned by the recipes (configs/pennyroyal/mtp-policy.sh): the single-GPU
+    FR-Spec Next launch qualifies on fixed-w4, next-plain and every multi-rank
+    launch on tiered, and an image or checkout predating that resolution answers
+    the blank with tiered. This utility resolves no capacities and looks up no
+    installed version, so the preview only hints at which of the two applies.
+    """
+    if profile == "next" and tp_ranks == 1:
+        return MTP_POLICY_DEFAULT_TP1
+    return MTP_POLICY_DEFAULT
+
+
+def _mtp_policy_line(
+    chosen: str, profile: str, origin: str = "", tp_ranks: int = 0
+) -> str:
     """Say which width policy this launch routes, and what it launches at.
 
     Only the two native-MTP profiles have the setting: their recipe reads
@@ -1981,28 +2049,35 @@ def _mtp_policy_line(chosen: str, profile: str, origin: str = "") -> str:
     launch maximum that can carry it (a candidate wider than the launch width is
     refused, not resized, under captured graphs). The DFlash2 recipes route their
     own widths from their own policy file and never read the variable, so the
-    line is empty for them and their summary is unchanged. Nothing chosen is
-    stated as the recipe's own default rather than as a saved or exported value,
-    because the two are different decisions with the same first launch.
+    line is empty for them and their summary is unchanged. A named policy gets the
+    full statement: it is the operator's own decision and the flags are settled.
     """
     if profile not in MTP_POLICY_PROFILES:
         return ""
-    name = chosen or MTP_POLICY_DEFAULT
-    if name not in MTP_POLICY_SPEC:
-        return (
-            f"MTP width policy: {name!r} is not one of {', '.join(MTP_POLICY_CHOICES)}"
+    if not chosen:
+        # Nothing named: the launch's own files answer, and which answer a given
+        # image or checkout holds is not this utility's to resolve, so no capacity
+        # pair, policy file or launch flag is claimed here -- only which way the
+        # hint points. The origin keeps the two no-choice shapes apart: a saved
+        # blank suppresses the shell, absence lets it through.
+        hint = (
+            "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered"
+            if mtp_policy_default(profile, tp_ranks) == MTP_POLICY_DEFAULT_TP1
+            else "tiered"
         )
-    policy_file, steps, draft_tokens = MTP_POLICY_SPEC[name]
-    note = (
-        " (unset: the recipe's qualified default)"
-        if origin in ("", "utility default")
-        else f" (from {origin})"
-    )
+        how = "saved blank" if origin.startswith("saved file (blank") else "unset"
+        return f"MTP width policy: recipe default ({how}: {hint})"
+    if chosen not in MTP_POLICY_SPEC:
+        return (
+            f"MTP width policy: {chosen!r} is not one of "
+            f"{', '.join(MTP_POLICY_CHOICES)}"
+        )
+    policy_file, steps, draft_tokens = MTP_POLICY_SPEC[chosen]
     return (
-        f"MTP width policy: {name} — {MTP_POLICY_NOTE[name]}; "
+        f"MTP width policy: {chosen} — {MTP_POLICY_NOTE[chosen]}; "
         f"{RECIPE_DIR_RELPATH}/{policy_file} as --speculative-adaptive-config, "
         f"launched at --speculative-num-steps {steps} "
-        f"--speculative-num-draft-tokens {draft_tokens}{note}"
+        f"--speculative-num-draft-tokens {draft_tokens} (from {origin})"
     )
 
 
@@ -2571,6 +2646,7 @@ def _plan_container(
         plan.env.get(MTP_POLICY_KEY, ""),
         config.profile,
         plan.origins.get(MTP_POLICY_KEY, ""),
+        _tp_ranks(plan)[1],
     )
     if policy_line:
         plan.summary.append(policy_line)
@@ -2687,8 +2763,10 @@ def _render_startup(template: Path, plan: Plan, disk_tier: str) -> str:
         # separately and the two choices must agree.
         "NIXL": disk_tier,
         # The width policy is stated the same way, in the same block: this file
-        # is what the container launch reads, so the resolved choice belongs in
-        # it. A startup script without the setting (the DFlash2 pair) is skipped
+        # is what the container launch reads, so a resolved choice belongs in
+        # it and a setup that named no policy writes nothing (the shipped line
+        # stays, which is how an older template keeps the answer it shipped with).
+        # A startup script without the setting (the DFlash2 pair) is skipped
         # by the same check that skips a pinned knob.
         MTP_POLICY_KEY: plan.env.get(MTP_POLICY_KEY, ""),
     }
