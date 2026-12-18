@@ -71,8 +71,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use self::tools::{
-    ToolIdentities, declared_tools, decode_custom_tool_input, decode_custom_tool_input_prefix,
-    encode_custom_tool_input, replayed_identities,
+    ToolIdentities, custom_input_is_truncated, declared_tools, decode_custom_tool_input,
+    decode_custom_tool_input_prefix, encode_custom_tool_input, replayed_identities,
 };
 use super::chat::{
     SamplingDefaults, chat_event_stream, chat_sampling, chat_tools, prepare_chat_request,
@@ -1486,14 +1486,16 @@ fn response_events(
         // finalized: `length` is incomplete even when a parsed call made the chat
         // wire say `tool_calls`, a bare abort fails, and a stream that never
         // reached a terminal at all is a failure, never a `completed` partial
-        // answer. A stop at the token cap is still just completed.
+        // answer. A stop at the token cap is still just completed, and a length
+        // stop finalizes what finished and omits only what the cap cut in half.
         let terminal = termination
             .as_mut()
             .and_then(|receiver| receiver.try_recv().ok());
         if state.failed.is_none() {
             let events = match terminal.as_deref() {
                 Some("abort") | None => state.close_broken(),
-                _ => state.close_all(),
+                Some("length") => state.close_all(true),
+                _ => state.close_all(false),
             };
             for event in events {
                 yield event;
@@ -1711,7 +1713,7 @@ impl StreamState {
         if self.failed.is_some() {
             return;
         }
-        self.close_calls(events);
+        self.close_calls(events, false);
         // Closing the calls is what can break the turn, and text that arrives in
         // the same delta after that is not text the client can be shown.
         if self.failed.is_some() {
@@ -1947,8 +1949,16 @@ impl StreamState {
         }
     }
 
-    fn close_calls(&mut self, events: &mut Vec<ResponsesEvent>) {
+    /// Finish the calls the turn was writing. `capped` says the scheduler stopped
+    /// the stream for running out of tokens, which can cut a custom call's shim
+    /// envelope in half: a call that never finished reports no `done` and no item
+    /// to execute, and takes no blame for the cap, while the calls behind it still
+    /// close.
+    fn close_calls(&mut self, events: &mut Vec<ResponsesEvent>, capped: bool) {
         for open in std::mem::take(&mut self.calls) {
+            if capped && open.custom && custom_input_is_truncated(&open.arguments) {
+                continue;
+            }
             let item = tool_call_item(
                 &self.plan.identities,
                 &open.id,
@@ -2002,11 +2012,11 @@ impl StreamState {
         }
     }
 
-    fn close_all(&mut self) -> Vec<ResponsesEvent> {
+    fn close_all(&mut self, capped: bool) -> Vec<ResponsesEvent> {
         let mut events = Vec::new();
         if self.failed.is_none() {
             self.close_text(&mut events);
-            self.close_calls(&mut events);
+            self.close_calls(&mut events, capped);
         }
         events
     }
