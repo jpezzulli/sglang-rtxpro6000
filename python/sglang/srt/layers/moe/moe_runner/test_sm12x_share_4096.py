@@ -27,13 +27,20 @@ captured tuple and its metadata alive (weakref), and the same-stream recapture
 still works at both sizes.  Raw keeps the donor's slot in both directions --
 stable pointers, no re-zeroing, captured references kept across packed round
 trips -- and raw-first leaves three distinct metadata objects for raw, stream
-11 and stream 22, which a cold capture cannot steal.  Route metadata stays
-layer- and stream-private, smaller pooled entries evict with the bucket ladder
-and rebuild without a second backing, the 4096 pooled entries of every admitted
-stream are pinned, over-cap streams keep their own donor scratch, and every
-control -- an unpooled bucket, the uncompressed dispatch, a layer of another
-geometry, a second model (the draft worker), the switch off -- still owns its
-own scratch.
+11 and stream 22, which a cold capture cannot steal.  A packed route the pool
+declines keeps the donor tuple it was built with, under that stream's own
+fallback key: the same pair comes back at the same pointers on every eager call
+and on a warm capture -- with no pooled pair anywhere, and no raw slot adopted
+-- while raw, stream 11 and stream 22 each hold their own metadata and their own
+writable bytes, the donor's slot is given back untouched, and the one four-stream
+cap counts a pooled stream and a retained fallback alike.  Any bucket a capture
+did not record retires that tuple, marker and pin being the donor's rather than
+the pool's.  Route metadata stays layer- and stream-private, smaller pooled
+entries evict with the bucket ladder and rebuild without a second backing, the
+4096 pooled entries of every admitted stream are pinned, over-cap streams get
+the donor's own reuse and warm capture, and every control -- an unpooled bucket,
+the uncompressed dispatch, a layer of another geometry, a second model (the
+draft worker), the switch off -- still owns its own scratch.
 
 Run with ``python test_sm12x_share_4096.py``, or pytest.
 """
@@ -80,6 +87,10 @@ def sf_shape(rows):
 
 def pooled_key(rows, stream=11):
     return (rows, HIDDEN, "penny_packed_pool", stream)
+
+
+def declined_key(rows, stream=11):
+    return (rows, HIDDEN, "penny_packed_declined", stream)
 
 
 def donor_key(rows, m64):
@@ -268,6 +279,11 @@ class FakeRunner:
         self._workspaces: dict = {}
         self._native_workspaces: dict = {}
         self.tag = tag
+        # Tuples this donor has had to make, so a test can say "one pair, reused"
+        # instead of "no fresh pair per call", and the buckets whose pair is out of
+        # the geometry's spec, which the pool must refuse and leave alone.
+        self.allocations = 0
+        self.distorted: tuple = ()
 
     def _packed_fc1_m64(self, x):
         return tuple(x.shape) == (FULL_ROWS, HIDDEN)
@@ -282,7 +298,12 @@ class FakeRunner:
             raise RuntimeError(f"native workspace for {key} must be warmed first")
         rows = key[0]
         q = torch.empty(*q_shape(rows), dtype=torch.uint8)
-        sf = torch.zeros(*sf_shape(rows), dtype=torch.uint8)
+        sf = torch.zeros(
+            sf_shape(rows)[0] + (1 if rows in self.distorted else 0),
+            SF_COLS,
+            dtype=torch.uint8,
+        )
+        self.allocations += 1
         fc1_tile = (64 if m64 else 32, 128, 128)
         scratch = (
             FakeRouteMeta(self.tag, rows),
@@ -643,6 +664,180 @@ def test_stream_isolation_capture_and_cap():
         native = experts[2].runner._native_workspaces
         assert native[pooled_key(3584, 11)] is rebuilt
         assert not [k for k in native if k[-1] is False and k[0] != 64]
+
+
+def test_declined_packed_routes_keep_their_donors_scratch():
+    """A declined packed route keeps its donor tuple: warm, per stream, unpinned.
+
+    Both declines were found after the donor's slot had been popped, so the
+    restore gave the slot back and threw the fresh tuple away: every eager call of
+    the bucket built another pair, at a bucket a capture then refused -- including
+    on a stream that had already warmed one, because capture may not allocate.
+    """
+    with Cuda() as cuda:
+        pool = MOD.Shared4096Intermediate()
+        tile, lopsided, control, ladder = _bound_experts(pool, 4)
+        tile.runner._packed_fc1_m64 = lambda x: False  # M32 where 4096 wants M64
+        lopsided.runner.distorted = (3584,)  # a pair the shape guard will not take
+        native = tile.runner._native_workspaces
+
+        # Decline 1 at the full bucket, with raw owning the colliding slot.
+        raw = _launch(tile, FULL_ROWS, packed=False)
+        assert native[donor_key(FULL_ROWS, False)] is raw
+        wide = _launch(tile, FULL_ROWS)
+        assert wide is not raw and wide[3][0] == 32
+        assert not shares(wide[1], raw[1]) and not shares(wide[2], raw[2])
+        assert native[donor_key(FULL_ROWS, False)] is raw, "the donor's slot given back"
+        assert list(pool._pairs) == [], "a decline allocates no pooled pair"
+        assert tile.runner.allocations == 2
+        for _ in range(3):
+            assert _launch(tile, FULL_ROWS) is wide, "no fresh pair per eager call"
+            assert _launch(tile, FULL_ROWS, packed=False) is raw
+        assert tile.runner.allocations == 2, "one retained pair, not one per call"
+        assert native[declined_key(FULL_ROWS)] is wide
+        assert native[declined_key(FULL_ROWS)][1].data_ptr() == wide[1].data_ptr()
+
+        # A second stream's decline is its own pair and its own route metadata --
+        # never the raw dispatch's and never the first stream's.
+        cuda.stream = 22
+        wide22 = _launch(tile, FULL_ROWS)
+        assert wide22 is not wide and wide22 is not raw
+        assert len({id(t[0]) for t in (raw, wide, wide22)}) == 3
+        assert not shares(wide22[1], wide[1]) and not shares(wide22[2], wide[2])
+        assert not shares(wide22[1], raw[1]) and not shares(wide22[2], raw[2])
+        assert native[declined_key(FULL_ROWS, 22)] is wide22
+        assert native[donor_key(FULL_ROWS, False)] is raw
+        assert list(pool._pairs) == []
+        cuda.stream = 11
+        assert _launch(tile, FULL_ROWS) is wide, "one stream never retires another's"
+
+        # Warm capture, with no pooled pair anywhere: the exact retained tuple at
+        # the exact pointers, allocating nothing, and the raw slot not adopted.
+        cuda.capturing = True
+        assert _launch(tile, FULL_ROWS) is wide
+        assert _launch(tile, FULL_ROWS, packed=False) is raw
+        cuda.stream = 22
+        assert _launch(tile, FULL_ROWS) is wide22
+        cuda.capturing = False
+        assert tile.runner.allocations == 3, "a warm capture allocates nothing"
+
+        # Decline 2, a donor pair out of spec at a smaller bucket, with no raw
+        # owner beforehand: the donor's key is left empty, so a raw launch takes a
+        # pair of its own and the two stay distinct and each warm.
+        cuda.stream = 11
+        own = _launch(lopsided, 3584)
+        assert tuple(own[2].shape) != sf_shape(3584)
+        assert tuple(own[1].shape) == q_shape(3584)
+        small_native = lopsided.runner._native_workspaces
+        assert small_native[declined_key(3584)] is own
+        assert donor_key(3584, False) not in small_native
+        assert list(pool._pairs) == []
+        for _ in range(3):
+            assert _launch(lopsided, 3584) is own
+        assert lopsided.runner.allocations == 1
+        raw_small = _launch(lopsided, 3584, packed=False)
+        assert raw_small is not own and not shares(raw_small[1], own[1])
+        assert small_native[donor_key(3584, False)] is raw_small
+        assert _launch(lopsided, 3584, packed=False) is raw_small
+        assert _launch(lopsided, 3584) is own, "the fallback, never raw's pair"
+        cuda.capturing = True
+        assert _launch(lopsided, 3584) is own
+        assert _launch(lopsided, 3584, packed=False) is raw_small
+        cuda.capturing = False
+        assert lopsided.runner.allocations == 2
+
+        # A cold capture still refuses, even with the pool warmed by another layer
+        # and this layer's raw slot there to be adopted: nothing was ever warmed
+        # for this bucket on this stream, and a refusal allocates and retains
+        # nothing and adopts nothing.
+        cuda.stream = 33
+        pooled = _launch(control, 3072)
+        _assert_pooled_view(pooled, 3072, pool._pairs[33])
+        assert list(pool._pairs) == [33]
+        cuda.capturing = True
+        try:
+            _launch(tile, FULL_ROWS)
+            raise AssertionError("cold packed capture must refuse")
+        except RuntimeError as error:
+            assert "warmed first" in str(error)
+        cuda.capturing = False
+        assert native[donor_key(FULL_ROWS, False)] is raw, "raw was not adopted"
+        assert declined_key(FULL_ROWS, 33) not in native, "the refusal retained nothing"
+        assert tile.runner.allocations == 3
+
+        # One cap over one set of handles: 11 and 22 hold retained fallbacks and
+        # 33 holds a shared pair, so exactly one handle is left and 44 takes it --
+        # two limits, one for the pairs and one for the fallbacks, would have left
+        # room for six streams here.
+        assert set(pool._admitted) == {11, 22, 33}
+        cuda.stream = 44
+        assert _launch(tile, FULL_ROWS) is native[declined_key(FULL_ROWS, 44)]
+        assert set(pool._admitted) == {11, 22, 33, 44}
+        assert tile.runner.allocations == 4
+
+        # A stream past the cap is turned onto the donor's path before the pop and
+        # before the capture refusal, so it gets the donor's own rules: the pair at
+        # the donor's key kept warm for its next call, a capture of it that
+        # allocates nothing, and no entry and no handle of its own.
+        cuda.stream = 55
+        assert _launch(tile, FULL_ROWS) is raw, "the donor's key, not a fresh pair"
+        assert _launch(tile, FULL_ROWS) is raw
+        cuda.capturing = True
+        assert _launch(tile, FULL_ROWS) is raw, "an over-cap warm capture reuses it"
+        cuda.capturing = False
+        assert declined_key(FULL_ROWS, 55) not in native
+        assert tile.runner.allocations == 4, "the over-cap launches allocated nothing"
+        assert set(pool._admitted) == {11, 22, 33, 44}
+
+        # Eviction and pinning: the bucket a capture recorded keeps even a retained
+        # fallback, a bucket nothing captured does not, and a real pooled 4096 entry
+        # of an admitted stream stays pinned where a smaller pooled entry goes with
+        # the ladder.
+        cuda.stream = 11
+        tile.runner.distorted = (3072,)
+        small_decline = _launch(tile, 3072)
+        assert tuple(small_decline[2].shape) != sf_shape(3072)
+        assert native[declined_key(3072)] is small_decline
+        _launch(tile, 64)
+        assert declined_key(3072, 11) not in native, "an uncaptured bucket gives back"
+        assert native[declined_key(FULL_ROWS, 11)] is wide, "a captured bucket keeps it"
+        assert (64, HIDDEN, False) in native
+        ladder_full = _launch(ladder, FULL_ROWS)
+        ladder_small = _launch(ladder, 3072)
+        _assert_pooled_view(ladder_small, 3072, pool._pairs[11])
+        _launch(ladder, 64)
+        assert (
+            ladder.runner._native_workspaces[pooled_key(FULL_ROWS, 11)] is ladder_full
+        ), "the 4096 pooled entry is pinned"
+        assert pooled_key(3072, 11) not in ladder.runner._native_workspaces
+        assert list(pool._pairs) == [33, 11]
+        assert set(pool._admitted) == {11, 22, 33, 44}
+
+        # The same over-cap stream where nothing was ever warmed at the donor's key
+        # -- its own pool, four decline-only streams, and no raw dispatch anywhere:
+        # the donor's own caching still gives it one pair on its first call, the
+        # same pair on its next, and a capture that allocates nothing, and it adds
+        # no handle and no entry of its own.
+        lone_pool = MOD.Shared4096Intermediate()
+        lone = _bound_experts(lone_pool, 1)[0]
+        lone.runner._packed_fc1_m64 = lambda x: False
+        lone_native = lone.runner._native_workspaces
+        for handle in (11, 22, 33, 44):
+            cuda.stream = handle
+            warm = _launch(lone, FULL_ROWS)
+            assert warm is lone_native[declined_key(FULL_ROWS, handle)]
+        assert set(lone_pool._admitted) == {11, 22, 33, 44}
+        assert list(lone_pool._pairs) == [], "not one shared pair was allocated"
+        assert lone.runner.allocations == 4
+        cuda.stream = 55
+        over = _launch(lone, FULL_ROWS)
+        assert lone.runner.allocations == 5, "its own donor pair, once"
+        assert _launch(lone, FULL_ROWS) is over, "reused off the donor's own key"
+        cuda.capturing = True
+        assert _launch(lone, FULL_ROWS) is over, "and captured with no allocation"
+        cuda.capturing = False
+        assert lone.runner.allocations == 5
+        assert declined_key(FULL_ROWS, 55) not in lone_native
 
 
 def test_controls_keep_their_own_scratch():
