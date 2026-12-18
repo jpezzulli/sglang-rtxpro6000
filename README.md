@@ -191,6 +191,13 @@ started from. Feedback, contributions, and real workload reports are welcome.
   <img src="assets/brand/penny-royal/artwork/penny-royal-crystal-transparent.png" alt="Penny Royal crystal artwork" width="240">
 </p>
 
+## Community experiments
+
+[@leehom0123](https://github.com/leehom0123) contributed an
+[experimental NVFP4 KV cache](docs/qsa-nvfp4-kv.md). FP8 remains the default.
+The opt-in is outside our supported configurations and can reduce output quality
+or decode speed.
+
 ## Research
 
 John Pezzulli, [Lossless Compression of NVFP4 Expert Scales for Long-Context MoE Serving](https://arxiv.org/abs/2612.19178), arXiv:2612.19178 [cs.AR], December 2026.

@@ -284,10 +284,15 @@ def _penny_direct_slot_qualified(
       go direct while C1/C2 keep the paged-decode launch they are qualified on;
     * the TP1 Flash-Next geometry the pinned kernel was built for: 24 Q heads = 2
       KV heads x 12, head dim 256, FP8 E4M3 pool, BF16 query. TP2 splits that to
-      1 KV head and 12 Q heads and stays stock;
+      1 KV head and 12 Q heads and stays stock, and a pool that stores no FP8 K/V
+      buffer at all (packed NVFP4) has nothing here to read directly;
     * resolve-consumable per-row metadata: an expanded request id and a visible
       length for every query row, and an index row that fits a slot row.
     """
+    if k_buffer is None or v_buffer is None:
+        # Nothing to read directly: an NVFP4 pool answers with no FP8 K/V buffer,
+        # and this FP8-only selector must decline it rather than inspect it.
+        return False
     batch_size = int(getattr(forward_batch, "batch_size", 0) or 0)
     rows, width = topk_indices.shape
     if batch_size <= 2 or int(rows) != _PENNY_DIRECT_SLOT_ROWS * batch_size:
@@ -299,8 +304,7 @@ def _penny_direct_slot_qualified(
         or not forward_mode.is_target_verify()
         or spec_info is None
         or int(getattr(spec_info, "topk", 1) or 1) != 1
-        or int(getattr(spec_info, "draft_token_num", 0) or 0)
-        != _PENNY_DIRECT_SLOT_ROWS
+        or int(getattr(spec_info, "draft_token_num", 0) or 0) != _PENNY_DIRECT_SLOT_ROWS
     ):
         return False
     req_rows = metadata.row_req_pool_indices
@@ -604,36 +608,57 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "QSA stall diagnostics enabled (30s stall threshold, cross-layer prefill markers)"
             )
 
-    def _nvfp4_view(self, layer):
-        """(k_fp4, v_fp4, k_sf, v_sf, k_global, v_global) when the pool stores NVFP4, else None."""
-        if self._kv_quant_method is False:
+    def _kv_cache_quant_method(self):
+        """The pool's KV quant method (``None`` for a plain FP8 pool), looked up once.
+
+        A backend built without __init__ (a lightweight test fixture) simply has
+        no cached answer yet; the lookup below answers for it once.
+        """
+        qm = getattr(self, "_kv_quant_method", False)
+        if qm is False:
             getter = getattr(self.token_to_kv_pool, "get_kv_cache_quant_method", None)
-            self._kv_quant_method = getter() if getter is not None else None
-        qm = self._kv_quant_method
+            qm = getter() if getter is not None else None
+            self._kv_quant_method = qm
+        return qm
+
+    def _nvfp4_write_scales(self, layer):
+        """(k_scale, v_scale) device slices to write a packed pool with, else None.
+
+        Only the quant method's own scale tensors, never a KV buffer: asking the
+        pool for its raw KV here would take a cache reload that the write itself
+        does not need, and no stall marker is watching before the first
+        ``mark_before_kv_getters``. Device slices, not Python floats: CUDA graphs
+        must read them at replay.
+        """
+        qm = self._kv_cache_quant_method()
         if getattr(qm, "name", None) != "nvfp4":
             return None
-        k, v, k_sf, v_sf = self.token_to_kv_pool.get_raw_kv_buffer(layer.layer_id)
         lid = layer.layer_id
-        # Device slices, not Python floats: CUDA graphs must read them at replay.
-        return (
-            k,
-            v,
-            k_sf,
-            v_sf,
-            qm.k_scales_gpu[lid : lid + 1],
-            qm.v_scales_gpu[lid : lid + 1],
-        )
+        return qm.k_scales_gpu[lid : lid + 1], qm.v_scales_gpu[lid : lid + 1]
+
+    def _nvfp4_view(self, layer):
+        """(k_fp4, v_fp4, k_sf, v_sf, k_global, v_global) when the pool stores NVFP4, else None.
+
+        Reads the packed buffers, so it waits on a cache reload: call it only
+        after ``mark_before_kv_getters`` has put that wait under the stall
+        monitor.
+        """
+        scales = self._nvfp4_write_scales(layer)
+        if scales is None:
+            return None
+        k, v, k_sf, v_sf = self.token_to_kv_pool.get_raw_kv_buffer(layer.layer_id)
+        return (k, v, k_sf, v_sf, scales[0], scales[1])
 
     def _set_kv_buffer(self, layer, loc, k, v):
-        nvfp4 = self._nvfp4_view(layer)
-        if nvfp4 is None:
+        scales = self._nvfp4_write_scales(layer)
+        if scales is None:
             self.token_to_kv_pool.set_kv_buffer(layer, loc, k, v)
             return
         # HybridLinearKVPool.set_kv_buffer defaults k_scale/v_scale to the float 1.0,
         # which makes the NVFP4 quantizer build a CUDA tensor from a Python float --
         # a CPU->GPU copy that CUDA graph capture rejects. Pass the device scales.
         self.token_to_kv_pool.set_kv_buffer(
-            layer, loc, k, v, k_scale=nvfp4[4], v_scale=nvfp4[5]
+            layer, loc, k, v, k_scale=scales[0], v_scale=scales[1]
         )
 
     @staticmethod
@@ -2048,7 +2073,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             return self._pad_extend_output(output, num_output_rows)
         if not q.is_cuda:
-            if self._nvfp4_view(layer) is not None:
+            if self._nvfp4_write_scales(layer) is not None:
                 raise NotImplementedError("QSA NVFP4 KV has no CPU path")
             metadata = self._resolve_metadata(forward_batch)
             slots = self._logical_to_physical(topk_indices, metadata)
@@ -2072,27 +2097,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
             (1, 0),
         ).contiguous()
-        if (
-            getattr(self, "_native_fp4", "") in ("prefill", "all")
-            and save_kv_cache
-            and any(prefix_lens)
-            and sum(extend_lens) == num_valid_rows
-            and len(extend_lens) == len(forward_batch.req_pool_indices)
-        ):
-            from sglang.srt.layers.attention.qsa.native_fp4 import native_attention
-
-            output = native_attention(
-                q,
-                self._nvfp4_view(layer),
-                topk_indices,
-                self.req_to_token_pool.req_to_token,
-                forward_batch.req_pool_indices,
-                forward_batch.seq_lens,
-                layer.scaling,
-                cu_seqlens_q,
-            )
-            if output is not None:
-                return self._pad_extend_output(output, num_output_rows)
         if not any(prefix_lens):
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
@@ -2105,14 +2109,74 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             return self._pad_extend_output(output, num_output_rows)
 
+        # Everything below can read cache rows, so the reload wait is registered
+        # once here, before the packed view and before any FP8 getter.
         pool = self.token_to_kv_pool
         diagnostics = getattr(self, "qsa_stall_diagnostics", None)
         if diagnostics is not None:
             diagnostics.mark_before_kv_getters(layer.layer_id, pool)
         nvfp4 = self._nvfp4_view(layer)
+        if (
+            nvfp4 is not None
+            and getattr(self, "_native_fp4", "") in ("prefill", "all")
+            and save_kv_cache
+            and sum(extend_lens) == num_valid_rows
+            and len(extend_lens) == len(forward_batch.req_pool_indices)
+        ):
+            from sglang.srt.layers.attention.qsa.native_fp4 import native_attention
+
+            if diagnostics is not None:
+                diagnostics.set_phase(layer.layer_id, "before_sparse_attention")
+            output = native_attention(
+                q,
+                nvfp4,
+                topk_indices,
+                self.req_to_token_pool.req_to_token,
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                layer.scaling,
+                cu_seqlens_q,
+            )
+            if output is not None:
+                if diagnostics is not None:
+                    diagnostics.set_phase(layer.layer_id, "sparse_attention_enqueued")
+                return self._pad_extend_output(output, num_output_rows)
         if nvfp4 is None:
+            # A packed FP4 pool has no FP8 K/V buffer to read in place from, so
+            # the direct-read selector is decided before the buffers are opened.
             k_buffer = pool.get_key_buffer(layer.layer_id)
             v_buffer = pool.get_value_buffer(layer.layer_id)
+            # After the cache write, every selected token (including this chunk)
+            # can be read in place. Keep the packed path for other layouts.
+            if (
+                save_kv_cache
+                and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
+                and topk_indices.ndim == 2
+                and num_valid_rows > 0
+                and sum(extend_lens) == num_valid_rows
+                and len(extend_lens) == len(forward_batch.req_pool_indices)
+                and self.req_to_token_pool.req_to_token.stride(1) == 1
+                # Resolving a full top-k matrix costs more than packing short contexts.
+                and sum(sequence_lens) * k_buffer.shape[1] * k_buffer.shape[2]
+                > topk_indices.numel() * 4
+            ):
+                if diagnostics is not None:
+                    diagnostics.set_phase(layer.layer_id, "before_sparse_attention")
+                output = sparse_gqa_paged_prefill_triton(
+                    q.contiguous(),
+                    k_buffer,
+                    v_buffer,
+                    self.req_to_token_pool.req_to_token,
+                    forward_batch.req_pool_indices.contiguous(),
+                    topk_indices,
+                    cu_seqlens_q,
+                    forward_batch.seq_lens.contiguous(),
+                    layer.scaling,
+                    max_q=max(extend_lens),
+                )
+                if diagnostics is not None:
+                    diagnostics.set_phase(layer.layer_id, "sparse_attention_enqueued")
+                return self._pad_extend_output(output, num_output_rows)
         if diagnostics is not None:
             diagnostics.set_phase(layer.layer_id, "before_req_indices_to_list")
         req_to_token = self.req_to_token_pool.req_to_token
@@ -2138,6 +2202,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             sequence_lens, dtype=torch.int32, device=q.device
         )
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
+        # The gather is part of the attention wait, not of the index conversion:
+        # a stalled reload here has to read as the attention phase, the way it did
+        # before the packed paths existed.
+        if diagnostics is not None:
+            diagnostics.set_phase(layer.layer_id, "before_sparse_attention")
         if nvfp4 is None:
             packed_k = k_buffer.index_select(0, gather_index)
             packed_v = v_buffer.index_select(0, gather_index)
@@ -2151,8 +2220,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             packed_v = nvfp4_gather_dequant(
                 v_fp4, v_sf, v_g, gather_index, self._nvfp4_scratch_dtype
             )
-        if diagnostics is not None:
-            diagnostics.set_phase(layer.layer_id, "before_sparse_attention")
         output = sparse_gqa_fwd_interface_triton_ck(
             q.contiguous(),
             packed_k,
