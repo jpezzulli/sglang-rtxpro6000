@@ -635,8 +635,9 @@ class RecipeHiCacheSizeTests(unittest.TestCase):
         "TOKEN_MAP": "/maps/token map [FR Spec].pt",
         "ADAPTIVE_CONFIG": "/configs/adaptive policy [approved].json",
         # The launch width comes from configs/pennyroyal/mtp-policy.sh, which the
-        # extracted block cannot source; these are the qualified tiered default
-        # the selector resolves to, and the width-only policies are covered in
+        # extracted block cannot source; the fixture supplies one wider policy's
+        # values so the block expands, and which policy a no-choice launch picks
+        # (and the widths each one carries) is covered in
         # MTPPolicySelectionTests below.
         "PENNY_MTP_SPEC_STEPS": "7",
         "PENNY_MTP_DRAFT_TOKENS": "8",
@@ -1595,14 +1596,38 @@ class MTPPolicySelectionTests(FixtureMixin):
                 self.assertIn(f"PENNY_MTP_POLICY={name}", pc.launch_display(plan))
 
     def test_choosing_nothing_leaves_the_recipe_default_alone(self):
-        # Nothing saved and nothing exported: the qualified default is reported
-        # as the recipe's own, not as a choice the operator made.
-        plan = self.native_plan(self.native_env())
-        self.assertEqual(plan.env["PENNY_MTP_POLICY"], "tiered")
-        self.assertEqual(plan.origins["PENNY_MTP_POLICY"], "utility default")
-        line = [line for line in plan.summary if "MTP width policy" in line][0]
-        self.assertIn("MTP width policy: tiered", line)
-        self.assertIn("the recipe's qualified default", line)
+        # Nothing saved and nothing exported: no policy is invented for the launch
+        # (the recipe answers, so an older image keeps the policy it was qualified
+        # with), and the summary reports that answer for the ranks named. The
+        # qualified single-GPU FR-Spec launch -- TP_SIZE omitted, blank or 1 --
+        # routes fixed-w4 with its 7/36 capacity pair; TP2 up and next-plain stay
+        # tiered with 4/24, so no new default reaches a topology that did not
+        # qualify on it.
+        for values, profile, expected in (
+            ({}, "next", "fixed-w4"),
+            ({"TP_SIZE": ""}, "next", "fixed-w4"),
+            ({"TP_SIZE": "1"}, "next", "fixed-w4"),
+            ({"TP_SIZE": "2", "GPU": "0,1"}, "next", "tiered"),
+            ({}, "next-plain", "tiered"),
+            ({"TP_SIZE": "1"}, "next-plain", "tiered"),
+            ({"TP_SIZE": "2", "GPU": "0,1"}, "next-plain", "tiered"),
+        ):
+            with self.subTest(profile=profile, **values):
+                plan = self.native_plan(
+                    {**self.native_env(), **values}, profile=profile
+                )
+                self.assertEqual(plan.errors, [])
+                self.assertNotIn("PENNY_MTP_POLICY", plan.env)
+                self.assertEqual(plan.origins["PENNY_MTP_POLICY"], "not set")
+                self.assertNotIn("MAX_RUNNING_REQUESTS", plan.env)
+                self.assertNotIn("MAX_MAMBA_CACHE_SIZE", plan.env)
+                line = [line for line in plan.summary if "MTP width policy" in line][0]
+                self.assertIn("MTP width policy: recipe default", line)
+                self.assertIn(expected, line)
+                # An implicit answer is not this utility's to resolve, so the line
+                # carries no capacity pair, no policy file and no launch flag.
+                self.assertNotIn("--speculative", line)
+                self.assertNotIn("requests", line)
 
     def test_the_saved_policy_wins_over_the_environment_like_any_setting(self):
         # This key has no precedence of its own. A saved adaptive setup is not
@@ -1625,14 +1650,25 @@ class MTPPolicySelectionTests(FixtureMixin):
         line = [line for line in plan.summary if "MTP width policy" in line][0]
         self.assertIn("MTP width policy: fixed-w4", line)
         self.assertIn("(from inherited environment)", line)
-        # A saved blank is a decision, not an absence: it resets to the
-        # documented default instead of letting the shell through.
-        plan = self.native_plan(
-            {**self.native_env(), "PENNY_MTP_POLICY": ""},
-            environ={"PENNY_MTP_POLICY": "fixed-w4"},
-        )
-        self.assertEqual(plan.env["PENNY_MTP_POLICY"], "tiered")
-        self.assertIn("saved blank", plan.origins["PENNY_MTP_POLICY"])
+        # A saved blank is a decision, not an absence: it suppresses the shell
+        # value and asks the recipe, so the topology default launches. The
+        # inherited answer is adaptive, which is the default at neither topology,
+        # so a shell value leaking through could not be mistaken for this.
+        for values, expected in (
+            ({}, "fixed-w4"),
+            ({"TP_SIZE": "2", "GPU": "0,1"}, "tiered"),
+        ):
+            with self.subTest(values=values):
+                plan = self.native_plan(
+                    {**self.native_env(), "PENNY_MTP_POLICY": "", **values},
+                    environ={"PENNY_MTP_POLICY": "adaptive"},
+                )
+                self.assertEqual(plan.env["PENNY_MTP_POLICY"], "")
+                self.assertIn("blank", plan.origins["PENNY_MTP_POLICY"])
+                line = [line for line in plan.summary if "MTP width policy" in line][0]
+                self.assertIn("MTP width policy: recipe default", line)
+                self.assertIn(expected, line)
+                self.assertIn("saved blank", line)
         # Nothing here moved another key's precedence.
         plan = self.native_plan(
             {**self.native_env(), "MAX_RUNNING_REQUESTS": "4"},
@@ -2283,6 +2319,91 @@ class ContainerPlanTests(FixtureMixin):
         self.assertEqual(reloaded.origins["TP_SIZE"], "generated launch files")
         self.assertIn("but NVIDIA_GPU=0 names 1", self.messages(reloaded, "error"))
 
+    def test_a_frozen_policy_is_the_policy_this_folder_launches(self):
+        # The generated folder decides its own width policy the same way it decides
+        # its ranks: the settings file cannot be asked what a mounted startup
+        # script froze. A folder written with no choice kept the shipped line, so
+        # it stays on the policy that line names (whatever the current recipe's
+        # own answer would be), and one written with a choice keeps that choice.
+        values = {**self.base_values(), "PENNY_MTP_POLICY": "adaptive"}
+        self.regenerate(values)
+        reloaded = self.container_plan({**self.base_values(), "PENNY_MTP_POLICY": ""})
+        self.assertEqual(reloaded.env["PENNY_MTP_POLICY"], "adaptive")
+        self.assertEqual(reloaded.origins["PENNY_MTP_POLICY"], "generated launch files")
+        self.assertIn("(from generated launch files)", "\n".join(reloaded.summary))
+        # Blank that line, the shape the current recipe ships: the folder asks the
+        # recipe at its own single rank, and neither the settings file's blank nor
+        # a shell export talks it out of the policy the launch routes.
+        startup = Path(values["LAUNCH_DIR"]) / "config" / pc.STARTUP_BY_PROFILE["next"]
+        startup.write_text(
+            startup.read_text().replace(
+                "PENNY_MTP_POLICY=adaptive\n", "PENNY_MTP_POLICY=\n", 1
+            )
+        )
+        reloaded = self.container_plan(
+            {**self.base_values(), "PENNY_MTP_POLICY": ""},
+            environ={"PENNY_MTP_POLICY": "tiered"},
+        )
+        self.assertEqual(reloaded.env["PENNY_MTP_POLICY"], "")
+        self.assertEqual(reloaded.origins["PENNY_MTP_POLICY"], "generated launch files")
+        line = [line for line in reloaded.summary if "MTP width policy" in line][0]
+        self.assertIn("MTP width policy: recipe default", line)
+        self.assertIn("(unset: 3.3 single-GPU FR-Spec uses fixed-w4", line)
+        # The same literal typed with double quotes for the shell is that policy,
+        # not a value wrapped in punctuation: the quotes are quoting, the name is
+        # the name, and nothing was expanded or evaluated to find out.
+        startup.write_text(
+            startup.read_text().replace(
+                "PENNY_MTP_POLICY=\n", 'PENNY_MTP_POLICY="fixed-w4"\n', 1
+            )
+        )
+        reloaded = self.container_plan({**self.base_values(), "PENNY_MTP_POLICY": ""})
+        self.assertEqual(reloaded.env["PENNY_MTP_POLICY"], "fixed-w4")
+        self.assertIn("(from generated launch files)", "\n".join(reloaded.summary))
+        # A folder that froze TP_SIZE=2 is a two-rank launch and is judged as one,
+        # so the single-GPU answer never reaches it: the settings name no ranks and
+        # no policy, and a folder generated that way -- whatever its own line
+        # froze, the shipped policy today or a blank one tomorrow -- is a tiered
+        # launch at two ranks.
+        values = {
+            **self.base_values(),
+            "LAUNCH_DIR": str(self.base / "tp2 out"),
+            "TP_SIZE": "2",
+            "NVIDIA_GPU": "0,1",
+        }
+        self.regenerate(values)
+        reloaded = self.container_plan(
+            {**self.base_values(), "LAUNCH_DIR": str(self.base / "tp2 out")}
+        )
+        self.assertEqual(reloaded.origins["TP_SIZE"], "generated launch files")
+        line = [line for line in reloaded.summary if "MTP width policy" in line][0]
+        self.assertIn("tiered", line)
+        self.assertNotIn("fixed-w4", line)
+        # And a folder that froze a name the selector does not carry is refused
+        # now, not at the first ./run.sh: that line is the launch, nothing else
+        # validates it, and 'typo' has no fallback to land on.
+        tp2_startup = (
+            Path(values["LAUNCH_DIR"]) / "config" / pc.STARTUP_BY_PROFILE["next"]
+        )
+        tp2_startup.write_text(
+            tp2_startup.read_text().replace(
+                "PENNY_MTP_POLICY=\n", "PENNY_MTP_POLICY=typo\n", 1
+            )
+        )
+        reloaded = self.container_plan(
+            {**self.base_values(), "LAUNCH_DIR": str(self.base / "tp2 out")}
+        )
+        self.assertIn(
+            "is not one of tiered, adaptive, fixed-w4", self.messages(reloaded, "error")
+        )
+        self.assertTrue(
+            any(
+                issue.key == "PENNY_MTP_POLICY" and not issue.overridable
+                for issue in reloaded.errors
+            ),
+            reloaded.errors,
+        )
+
     def test_a_frozen_tp1_folder_stays_a_tp1_folder(self):
         # The same read in the other direction: a folder written at TP1 on one
         # card is a complete TP1 launch however the settings were edited
@@ -2390,8 +2511,9 @@ class ContainerPlanTests(FixtureMixin):
 
     def test_container_blank_override_keeps_the_scripts_qualified_value(self):
         # A saved blank is 'the recipe decides': the generated startup script
-        # keeps its shipped qualified value rather than an empty string, and a
-        # conflicting export never reaches it either.
+        # keeps the shipped line as it ships it -- blank, which the image answers
+        # for the topology -- rather than writing anything over it, and a
+        # conflicting export never reaches that file either.
         plan = self.container_plan(
             {**self.base_values(), "MAX_RUNNING_REQUESTS": ""},
             environ={"MAX_RUNNING_REQUESTS": "8"},
@@ -2400,8 +2522,19 @@ class ContainerPlanTests(FixtureMixin):
         startup = self.generated(plan)[
             self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
         ]
-        self.assertIn("\nMAX_RUNNING_REQUESTS=4\n", startup)
+        self.assertIn("\nMAX_RUNNING_REQUESTS=\n", startup)
         self.assertNotIn("MAX_RUNNING_REQUESTS=8", startup)
+        # The shipped file still states its own pair for the plain Next startup,
+        # and a blank setting there is left alone in the same way.
+        plain = self.generated(
+            self.container_plan(
+                {**self.base_values(), "MAX_RUNNING_REQUESTS": ""},
+                profile="next-plain",
+                environ={"MAX_RUNNING_REQUESTS": "8"},
+            )
+        )[self.base / "launch out" / "config" / "start-flash-next.sh"]
+        self.assertIn("\nMAX_RUNNING_REQUESTS=4\n", plain)
+        self.assertNotIn("MAX_RUNNING_REQUESTS=8", plain)
 
     def test_saved_values_win_and_ambient_values_pass_through(self):
         plan = self.container_plan(
@@ -3451,9 +3584,11 @@ class ContainerLaunchGenerationTests(FixtureMixin):
 
     def test_a_generated_file_states_the_policy_it_was_given(self):
         # One settings line, resolved the ordinary way: the saved choice wins over
-        # an inherited one, a save that inherited a value records it (that is what
-        # makes a saved folder reproduce the launch it was saved from), and a save
-        # with no choice at all records the qualified default rather than nothing.
+        # an inherited one, and a save that inherited a value records it (that is
+        # what makes a saved folder reproduce the launch it was saved from). What
+        # was not chosen is not invented: a save with no policy at all writes no
+        # line, so the folder keeps the policy the shipped script itself carries
+        # and an older image answers for the launch it was qualified with.
         cases = (
             ("adaptive", {"PENNY_MTP_POLICY": "fixed-w4"}, "adaptive", "saved file"),
             (
@@ -3462,7 +3597,6 @@ class ContainerLaunchGenerationTests(FixtureMixin):
                 "adaptive",
                 "inherited environment",
             ),
-            (None, {}, "tiered", "utility default"),
         )
         for saved, environ, expected, origin in cases:
             with self.subTest(saved=saved, environ=environ):
@@ -3474,14 +3608,7 @@ class ContainerLaunchGenerationTests(FixtureMixin):
                 self.assertEqual(plan.origins["PENNY_MTP_POLICY"], origin)
                 summary = "\n".join(plan.summary)
                 self.assertIn(f"MTP width policy: {expected}", summary)
-                self.assertIn(
-                    (
-                        "(unset: the recipe's qualified default)"
-                        if origin == "utility default"
-                        else f"(from {origin})"
-                    ),
-                    summary,
-                )
+                self.assertIn(f"(from {origin})", summary)
                 startup = self.generated(plan)[
                     self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
                 ]
@@ -3495,6 +3622,80 @@ class ContainerLaunchGenerationTests(FixtureMixin):
             )
         )[self.base / "launch out" / "config" / "start-flash-next-dflash2.sh"]
         self.assertNotIn("PENNY_MTP_POLICY", startup)
+
+    def test_a_container_save_with_no_choice_freezes_no_policy(self):
+        # Nothing saved and nothing exported: the settings carry no policy, the
+        # generated startup keeps the line it shipped with (untouched, so an older
+        # template is not rewritten to a value nobody typed) and the summary says
+        # what the recipe answers at the ranks this launch names. The blank that
+        # suppresses an inherited value is the same no-choice launch, and TP2 is
+        # judged on the ranks the folder froze, not on what a later shell exports.
+        # The preview says only 'recipe default' and which way it points: an image
+        # predating the topology resolution (v3.2.2 and older) answers the same
+        # blank with the tiered and its own capacity pair, so no capacity numbers,
+        # policy file or launch flags are claimed here.
+        def shipped_text(profile: str) -> str:
+            return (
+                ROOT / pc.LAUNCH_RELPATH / "config" / pc.STARTUP_BY_PROFILE[profile]
+            ).read_text()
+
+        def shipped_line(text: str, lhs: str) -> str:
+            return next(
+                line for line in text.splitlines() if line.startswith(f"{lhs}=")
+            )
+
+        for values, environ, profile, expected, note in (
+            (
+                {},
+                {},
+                "next",
+                "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
+                "(unset:",
+            ),
+            (
+                {"PENNY_MTP_POLICY": ""},
+                {"PENNY_MTP_POLICY": "adaptive"},
+                "next",
+                "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
+                "(saved blank:",
+            ),
+            ({"TP_SIZE": "2", "NVIDIA_GPU": "0,1"}, {}, "next", "tiered", "(unset:"),
+            ({}, {}, "next-plain", "tiered", "(unset:"),
+        ):
+            with self.subTest(profile=profile, **values, environ=environ):
+                plan = self.container_plan(
+                    {**self.base_values(), **values}, profile=profile, environ=environ
+                )
+                self.assertEqual(plan.errors, [])
+                self.assertEqual(plan.env.get("PENNY_MTP_POLICY", ""), "")
+                startup = self.generated(plan)[
+                    self.base / "launch out" / "config" / pc.STARTUP_BY_PROFILE[profile]
+                ]
+                # Neither the policy nor the two capacities it travels with are
+                # written down: what the shipped file says is what launches.
+                text = shipped_text(profile)
+                for lhs in (
+                    "PENNY_MTP_POLICY",
+                    "MAX_RUNNING_REQUESTS",
+                    "MAX_MAMBA_CACHE_SIZE",
+                ):
+                    try:
+                        expected_line = shipped_line(text, lhs)
+                    except StopIteration:
+                        self.fail(f"shipped {profile} startup carries no {lhs} line")
+                    self.assertIn(f"{expected_line}\n", startup)
+                summary = "\n".join(plan.summary)
+                line = [line for line in plan.summary if "MTP width policy" in line][0]
+                self.assertIn(
+                    f"MTP width policy: recipe default {note} {expected})", line
+                )
+                # An implicit answer claims no capacity pair, no policy file and
+                # no launch flag: the reviewer's v3.2.2 case reads this line as
+                # 'the recipe decides', never as fixed-w4 at 7/36.
+                self.assertNotIn("--speculative", line)
+                self.assertNotIn("requests", line)
+                self.assertNotIn("slots", line)
+                self.assertNotIn("adaptive-next", line)
 
     def test_a_saved_image_pin_survives_regeneration(self):
         # An operator who pinned a release keeps it: re-saving preserves the

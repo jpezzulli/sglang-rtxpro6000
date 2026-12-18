@@ -301,16 +301,18 @@ _EXPLANATIONS = {
     "SGLANG_FORWARD_UNKNOWN_TOOLS": "pass tool names this build does not know "
     "through to the model",
     pc.MTP_POLICY_KEY: "how wide the native-MTP draft blocks are at each "
-    "concurrency. tiered is what the recipes are "
-    "qualified with (block 8 at one running request, "
-    "block 4 at two or more); adaptive restores the "
-    "v3.0.2 policy, which may move between the two at "
-    "one request; fixed-w4 keeps block 4 everywhere. "
-    "The choice also sets the launch width and its "
-    "graphs. Saved values win over the environment like "
-    "any other setting, so a shell value decides only "
-    "while nothing is saved here; the DFlash2 profiles "
-    "route their own widths and do not have the knob",
+    "concurrency: tiered (block 8 at one request, 4 "
+    "at two or more), adaptive (the v3.0.2 policy, "
+    "which may move between the two at one request) "
+    "or fixed-w4 (block 4 everywhere), each with the "
+    "launch width that carries it. Enter saves "
+    "nothing and leaves the choice to the recipe, "
+    "which today means fixed-w4 on the single-GPU "
+    "FR-Spec launch and tiered elsewhere; an image "
+    "predating that keeps its tiered. A saved value "
+    "outranks the shell like any other setting, and "
+    "the DFlash2 profiles route their own widths and "
+    "do not have the knob",
     "MAX_RUNNING_REQUESTS": "how many requests are admitted at once; leaving "
     "it blank uses the recipe default",
     "MAX_MAMBA_CACHE_SIZE": "how many recurrent-state slots are kept; blank "
@@ -480,6 +482,7 @@ def _ask_fixed(prompt: Prompt, spec: pc.KeySpec, default: str) -> str:
         )
     else:
         rows = [(c, c) for c in spec.choices]
+    unsettable = spec.kind == "choice" and not spec.default
     while True:
         answer = prompt.choose(
             spec.prompt or spec.name, rows, default=default, accept=accept
@@ -487,6 +490,14 @@ def _ask_fixed(prompt: Prompt, spec: pc.KeySpec, default: str) -> str:
         if answer == _MANUAL:
             return _ask_cuda_id(prompt, spec, default)
         if not answer and default == "":
+            if unsettable:
+                # A closed set with no default of this utility's own: Enter is the
+                # no-choice answer, and saves nothing (a blank already in the file
+                # stays a blank, which suppresses the shell; an unmentioned key
+                # stays unmentioned, which does not). Freezing one of the listed
+                # values here would be the configurator making this operator's
+                # choice for them.
+                return ""
             # Nothing valid can be kept by Enter (the saved value was junk);
             # an explicit pick is required before anything is saved.
             prompt.say("  Pick one of the listed numbers for this setting.")
