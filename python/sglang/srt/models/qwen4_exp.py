@@ -66,7 +66,7 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5LinearDecoderLayer,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import is_cuda, logger
 
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
@@ -2493,12 +2493,45 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         # mm routine passes input_ids=None; PLE needs the real ids.
         if input_ids is None:
             input_ids = forward_batch.input_ids
-        model_output = super().forward(
-            input_ids=input_ids,
-            positions=positions,
-            forward_batch=forward_batch,
-            inputs_embeds=input_embeds,
-        )
+        # Private M16 trial: scope the six dispatches the tested combined
+        # gate/up+down kernel was qualified for -- this forward, at the logical row
+        # count the real batch carries, in target verification -- so the packed SM12x
+        # MoE may take that kernel and nothing else does.  The mode is read the way
+        # PLE reads it, because a DP rank whose rows were fabricated as an idle-batch
+        # TARGET_VERIFY is not real verification.  The count is the logical one, read
+        # here before ``token_slices`` and the donor's bucket padding, so a 3-row
+        # verify padded to 4 or a 22-row one padded to 32 is not a qualified count,
+        # and it must come from the matching request count (C1 is one request up to
+        # C6's six, four draft rows each; the division by four is what stops a
+        # wider-width C1 from masquerading as C2), so no other width passes on total
+        # rows alone.  The flag carries that count (False otherwise) and the
+        # launch-side wrapper matches it against the padded launch shape.  Off, or
+        # for any other forward, the flag is False and the flow is the one this call
+        # had before.
+        m16_both = False
+        if (
+            envs.SGLANG_PENNY_M16_BOTH.get()
+            and input_ids is not None
+            and _get_ple_forward_mode(forward_batch).is_target_verify()
+        ):
+            # The runner module owns the qualified pairs; reached only here, with
+            # the switch on, so an off launch never touches it.
+            from sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4 import (
+                M16_BOTH_LAUNCH_BY_LOGICAL,
+            )
+
+            if (
+                input_ids.shape[0] in M16_BOTH_LAUNCH_BY_LOGICAL
+                and forward_batch.batch_size == input_ids.shape[0] // 4
+            ):
+                m16_both = input_ids.shape[0]
+        with get_forward().scoped(penny_m16_both=m16_both):
+            model_output = super().forward(
+                input_ids=input_ids,
+                positions=positions,
+                forward_batch=forward_batch,
+                inputs_embeds=input_embeds,
+            )
         if getattr(self, "_dflash_completed_layer_ids", ()):
             # DFlash2 capture: this tuple is (hidden, aux features), which the
             # multimodal routine's caller unpacks for the logits processor.

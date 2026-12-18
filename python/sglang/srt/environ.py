@@ -1017,6 +1017,20 @@ class Envs:
     SGLANG_TRTLLM_MOE_PDL_MAX_TOKENS = EnvInt(8192)
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(True)
+    # Private dispatch: drive the fixed-W4 target verifications of the Flash-Next
+    # packed NVFP4 TP1 layer -- C1 through C8 (4, 8, 12, 16, 20, 24, 28, 32 logical
+    # rows, each launched at the bucket the pinned FlashInfer rounds it up to: 4, 8,
+    # 16, 16, 32, 32, 32, 32) -- with the tested kernel module
+    # ``pennyroyal_m16_both`` (the verified fused M8 FC1 gate/up copy at the four
+    # qualified launch buckets 4/8/16/32 under the fully packed, verified mask 28,
+    # the combined M16 copy -- 16-row gate/up *and* 16-row down tiles, four-byte
+    # scale decoding -- at every other shape) instead of the pinned FlashInfer
+    # monolithic launch. Both kernel copies ship as packaged siblings of that
+    # reader, so nothing here needs a PYTHONPATH entry. Unset/off keeps that launch
+    # and its imports exactly as they are; on, a qualified layer whose module is
+    # missing fails at its build rather than serving the stock kernel quietly. See
+    # ``sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4``.
+    SGLANG_PENNY_M16_BOTH = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
     # fine-grained opt switch reads False, keeping non-experimental paths byte-identical.
     SGLANG_EXPERIMENTAL_LORA_OPTI = EnvBool(False)
