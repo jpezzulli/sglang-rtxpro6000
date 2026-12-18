@@ -1395,6 +1395,102 @@ def get_mha_host_pool_cls(device_pool: MHATokenToKVPool) -> type:
     Returns ``AsymmetricMHATokenToKVPoolHost`` when ``head_dim != v_head_dim``
     (e.g. MiMo-V2), else the default ``MHATokenToKVPoolHost``.
     """
+    if getattr(getattr(device_pool, "quant_method", None), "qsa_packed_kv", False):
+        return NVFP4MHAHost
     if device_pool.head_dim != device_pool.v_head_dim:
         return AsymmetricMHATokenToKVPoolHost
     return MHATokenToKVPoolHost
+
+
+class NVFP4MHAHost(MHATokenToKVPoolHost):
+    """One page allocator for packed data and block scales, including MTP."""
+
+    def get_size_per_token(self):
+        super().get_size_per_token()
+        if (
+            self.layout != "page_first"
+            or self.dtype != torch.uint8
+            or self.head_dim % 16
+        ):
+            raise ValueError("NVFP4 HiCache requires page_first packed byte storage")
+        self.head_dim = self.head_dim // 2 + self.head_dim // 16
+        return 2 * self.layer_num * self.head_num * self.head_dim
+
+    def _init_write_back_staging_buffers(self):
+        pools = (self.device_pool, *self.mtp_draft_device_pools)
+        self.planes = []
+        flat = self.kv_buffer.view(-1)
+        offset = 0
+        for names, width in [
+            (("k_buffer", "v_buffer"), self.device_pool.head_dim // 2),
+            (("k_scale_buffer", "v_scale_buffer"), self.device_pool.head_dim // 16),
+        ]:
+            row = self.head_num * width
+            count = self.size * self.layer_num * row
+            host = flat[offset : offset + 2 * count].view(
+                2, self.size, self.layer_num, self.head_num, width
+            )
+            offset += 2 * count
+            ptrs = []
+            for name in names:
+                ts = [t for p in pools for t in getattr(p, name)]
+                if len(ts) != self.layer_num or any(
+                    t.shape[1:] != (self.head_num, width)
+                    or not t.is_contiguous()
+                    or t.element_size() != 1
+                    for t in ts
+                ):
+                    raise ValueError("Incompatible NVFP4 target/MTP cache layout")
+                ptrs.append(
+                    torch.tensor(
+                        [t.data_ptr() for t in ts],
+                        dtype=torch.uint64,
+                        device=self.device_pool.device,
+                    )
+                )
+            self.planes.append((names, row, host, ptrs))
+        assert offset == flat.numel()
+
+    def backup_from_device_all_layer(
+        self, device_pool, host_indices, device_indices, io_backend
+    ):
+        if io_backend != "kernel" or device_pool is not self.device_pool:
+            raise ValueError("NVFP4 HiCache requires kernel I/O from the target pool")
+        for _, row, host, ptrs in self.planes:
+            transfer_kv_all_layer_lf_pf(
+                src_k_layers=ptrs[0],
+                src_v_layers=ptrs[1],
+                dst_k=host[0],
+                dst_v=host[1],
+                src_indices=device_indices,
+                dst_indices=host_indices,
+                item_size=row,
+                dst_layout_dim=row * self.layer_num,
+                num_layers=self.layer_num,
+            )
+
+    def load_to_device_per_layer(
+        self,
+        device_pool,
+        host_indices,
+        device_indices,
+        layer_id,
+        io_backend,
+        *,
+        is_draft=False,
+    ):
+        if io_backend != "kernel" or not 0 <= layer_id < self.layer_num:
+            raise ValueError("Invalid NVFP4 HiCache transfer")
+        local = 0 if is_draft else layer_id
+        for names, row, host, _ in self.planes:
+            transfer_kv_per_layer_pf_lf(
+                src_k=host[0],
+                src_v=host[1],
+                dst_k=getattr(device_pool, names[0])[local],
+                dst_v=getattr(device_pool, names[1])[local],
+                src_indices=host_indices,
+                dst_indices=device_indices,
+                layer_id=layer_id,
+                item_size=row,
+                src_layout_dim=row * self.layer_num,
+            )

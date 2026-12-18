@@ -22,6 +22,7 @@ on its own path.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import msgspec
@@ -190,6 +191,34 @@ def is_qwen_qsa(config) -> bool:
     return parse_qsa_profile(config) is not None
 
 
+def validate_nvfp4_qsa(config, *, backend, supported_gpu, storage, draft) -> bool:
+    """Return False for non-QSA models; reject unsupported packed QSA setups."""
+    profile = parse_qsa_profile(config)
+    if profile is None:
+        return False
+    if os.environ.get("SGLANG_QSA_NVFP4_KV") != "1":
+        raise ValueError("QSA NVFP4 requires SGLANG_QSA_NVFP4_KV=1")
+    architectures = getattr(config, "architectures", None) or []
+    if profile.variant != QSA_VARIANT_COMPRESSED or architectures[:1] not in (
+        ["Qwen4ExpForConditionalGeneration"],
+        ["Qwen4ExpForCausalLMMTP"],
+    ):
+        raise ValueError("QSA NVFP4 requires Qwen4Exp compressed QSA")
+    if backend != "flashinfer":
+        raise ValueError("QSA NVFP4 requires flashinfer for prefill and decode")
+    if not supported_gpu:
+        # SM120 is the documented target and the only screened one: the FlashInfer
+        # hybrid GDN wrapper this recipe runs does not take FlashInfer on SM100.
+        raise ValueError("QSA NVFP4 sparse decode requires SM120 (not SM100 or SM121)")
+    if storage:
+        raise ValueError("QSA NVFP4 supports RAM HiCache only")
+    if draft not in (None, "nvfp4"):
+        raise ValueError(
+            "QSA NVFP4 requires inherited draft KV; omit --speculative-draft-kv-cache-dtype"
+        )
+    return True
+
+
 __all__ = [
     "QSAProfile",
     "QSA_ROPE_MROPE",
@@ -198,4 +227,5 @@ __all__ = [
     "QSA_VARIANT_TOKENWISE",
     "is_qwen_qsa",
     "parse_qsa_profile",
+    "validate_nvfp4_qsa",
 ]
