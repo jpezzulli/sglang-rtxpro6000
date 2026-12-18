@@ -1031,6 +1031,21 @@ class Envs:
     # missing fails at its build rather than serving the stock kernel quietly. See
     # ``sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4``.
     SGLANG_PENNY_M16_BOTH = EnvBool(False)
+    # Private dev trial: during the Flash-Next TP1 single-request (C1) fixed-W4
+    # target verification, route the Gated DeltaNet B/A projection (dense
+    # bias-free 96x2560 BF16, 4x2560 BF16 CUDA input) through the qualified
+    # skinny BF16 GEMV ``w8a16_gemv.bf16_gemv`` in place of its ordinary
+    # dispatch, inside the existing alt-stream overlap; everything else keeps
+    # the ordinary path. Depends on ``SGLANG_PENNY_M16_BOTH=1`` (the private
+    # launcher sets both): its forward-scoped logical row count is the C1 proof.
+    SGLANG_PENNY_GDN_BA_C1 = EnvBool(False)
+    # Private dev trial: the same GDN B/A GEMV route for the C2 (8 logical row)
+    # fixed-W4 target verification only -- 8x2560 BF16 CUDA input proved by
+    # ``penny_m16_both == 8``; C1 stays testable alone under the switch above.
+    # The private launcher enables both plus ``SGLANG_PENNY_M16_BOTH=1``.
+    # 12/16-row proofs measured changed outputs and slower, so they stay
+    # ordinary.
+    SGLANG_PENNY_GDN_BA_C2 = EnvBool(False)
     # Private dev trial: run the fixed-W4 target verifications of the Flash-Next
     # TP1 FP8 E4M3 sparse-attention layer (C3 and wider, no upper bound) through
     # the direct-slot XQA path -- a stable int32 table of selected physical pool
