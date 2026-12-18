@@ -2390,12 +2390,21 @@ def configure_logger(server_args, prefix: str = ""):
         return
     maybe_ms = ".%(msecs)03d" if envs.SGLANG_LOG_MS.get() else ""
     format = f"[%(asctime)s{maybe_ms}{prefix}] %(message)s"
+    datefmt = "%Y-%m-%d %H:%M:%S"
     logging.basicConfig(
         level=getattr(logging, server_args.log_level.upper()),
         format=format,
-        datefmt="%Y-%m-%d %H:%M:%S",
+        datefmt=datefmt,
         force=True,
     )
+
+    if envs.SGLANG_RUST_SERVER.get():
+        # Rust-backed Penny runtime: color scheduler batch labels/KV usage and
+        # ERROR lines on the default stderr stream for journalctl, but only
+        # when stderr really is the journal stream or a TTY (see module).
+        from sglang.srt.utils.journal_colors import maybe_colorize_handlers
+
+        maybe_colorize_handlers(logging.getLogger().handlers, format, datefmt)
 
     # Suppress noisy httpx/httpcore loggers in every process that calls
     # configure_logger (main, scheduler, detokenizer). Spawned subprocesses

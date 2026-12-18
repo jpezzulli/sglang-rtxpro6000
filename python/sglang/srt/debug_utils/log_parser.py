@@ -1,3 +1,9 @@
+import re
+
+# Journal output may carry ANSI SGR colors from the default log stream; strip
+# them so the legacy plain-text patterns below keep matching.
+_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
 _PATTERN_DECODE = (
     r"(\(\w+ pid=(?P<pid>\d+)(?:,\s*ip=(?P<ip>[\d\.]+))?\))?\s*"
     r"\[(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
@@ -19,6 +25,7 @@ _PATTERN_DECODE = (
 def parse(lines):
     import polars as pl
 
+    lines = _SGR.sub("", lines)
     df = pl.DataFrame(dict(line=lines.splitlines()))
     df = df.with_columns(info=pl.col("line").str.extract_groups(_PATTERN_DECODE))
     df = df.unnest("info")
