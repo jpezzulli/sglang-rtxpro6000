@@ -537,6 +537,18 @@ impl Intake {
             }
         };
 
+        // Chat's `return_token_ids` / `return_prompt_token_ids` want the FINAL
+        // prompt ids, so this is the one place that can hand them over: every
+        // path (client ids, the tokenizer pool, an MM-expanded prompt) converges
+        // here after the pre-send length checks. MOVING `input_ids` is free —
+        // `ids` above is already the serialized wire copy — and nothing new is
+        // sent to the scheduler. No cell (every other caller) pays nothing.
+        if let RequestKind::Generate(g) = &mut req.kind
+            && let Some(cell) = &g.prompt_token_ids
+        {
+            let _ = cell.set(g.input_ids.take().unwrap_or_default());
+        }
+
         if !self
             .to_scheduler_tx
             .try_push(SchedulerRequest { header, ids })
@@ -1101,6 +1113,32 @@ mod tests {
         assert!(
             consumer.drain(16).headers.is_empty(),
             "must not reach the scheduler"
+        );
+    }
+
+    /// Chat's opt-in prompt-id cell is filled with the FINAL `input_ids` at the
+    /// ring hand-off, and the ids are MOVED there — the scheduler's own copy
+    /// rides the already-serialized `ids` cell, so neither side loses them.
+    #[test]
+    fn push_to_ring_hands_the_final_prompt_ids_to_the_requested_cell() {
+        let (mut intake, _detok_rx, consumer, _tm_tx, _mm_rx) = make_intake();
+        let cell = std::sync::Arc::new(std::sync::OnceLock::new());
+        let mut req = generate_req(40, SamplingParams::default());
+        if let RequestKind::Generate(g) = &mut req.kind {
+            g.input_ids = Some(vec![7, 8, 9]);
+            g.prompt_token_ids = Some(cell.clone());
+        }
+
+        intake.drive(req);
+
+        assert_eq!(cell.get(), Some(&vec![7, 8, 9]), "the cell got the ids");
+        let batch = consumer.drain(8);
+        assert_eq!(batch.headers.len(), 1, "one request on the ring");
+        let expected: Vec<u8> = [7i64, 8, 9].iter().flat_map(|id| id.to_le_bytes()).collect();
+        assert_eq!(
+            batch.ids[0].as_ref(),
+            expected.as_slice(),
+            "the wire kept its own copy of the ids"
         );
     }
 
