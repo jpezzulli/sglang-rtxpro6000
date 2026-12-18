@@ -72,6 +72,15 @@ rmpv = { version = "1", features = ["with-serde"] }
 # pyo3 bindings so it links as a plain rlib; renamed so `use sglang_mm::…` reads
 # naturally while the crate keeps its own artifact name in the shared target/.
 sglang_mm = { package = "sglang-mm", path = "../sglang-mm", default-features = false }
+# The optional Grafana Live push (`api_server::grafana_live`): the one outbound
+# socket in this server. Client-side only, so the crate's default `connect` and
+# `handshake` features are exactly what is needed, plus `rustls-tls-webpki-roots`
+# so a `wss://` endpoint is verified against bundled roots rather than skipped.
+# No new crypto provider: rustls (ring) and tokio-rustls are already in this
+# tree, so `rustls-tls-webpki-roots` adds an edge to `Cargo.lock`, not a stack.
+# Not `native-tls`: this is a Linux-only launch surface and rustls is what the
+# rest of the tree already speaks.
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
 # `Router::oneshot` for handler-level router tests.

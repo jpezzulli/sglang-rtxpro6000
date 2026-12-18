@@ -9,6 +9,7 @@ mod auth;
 mod common;
 mod disaggregation;
 mod frame;
+mod grafana_live;
 mod guard;
 mod log;
 pub(crate) mod metrics;
