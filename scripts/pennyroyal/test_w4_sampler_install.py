@@ -12,9 +12,18 @@ both staged builds export-checked through `nm -D` before either install
 touches the pair, missing members named instead of skipped, and the environment
 gate: disabled when unset, the literal `package` resolved to this checkout's
 csrc, a dev directory passed through.
+
+The image gate of docker/pennyroyal/check_install.py is covered here too, with
+the same stand-ins. It loads the pair through the sampler's own loader rather
+than reading it with nm, so what it must catch is a member that was never
+installed, an object that opens as no library, a build that lacks the entry
+point the runtime binds, and a pair that lives outside the checkout it was
+asked about. A stand-in dlopen answers for every one of those; the packaging
+step's nm-only --check proves less, because it never loads what it inspects.
 """
 
 import contextlib
+import ctypes
 import importlib.util
 import json
 import os
@@ -27,6 +36,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 CSRC = REPO_ROOT / "python" / "sglang" / "srt" / "speculative" / "csrc"
+IMAGE_CHECK = REPO_ROOT / "docker" / "pennyroyal" / "check_install.py"
+SAMPLER_NAME = "sglang.srt.speculative.penny_w4_sampler"
 FLASHINFER_VERSION = json.loads(
     (HERE / "flashinfer" / "accepted-sources.json").read_text()
 )["flashinfer_python"]
@@ -90,6 +101,116 @@ def stubbed_environment():
                 sys.modules[name] = module
         os.environ.clear()
         os.environ.update(saved_environ)
+
+
+def image_check():
+    """The container gate, imported the way the image's own entry point runs it."""
+    spec = importlib.util.spec_from_file_location("penny_image_check", IMAGE_CHECK)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+# What a library file names as its content to be an object that will not open.
+UNLOADABLE = "!unloadable"
+
+# The pair as the image ships it, as the stand-in dlopen reads it: the text of
+# each installed library names the symbols that build exports. compact_air
+# carries the old pr_air symbol as well, because a build that kept it is exactly
+# what the bound names have to select against.
+PACKAGED_PAIR = {
+    "compact_air.so": "pr_air pr_air_w4 pr_air_blocks\n",
+    "compact_chain.so": "pr_chain\n",
+}
+
+_P, _I, _F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+
+
+class LoadedFunction:
+    """One bound entry point: it carries whatever signature the loader gives it."""
+
+    def __init__(self):
+        self.argtypes = None
+        self.restype = None
+
+
+class StandInLibrary:
+    """A dlopened library, exporting exactly the symbols named in its own file."""
+
+    def __init__(self, path, exports):
+        self._name = str(path)
+        self.exports = frozenset(exports)
+        self.functions = {}
+
+    def __getattr__(self, symbol):
+        if symbol not in self.exports:
+            raise AttributeError(symbol) from None
+        # What lands in `functions` is therefore what the loader bound, not what
+        # the file happens to export.
+        return self.functions.setdefault(symbol, LoadedFunction())
+
+
+class StandInCTypes:
+    """The dlopen half of ctypes, answered by the files the loader was pointed at.
+
+    Each library file's text names the symbols that build exports, so every way
+    the packaged pair can be wrong is a way for a test to write a file: no file
+    for a library that was never installed, a short table for a stale build, and
+    UNLOADABLE for an object that opens as no library at all.
+    """
+
+    def __init__(self):
+        self.opened = []
+        self.libraries = []
+
+    def CDLL(self, path):
+        self.opened.append(str(path))
+        exports = Path(path).read_text().split()
+        if UNLOADABLE in exports:
+            raise OSError(f"{path}: cannot open shared object file")
+        library = StandInLibrary(path, exports)
+        self.libraries.append(library)
+        return library
+
+    @property
+    def functions(self):
+        """Every entry point bound out of the libraries opened so far, by name.
+
+        The loader asks a handle for a symbol and then records a signature on it,
+        so what was asked for is what the gate can call -- an export nobody bound
+        proves nothing about the ABI the image runs on.
+        """
+        return {
+            name: function
+            for library in self.libraries
+            for name, function in library.functions.items()
+        }
+
+
+@contextlib.contextmanager
+def packaged_sampler(package_root: Path):
+    """This checkout's sampler, loaded as the module of a stand-in installed package.
+
+    The literal `package` resolves beside the module file, so a copy of the real
+    source at the package path resolves to that path's csrc: the module the
+    image's editable install imports, run against the import stubs rather than
+    the inference runtime, and named as the module the image gate imports.
+    """
+    target = package_root / "sglang" / "srt" / "speculative" / "penny_w4_sampler.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes((CSRC.parent / "penny_w4_sampler.py").read_bytes())
+    spec = importlib.util.spec_from_file_location("packaged_w4_sampler", target)
+    module = importlib.util.module_from_spec(spec)
+    with stubbed_environment():
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        module.ctypes = loader = StandInCTypes()
+        sys.modules[SAMPLER_NAME] = module
+        try:
+            yield module, loader
+        finally:
+            del sys.modules[SAMPLER_NAME]
 
 
 NVCC_STUB = """#!/bin/sh
@@ -430,6 +551,106 @@ class PackagingTest(unittest.TestCase):
                     use_rejection_sampling=False,
                 )
         self.assertIn(str(empty / "compact_air.so"), str(raised.exception))
+
+    # The image gate of docker/pennyroyal/check_install.py, which loads this
+    # pair instead of reading it: the build stage's `install.py --check` has
+    # already named the files and their exports by the point it runs.
+
+    def gate(self, pair, checked_root=None):
+        """Run the image check's W4 gate against a stand-in installed package.
+
+        `pair` maps each library file name to the text of the build installed
+        beside it. The gate is asked about `checked_root`, this checkout by
+        default. An ambient sampler directory is in the environment throughout,
+        as it is on the launch path that opts into the tested pair.
+        """
+        with packaged_sampler(self.root / "python") as (_, loader):
+            for filename, exports in pair.items():
+                (self.csrc / filename).write_text(exports)
+            os.environ[STEP_ENV] = "/opt/host/sampler-build"
+            return image_check().check_w4_sampler(checked_root or self.root), loader
+
+    def test_the_image_check_loads_the_packaged_pair(self):
+        report, loader = self.gate(PACKAGED_PAIR)
+        # The pair the packaging step installs is the pair the image check loads.
+        self.assertEqual(set(report), set(STEP.PAIR))
+        self.assertEqual(
+            report,
+            {module: str(self.csrc / f"{module}.so") for module in STEP.PAIR},
+        )
+        # Resolved beside the sampler itself, so the ambient directory of a
+        # developer build cannot stand in for the one this image ships.
+        self.assertEqual(
+            loader.opened,
+            [
+                str(self.csrc / f"{module}.so")
+                for module in ("compact_air", "compact_chain")
+            ],
+        )
+
+    def test_the_image_check_binds_the_entry_points_the_runtime_calls(self):
+        _, loader = self.gate(PACKAGED_PAIR)
+        # The C signatures of penny_w4_sampler.verify, pinned here rather than
+        # read back off the table that binds them: eight pointers, rows, blocks
+        # and the stream for the AIR pass, eleven pointers and the two thresholds
+        # for the chain draw. pr_air, which the old build exported in pr_air_w4's
+        # place, is bound by nothing.
+        self.assertEqual(
+            loader.functions["pr_air_w4"].argtypes, [_P] * 8 + [_I, _I, _P]
+        )
+        self.assertIs(loader.functions["pr_air_w4"].restype, _I)
+        self.assertEqual(
+            loader.functions["pr_chain"].argtypes, [_P] * 11 + [_I, _F, _F, _P]
+        )
+        self.assertEqual(loader.functions["pr_air_blocks"].argtypes, [_I])
+        self.assertEqual(
+            set(loader.functions), {"pr_air_w4", "pr_air_blocks", "pr_chain"}
+        )
+
+    def test_a_library_the_image_does_not_carry_fails_the_image_check(self):
+        with self.assertRaises(RuntimeError) as raised:
+            self.gate({"compact_air.so": PACKAGED_PAIR["compact_air.so"]})
+        self.assertIn("compact_chain.so", str(raised.exception))
+
+    def test_a_stale_build_of_the_pair_fails_the_image_check(self):
+        # The old ABI: a compact_air that still exports only pr_air would be
+        # called with pr_air_w4's argument list at the first verify.
+        with self.assertRaises(RuntimeError) as raised:
+            self.gate(
+                {
+                    "compact_air.so": "pr_air pr_air_blocks\n",
+                    "compact_chain.so": PACKAGED_PAIR["compact_chain.so"],
+                }
+            )
+        self.assertIn("pr_air_w4", str(raised.exception))
+
+    def test_a_library_that_will_not_open_fails_the_image_check(self):
+        with self.assertRaises(RuntimeError) as raised:
+            self.gate(
+                {
+                    "compact_air.so": UNLOADABLE,
+                    "compact_chain.so": PACKAGED_PAIR["compact_chain.so"],
+                }
+            )
+        self.assertIn("cannot open shared object file", str(raised.exception))
+
+    def test_a_pair_from_outside_the_image_source_fails_the_image_check(self):
+        # Loading and binding are not enough: the files must be the ones this
+        # checkout built, not a host build directory mounted beside the image.
+        with self.assertRaises(RuntimeError) as raised:
+            self.gate(PACKAGED_PAIR, checked_root=self.root / "elsewhere")
+        self.assertIn(str(self.csrc / "compact_air.so"), str(raised.exception))
+        self.assertIn("not a compiled extension", str(raised.exception))
+
+    def test_the_image_check_loads_the_pair_and_builds_nothing(self):
+        recipe = IMAGE_CHECK.read_text()
+        self.assertIn("check_w4_sampler(root)", recipe)
+        self.assertIn('"w4_sampler": w4_sampler', recipe)
+        self.assertIn(SAMPLER_NAME, recipe)
+        # The gate asks the sampler to load the pair; it does not reach for the
+        # packaging step's nm inspection, its compiler or a build of its own.
+        self.assertNotIn("require_exports", recipe)
+        self.assertNotIn("nvcc", recipe)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,27 @@ def _step(root: Path, relative: str, name: str):
     return module
 
 
+def _compiled_module(module: Path, source: Path, label: str) -> str:
+    """Require one loaded module to be a compiled extension of this checkout.
+
+    The image source is a directory, not an environment variable, so a module
+    that resolves outside it -- a wheel in site-packages, a host build tree --
+    is not the artifact this image ships however well it imports. The resolved
+    path is what the report names, so a symlink out of the checkout is visible.
+    """
+    origin = module.resolve()
+    compiled = any(
+        origin.name.endswith(suffix)
+        for suffix in importlib.machinery.EXTENSION_SUFFIXES
+    )
+    if not compiled or not origin.is_relative_to(source):
+        raise RuntimeError(
+            f"{label} loaded {origin}, which is not a compiled extension of this "
+            f"image source under {source}"
+        )
+    return str(origin)
+
+
 def check_source(root: Path, expected_revision: str = "") -> str:
     source = subprocess.check_output(
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
@@ -122,18 +143,51 @@ def check_rust_extensions(root: Path) -> dict:
                 "from this image environment; the build installs it as a compiled "
                 f"module of the checkout at {source}, and nothing here can build it"
             ) from exc
-        origin = Path(getattr(module, "__file__", "")).resolve()
-        compiled = any(
-            origin.name.endswith(suffix)
-            for suffix in importlib.machinery.EXTENSION_SUFFIXES
+        installed[label] = _compiled_module(
+            Path(getattr(module, "__file__", "")), source, name
         )
-        if not compiled or not origin.is_relative_to(source):
-            raise RuntimeError(
-                f"{name} loaded {origin}, which is not a compiled extension of this "
-                f"image source under {source}"
-            )
-        installed[label] = str(origin)
     return installed
+
+
+# The W4 verify pair is the other two compiled modules of this checkout: the
+# packaging step installs both beside the sampler that dlopens them, and the
+# maintained launch paths select that directory with
+# SGLANG_PENNY_W4_SAMPLER_DIR=package. That step's own --check reads the exports
+# of the installed files with nm and never loads them, so the image gate asks
+# the sampler instead: its loader resolves the packaged directory beside its own
+# file, dlopens both libraries and binds the argument types of every entry point
+# the runtime calls. A library that is absent, unloadable or stale -- an older
+# build still exporting pr_air where the runtime binds pr_air_w4 -- fails here
+# for the reason it would fail at the first verify, and nothing is compiled to
+# find that out.
+W4_SAMPLER = "sglang.srt.speculative.penny_w4_sampler"
+
+
+def check_w4_sampler(root: Path) -> dict:
+    """Require the packaged W4 sampler pair to load and bind in this checkout.
+
+    The mode is named here rather than read from the environment, so a host
+    sampler directory in the environment cannot stand in for the pair this image
+    ships. Loading and symbol lookup are all this asks of the pair: no CUDA call,
+    no device, no model and no compiler.
+    """
+    sampler = importlib.import_module(W4_SAMPLER)
+    os.environ[sampler.ENV_DIR] = "package"
+    directory = sampler._directory()
+    try:
+        libraries, _ = sampler._load(directory)
+    except (AttributeError, OSError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"the W4 sampler pair of this image resolves to {directory}, which "
+            f"does not load here: {exc}"
+        ) from exc
+    source = (root / "python").resolve()
+    # The loader returns one handle per entry of the table it binds, in order,
+    # and `_name` is the file each handle was dlopened from.
+    return {
+        Path(filename).stem: _compiled_module(Path(library._name), source, filename)
+        for (filename, _), library in zip(sampler._SIGNATURES, libraries)
+    }
 
 
 def main():
@@ -144,6 +198,7 @@ def main():
     source = check_source(root, os.environ.get("PENNY_EXPECTED_SOURCE_REVISION", ""))
     dependencies = check_baseline_parity(root, source)
     rust_extensions = check_rust_extensions(root)
+    w4_sampler = check_w4_sampler(root)
     if torch.version.cuda != "13.0":
         raise RuntimeError(f"Unexpected CUDA runtime: {torch.version.cuda}")
     import flashinfer_jit_cache
@@ -195,6 +250,7 @@ def main():
                 "source": source,
                 "dependencies": dependencies,
                 "rust_extensions": rust_extensions,
+                "w4_sampler": w4_sampler,
                 "flashinfer_sm120": sm120,
                 "posix_plugin": "available",
                 "gpu_tested": False,
