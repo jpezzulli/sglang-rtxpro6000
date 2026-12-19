@@ -235,6 +235,13 @@ impl TextTokenizer for PrefixReuse {
                 .map_err(|e| Error::Tokenize(e.to_string())),
         )
     }
+
+    /// The reference's auto-prepended specials: the pool strips this prefix on
+    /// the bypass path, and the trait's empty default would leak one extra
+    /// leading BOS into every marker-dense rendered prompt.
+    fn auto_specials(&self) -> Vec<i32> {
+        self.reference.auto_specials()
+    }
 }
 
 /// Choose the encode backend shared by the pool: the opt-in prefix-reuse
