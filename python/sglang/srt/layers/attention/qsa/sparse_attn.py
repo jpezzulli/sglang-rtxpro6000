@@ -206,7 +206,11 @@ def _sparse_gqa_chunk_prefill(
     query = (q_start + query_relative).to(tl.int64)
     if query >= q_end:
         return
-    k_start = tl.load(cu_k + batch).to(tl.int64)
+    # Paged indices already address the pool, not a packed request segment.
+    if cu_k is None:
+        k_start = 0
+    else:
+        k_start = tl.load(cu_k + batch).to(tl.int64)
     kv_len = tl.load(kv_lens + batch).to(tl.int64)
     visible = query_relative + kv_len - (q_end - q_start) + 1
     row_topk = tl.minimum(topk, visible)
@@ -226,6 +230,9 @@ def _sparse_gqa_chunk_prefill(
     v_base = v + k_start * sv_n + group * sv_h
     idx_row = indices + query * si_m + group * si_g
     max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    if cu_k is None:
+        # An entirely masked tile must not evaluate exp2(-inf - -inf).
+        max_value = tl.full([BLOCK_M], -1.0e30, tl.float32)
     normalizer = tl.zeros([BLOCK_M], tl.float32)
     accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
     offs_n = tl.arange(0, BLOCK_N)
@@ -252,6 +259,8 @@ def _sparse_gqa_chunk_prefill(
         )
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
+    if cu_k is None:
+        normalizer = tl.where(normalizer == 0, 1.0, normalizer)
     output = accumulator / normalizer[:, None]
     tl.store(
         out
@@ -264,11 +273,76 @@ def _sparse_gqa_chunk_prefill(
 
 
 def sparse_gqa_fwd_interface_triton_ck(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
-    k, v = k.contiguous(), v.contiguous()
+    max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
+    return _chunk_prefill(
+        q, k.contiguous(), v.contiguous(), indices, cu_q, cu_k, kv_lens, scale, max_q
+    )
+
+
+# Adapted from sgl-project/sglang@353bb336 (#56491, Apache-2.0). Resolve
+# only selected slots directly from Pennyroyal's request-to-token table.
+@triton.jit
+def _resolve_prefill_slots(
+    indices,
+    slots,
+    cu_q,
+    req_to_token,
+    req_indices,
+    kv_lens,
+    topk,
+    stride,
+    table_width,
+    num_slots,
+    BLOCK: tl.constexpr,
+):
+    batch = tl.program_id(1)
+    row = tl.load(cu_q + batch).to(tl.int64) + tl.program_id(0)
+    end = tl.load(cu_q + batch + 1)
+    if row >= end:
+        return
+    visible = tl.load(kv_lens + batch) - (end - row - 1)
+    request = tl.load(req_indices + batch).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    offsets = row * topk + cols
+    token = tl.load(indices + offsets, mask=cols < topk, other=-1)
+    valid = (token >= 0) & (token < visible) & (token < table_width)
+    slot = tl.load(req_to_token + request * stride + token, mask=valid, other=-1)
+    tl.store(slots + offsets, tl.where(slot < num_slots, slot, -1), mask=cols < topk)
+
+
+def sparse_gqa_paged_prefill_triton(
+    q, k, v, req_to_token, req_indices, indices, cu_q, kv_lens, scale, *, max_q
+):
+    """Read committed K/V by slot without gathering the entire prefix."""
+    assert indices.ndim == 2 and indices.is_contiguous()
+    assert req_to_token.stride(1) == 1 and req_indices.stride(0) == 1
+    # Use wide offsets only if slot * row stride can overflow int32.
+    span = max(x.shape[0] * x.stride(0) for x in (k, v))
+    slots = torch.empty_like(
+        indices, dtype=torch.int64 if span > 2**31 else torch.int32
+    )
+    topk = indices.shape[1]
+    _resolve_prefill_slots[(max_q, cu_q.numel() - 1)](
+        indices,
+        slots,
+        cu_q,
+        req_to_token,
+        req_indices,
+        kv_lens,
+        topk,
+        req_to_token.stride(0),
+        req_to_token.shape[1],
+        min(k.shape[0], v.shape[0]),
+        BLOCK=triton.next_power_of_2(topk),
+        num_warps=4,
+    )
+    return _chunk_prefill(q, k, v, slots, cu_q, None, kv_lens, scale, max_q)
+
+
+def _chunk_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q):
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
-    max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
     out = torch.empty_like(q)
@@ -453,4 +527,5 @@ __all__ = [
     "qwen_sparse_kv_extraction_compact_triton",
     "sparse_gqa_fwd_interface_triton",
     "sparse_gqa_fwd_interface_triton_ck",
+    "sparse_gqa_paged_prefill_triton",
 ]
