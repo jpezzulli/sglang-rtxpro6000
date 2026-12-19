@@ -109,7 +109,7 @@ the FlashInfer SM12x backend, uses the model’s default FP8 expert scales
 and lowers the static memory fraction from 0.97 to 0.94. CUTLASS remains
 selectable. On the `3.2.0-tp2-test` image, one tester ran out of memory
 during a cold prefill at 0.97. Both [3.2.1 community deployments](COMMUNITY-RESULTS.md#flash-next-on-two-gpus)
-ran at 0.94. [Discussion #215](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+ran at 0.94. [Discussion #215](https://github.com/jpezzulli/pennyroyal/discussions/215)
 
 The native launcher checks that the tokenizer and bundled 65,536-ID FR-Spec map
 are present. With NIXL enabled, it includes the map hash in the cache
@@ -151,7 +151,7 @@ and captured graphs. [Measured capacities](MEMORY-AND-PERSISTENCE.md#what-fit-in
 > **Deprecated in 3.2.** The recipe and saved profile ID remain available. The last qualification covered the October 27 candidate. Allow space for the draft host cache beyond the 96 GB target/Mamba budget. The measured extra allocation was 24.83 GB. [Historical qualification](RELEASE_NOTES_3.1.3.md)
 
 Use the official Qwen reference target, or the measured public alternative in
-[the 3.1.7 build guide](https://github.com/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-v3.1.7/BUILD.md#reference-and-measured-checkpoints), with the separate
+[the 3.1.7 build guide](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.1.7/BUILD.md#reference-and-measured-checkpoints), with the separate
 DFlash2 draft:
 
 ```bash
@@ -614,7 +614,7 @@ starting a recipe; unset or empty keeps the default medium. The recipes
 build `--default-chat-template-kwargs` from that single value, the server
 never reads the variable, and an invalid tier stops the launch.
 
-For TP2, set `TP_SIZE=2` and expose both inference GPUs. `TP_SIZE` does not grant GPU access. Pass `--gpu 0,1` to the container launcher or set `device_ids: ["0", "1"]` in the Compose device reservation. A dedicated media GPU requires a third visible device. [Container guide](docker/pennyroyal/README.md) · [TP2 tracking](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
+For TP2, set `TP_SIZE=2` and expose both inference GPUs. `TP_SIZE` does not grant GPU access. Pass `--gpu 0,1` to the container launcher or set `device_ids: ["0", "1"]` in the Compose device reservation. A dedicated media GPU requires a third visible device. [Container guide](docker/pennyroyal/README.md) · [TP2 tracking](https://github.com/jpezzulli/pennyroyal/issues/161)
 
 <!-- Compatibility anchors for earlier versions of this guide. -->
 <a id="run-qwen38-with-sglang-on-one-rtx-pro-6000-blackwell"></a>

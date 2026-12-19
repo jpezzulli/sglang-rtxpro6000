@@ -17,7 +17,7 @@ single-GPU 3.2.2 qualification and its measurement method, see
 
 ## Flash-Next on two GPUs
 
-In [discussion #215](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215),
+In [discussion #215](https://github.com/jpezzulli/pennyroyal/discussions/215),
 **thatcori** and **paulorsjr** tested an early two-GPU image and then the
 **3.2.1 release image** on December 9, 2026. Both release setups used FR-Spec,
 RAM-backed PLE, eight request slots and 48 Mamba slots. Setting `TP_SIZE=2`
@@ -25,7 +25,7 @@ selected FlashInfer SM12x with the model’s default FP8 scales, wider
 verification and a 0.94 static memory fraction. Both reported all four wide
 paths active on both GPUs.
 
-| 3.2.1 release image | [thatcori’s Max-Q report](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215#discussioncomment-20269500) | [paulorsjr’s Workstation report](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215#discussioncomment-20264505) |
+| 3.2.1 release image | [thatcori’s Max-Q report](https://github.com/jpezzulli/pennyroyal/discussions/215#discussioncomment-20269500) | [paulorsjr’s Workstation report](https://github.com/jpezzulli/pennyroyal/discussions/215#discussioncomment-20264505) |
 |---|---|---|
 | Hardware and model | 2 × 96 GB Max-Q, OrcaRouter | 2 × Workstation at 300 W, RadixArk |
 | HiCache and NIXL | 8 GB, disk off | 16 GB, disk on |
@@ -43,16 +43,16 @@ when estimating how much conversation history fits.
   emitted two data-race warnings during first-run compilation. Compilation
   and all measured requests completed.
 - **Workstation.** With seven requests decoding, a new cold 24K prompt
-  completed prefill in 2.13–2.15 s. In a [December 10 follow-up](https://github.com/jpezzulli/sglang-rtxpro6000/issues/217#issuecomment-7590338593)
+  completed prefill in 2.13–2.15 s. In a [December 10 follow-up](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7590338593)
   with the host Mamba pool full, paulorsjr again restored 24,064 tokens.
-  [Issue #217](https://github.com/jpezzulli/sglang-rtxpro6000/issues/217)
+  [Issue #217](https://github.com/jpezzulli/pennyroyal/issues/217)
   tracks earlier incomplete writes.
 
 ### Why the two-GPU recipe uses 0.94
 
-On the earlier `v3.2.0-tp2-test` image, [paulorsjr](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215#discussioncomment-20219799)
+On the earlier `v3.2.0-tp2-test` image, [paulorsjr](https://github.com/jpezzulli/pennyroyal/discussions/215#discussioncomment-20219799)
 reported an out-of-memory error on the second GPU during a cold 24K prefill
-at 0.97. Both benchmark runs completed at 0.94. [thatcori’s earlier tests](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215#discussioncomment-20215866)
+at 0.97. Both benchmark runs completed at 0.94. [thatcori’s earlier tests](https://github.com/jpezzulli/pennyroyal/discussions/215#discussioncomment-20215866)
 used plain NEXTN at 0.88 with explicit backend overrides.
 [3.2.1 adopted the new FR-Spec defaults](RELEASE_NOTES_3.2.1.md).
 The [3.2.2 checks](RESULTS.md#penny-royal-322) covered two-GPU launch
@@ -366,7 +366,7 @@ with our TP1 results or a claim that all TP2/TP4 combinations have been tested.
 ## AntigravityAI — Flash-Next with 62 GB host RAM
 
 **Reported September 10, 2026** by [Eddy / AntigravityAI](https://github.com/AntigravityAI).
-[Original report (#2)](https://github.com/jpezzulli/sglang-rtxpro6000/issues/2) ·
+[Original report (#2)](https://github.com/jpezzulli/pennyroyal/issues/2) ·
 [Campaign and follow-up](https://github.com/AntigravityAI/Qwen3.8-Flash-Next-on-RTX-PRO-6000).
 
 **Pennyroyal version:** v2.3.0, source `836206a0ad`, with the author's changes.
@@ -396,7 +396,7 @@ than a drop-in change to Pennyroyal's defaults.
 ## untcoder2 — TP2 with GPU-resident PLE
 
 **Reported September 16, 2026** by [untcoder2](https://github.com/untcoder2).
-[Original report (#9)](https://github.com/jpezzulli/sglang-rtxpro6000/issues/9) ·
+[Original report (#9)](https://github.com/jpezzulli/pennyroyal/issues/9) ·
 [Full write-up](https://github.com/untcoder2/qwen38-flash-next-nvfp4-sm120-tp2).
 
 **Pennyroyal version:** v2.5, as identified by the author; no exact source SHA
@@ -443,6 +443,6 @@ measured the result. Say whether rates are per request or aggregate, and
 whether they are medians, peaks, scheduler samples, or completed-request rates.
 Include problems and tradeoffs as well as successes. Remove credentials,
 private prompts and personal data before sharing logs through
-[GitHub issues](https://github.com/jpezzulli/sglang-rtxpro6000/issues) or a public
+[GitHub issues](https://github.com/jpezzulli/pennyroyal/issues) or a public
 discussion. A public report link and your preferred attribution make it easier
 to credit your work accurately.

@@ -59,7 +59,7 @@ Use the launch files from the same release as the image. These commands download
 
 ```bash
 RELEASE_REF='pennyroyal-v3.2.2'
-BASE="https://raw.githubusercontent.com/jpezzulli/sglang-rtxpro6000/$RELEASE_REF/docker/pennyroyal/launch"
+BASE="https://raw.githubusercontent.com/jpezzulli/pennyroyal/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
 curl -fL "$BASE/run.sh" -o run.sh

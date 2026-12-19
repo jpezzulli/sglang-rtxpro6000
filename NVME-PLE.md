@@ -245,7 +245,7 @@ at commit `176a522ef9d6dbb5056ae1f467fe49af0f1258a5`, licensed under Apache-2.0.
 Its [license](tools/ple_nvme/ssd_stream/LICENSE) and
 [NOTICE](tools/ple_nvme/ssd_stream/NOTICE) are retained with the vendored
 source. The integration also acknowledges AntigravityAI's
-[Pennyroyal field report](https://github.com/jpezzulli/sglang-rtxpro6000/issues/2).
+[Pennyroyal field report](https://github.com/jpezzulli/pennyroyal/issues/2).
 
 Pennyroyal adds explicit opt-in/fail-loud registration, model identity
 guards, table checksum validation, an offline exact-byte preparer, and launcher

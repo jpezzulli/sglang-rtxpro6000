@@ -48,9 +48,10 @@ v2.5.3 keeps the v2.5.0 dependency stack, optional Flash-Next online FP8 and
 NVMe PLE, CPU image preprocessing, RAM PLE default, and pinned
 [Froggeric v22.5 template](configs/pennyroyal/templates/README.md). The earlier
 27B release remains available as `qwen38-dflash2-pro6000-20260824`, with its
-results and lineage preserved in the current documentation. The former
-`jpezzulli/qwen38-dflash2-pro6000` repository URL redirects to
-`jpezzulli/sglang-rtxpro6000` and shares this source history.
+results and lineage preserved in the current documentation. This source history
+was published under the earlier names `jpezzulli/qwen38-dflash2-pro6000` and
+`jpezzulli/sglang-rtxpro6000` and is now the current repository
+`jpezzulli/pennyroyal`.
 
 For the v2.1.1 update, upstream `main` was inspected at
 `cdbfe90b4a31079859817c148ef4498240ec2580` on 2026-08-29. Core Flash-Next

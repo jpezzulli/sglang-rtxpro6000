@@ -4,7 +4,7 @@
 
 ## Run Penny Royal 3.2
 
-- [Current release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.2) · [3.2.2 notes](RELEASE_NOTES_3.2.2.md) · [Build, image digest and tests](release-3.2.2.json)
+- [Current release](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.2.2) · [3.2.2 notes](RELEASE_NOTES_3.2.2.md) · [Build, image digest and tests](release-3.2.2.json)
 - [Container guide](docker/pennyroyal/README.md) covers `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2`, matching startup files and persistent mounts.
 - [Native build](BUILD.md) and [upgrade](BUILD.md#update-an-existing-install) cover the pinned stack. When upgrading from 3.2.1, refresh the FlashInfer Python wheel even though its version is unchanged.
 - [Native launch](RUN.md), [guided setup](CONFIGURE.md) and [configuration reference](CONFIGURATION.md) cover model paths, GPUs, settings, and API checks.
