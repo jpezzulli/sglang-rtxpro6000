@@ -2,12 +2,12 @@
 
 Model: [`jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4`](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4).
 Model created: **2026-09-17T03:42:44.000Z**. First captured: **2026-10-06T00:29:45Z**.
-Latest capture: **2026-12-18T05:21:55Z**.
+Latest capture: **2026-12-19T11:22:00Z**.
 
 | Metric | Latest reported | Change from previous archived day |
 | --- | ---: | ---: |
-| All-time downloads (lifetime) | 7,823 | +27 |
-| Rolling 30-day downloads | 1,080 | -5 |
+| All-time downloads (lifetime) | 7,854 | +31 |
+| Rolling 30-day downloads | 1,054 | -26 |
 | Likes | 21 | +0 |
 
 These are Hugging Face public API counters, not unique users or verified installations. The `downloads` field represents a rolling 30-day window; `downloadsAllTime` is cumulative since model creation. Exact daily download history before the first archived observation is unavailable and must never be reconstructed by summing rolling windows.
@@ -90,6 +90,7 @@ These are Hugging Face public API counters, not unique users or verified install
 | 2026-12-16 | 2026-12-16T11:44:35Z | 7,767 | 1,103 | 21 |
 | 2026-12-17 | 2026-12-17T05:51:34Z | 7,796 | 1,085 | 21 |
 | 2026-12-18 | 2026-12-18T05:21:55Z | 7,823 | 1,080 | 21 |
+| 2026-12-19 | 2026-12-19T11:22:00Z | 7,854 | 1,054 | 21 |
 
 Provenance: unauthenticated public API metadata from
 `https://huggingface.co/api/models/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4?expand%5B%5D=createdAt&expand%5B%5D=lastModified&expand%5B%5D=downloads&expand%5B%5D=downloadsAllTime&expand%5B%5D=likes`
