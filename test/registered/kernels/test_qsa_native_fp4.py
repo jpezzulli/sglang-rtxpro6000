@@ -7,6 +7,9 @@ import torch
 
 from sglang.srt.layers.attention.qsa.native_fp4 import native_attention
 from sglang.srt.layers.attention.qsa.nvfp4_kv import reference_dequant
+from sglang.test.ci.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 
 def case(rows, width, prefix=False):
@@ -147,3 +150,7 @@ class TestNativeFP4(unittest.TestCase):
         args[1][3].fill_(0x7E)
         args[2].copy_(torch.arange(32, device="cuda"))
         self.check_output(args, native_attention(*args))
+
+
+if __name__ == "__main__":
+    unittest.main()

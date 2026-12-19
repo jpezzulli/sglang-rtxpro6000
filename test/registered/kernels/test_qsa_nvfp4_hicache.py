@@ -15,6 +15,9 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 )
 from sglang.srt.layers.quantization.kvfp4_tensor import NVFP4KVQuantizeUtil
 from sglang.srt.mem_cache.pool_host.mha import get_mha_host_pool_cls
+from sglang.test.ci.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 
 class TestPackedKVGuards(unittest.TestCase):
@@ -57,6 +60,60 @@ class TestPackedKVGuards(unittest.TestCase):
             ]:
                 with self.subTest(key=key), self.assertRaisesRegex(ValueError, message):
                     config.validate_nvfp4_qsa(model, **{**args, key: value})
+
+    def test_direct_slot_selector_declines_a_packed_pool(self):
+        # The private direct-slot XQA (SGLANG_PENNY_QSA_DIRECT) reads FP8 slots
+        # straight out of the pool, so on a packed FP4 cache -- whose backend
+        # holds no FP8 K/V buffer at all, and which reaches the trtllm gather
+        # whenever the native kernel is off or declines -- it must answer "no"
+        # instead of raising while inspecting the buffers it never got.
+        from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        slot_xqa = SimpleNamespace(
+            MAX_SEQ_LEN=2048, NUM_Q_HEADS=24, NUM_KV_HEADS=2, HEAD_DIM=256
+        )
+        q = torch.zeros(12, 24, 256, dtype=torch.bfloat16)
+        topk = torch.zeros(12, 64, dtype=torch.int32)
+        batch = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=SimpleNamespace(topk=1, draft_token_num=4),
+        )
+        metadata = SimpleNamespace(
+            row_req_pool_indices=torch.zeros(12, dtype=torch.int32),
+            sequence_lengths=torch.full((12,), 64, dtype=torch.int32),
+        )
+        fp8 = torch.zeros(64, 2, 256, dtype=torch.float8_e4m3fn)
+        select = backend._penny_direct_slot_qualified
+        self.assertTrue(select(slot_xqa, batch, metadata, q, fp8, fp8, topk))
+        self.assertFalse(select(slot_xqa, batch, metadata, q, None, None, topk))
+        # A backend built without __init__ has no cached quant method either;
+        # reading the pool is what answers for it.
+        fixture = backend.QwenSparseAttnBackend.__new__(backend.QwenSparseAttnBackend)
+        fixture.token_to_kv_pool = SimpleNamespace()
+        self.assertIsNone(fixture._nvfp4_view(SimpleNamespace(layer_id=0)))
+
+        # A packed pool answers the write path with device scale slices alone --
+        # the raw KV buffers are the ones that wait on a cache reload, and no
+        # stall marker is watching before forward_extend opens them.
+        class Packed:
+            name = "nvfp4"
+            k_scales_gpu = torch.zeros(8)
+            v_scales_gpu = torch.ones(8)
+
+        def raw_buffers(layer_id):
+            raise AssertionError("packed KV read before the getter marker")
+
+        fixture._kv_quant_method = False
+        fixture.token_to_kv_pool = SimpleNamespace(
+            get_kv_cache_quant_method=lambda: Packed, get_raw_kv_buffer=raw_buffers
+        )
+        scales = fixture._nvfp4_write_scales(SimpleNamespace(layer_id=2))
+        self.assertTrue(torch.equal(scales[0], Packed.k_scales_gpu[2:3]))
+        self.assertTrue(torch.equal(scales[1], Packed.v_scales_gpu[2:3]))
+        with self.assertRaises(AssertionError):
+            fixture._nvfp4_view(SimpleNamespace(layer_id=2))
 
 
 def _pool(layers):

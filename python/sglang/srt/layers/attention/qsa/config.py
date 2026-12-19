@@ -207,7 +207,9 @@ def validate_nvfp4_qsa(config, *, backend, supported_gpu, storage, draft) -> boo
     if backend != "flashinfer":
         raise ValueError("QSA NVFP4 requires flashinfer for prefill and decode")
     if not supported_gpu:
-        raise ValueError("QSA NVFP4 sparse decode requires SM100 or SM120 (not SM121)")
+        # SM120 is the documented target and the only screened one: the FlashInfer
+        # hybrid GDN wrapper this recipe runs does not take FlashInfer on SM100.
+        raise ValueError("QSA NVFP4 sparse decode requires SM120 (not SM100 or SM121)")
     if storage:
         raise ValueError("QSA NVFP4 supports RAM HiCache only")
     if draft not in (None, "nvfp4"):

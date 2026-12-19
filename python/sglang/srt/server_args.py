@@ -9996,7 +9996,7 @@ class ServerArgs:
         return validate_nvfp4_qsa(
             config,
             backend=decode if prefill == decode else None,
-            supported_gpu=is_sm100_supported() or is_sm120(),
+            supported_gpu=is_sm120(),
             storage=cfg.hicache_storage_backend,
             draft=cfg.speculative_draft_kv_cache_dtype,
         )
