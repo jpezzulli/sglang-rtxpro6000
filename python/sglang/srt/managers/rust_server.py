@@ -363,36 +363,6 @@ def _nonzero_counts(column: Optional[List[int]]) -> List[int]:
     return column if column and any(column) else []
 
 
-def _scrape_prometheus() -> Tuple[bytes, str]:
-    """Render the scheduler's Prometheus samples for the Rust server's `/metrics`.
-
-    The same recipe as :func:`~sglang.srt.utils.common.add_prometheus_middleware`
-    on the Python api-server: a `CollectorRegistry` holding a
-    `multiprocess.MultiProcessCollector` — the scheduler writes samples to the
-    `PROMETHEUS_MULTIPROC_DIR` files, this reads them back — rendered by
-    `generate_latest`, along with the content type it is published as. Nothing is
-    added or renamed here: whatever the scheduler's collectors wrote is what a
-    scrape returns, and an empty multiprocess dir is an empty (but valid) scrape.
-
-    Called per scrape (the Rust route runs it off its async workers), and never
-    at all without `--enable-metrics`. `prometheus_client` is imported inside for
-    the same reason the Python mount imports it lazily: it must not be imported
-    before `PROMETHEUS_MULTIPROC_DIR` is set. Building the registry per scrape
-    also keeps the endpoint out of the default registry and every collector
-    fresh, at the cost of a directory walk once per scrape interval.
-    """
-    from prometheus_client import (
-        CONTENT_TYPE_LATEST,
-        CollectorRegistry,
-        generate_latest,
-        multiprocess,
-    )
-
-    registry = CollectorRegistry()
-    multiprocess.MultiProcessCollector(registry)
-    return generate_latest(registry), CONTENT_TYPE_LATEST
-
-
 class RustServer:
     """Owns the embedded multi-threaded Rust server (``sglang_server.Server``).
 
@@ -456,19 +426,33 @@ class RustServer:
 
         # `--enable-metrics` only: the Rust listener owns the port the Python
         # api-server used to serve Prometheus on, so `/metrics` is served here
-        # instead. Off (or no provider) and the route does not exist, exactly
-        # as the Python server leaves it. The extension registers its own
-        # interpreter-exit cleanup for that callback; `close` below is the same
-        # call on the scheduler's own exit path.
-        metrics_provider = (
-            _scrape_prometheus if get_observability().enable_metrics else None
+        # instead — natively. The scheduler writes the multiprocess dir this
+        # hands over (by `set_prometheus_multiproc_dir`, same env the Python
+        # mount read), so at boot we pass the path, not a callable: no scrape
+        # enters this interpreter. Off and the route does not exist, exactly as
+        # the Python server leaves it; on, a dir that cannot be read fails
+        # scrapes (each retrying clean), never the boot — the Python mount was
+        # no more fatal at request time than this. `close` below is the
+        # scheduler's own exit path for the server itself.
+        metrics_dir = (
+            os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+            if get_observability().enable_metrics
+            else None
         )
         server = Server(
             cls._build_server_args(scheduler),
             # None -> run unpinned; the list carries the pinning decision.
             cores=server_cores,
             http_addr=http_addr,
-            metrics_provider=metrics_provider,
+            metrics_dir=metrics_dir,
+            # `--api-key` only. A boot argument rather than a `_build_server_args`
+            # field on purpose: that blob is handed to `/server_info` and read
+            # back from Python, so a key in it would be a key on the wire. The
+            # Rust listener mounts no admin-level route, so `admin_api_key`
+            # authorizes nothing here (Python's normal endpoints demand `api_key`
+            # alone too); `--admin-api-key` alone keeps the listener open, as it
+            # does there.
+            api_key=server_args.api_key,
         )
 
         # Multimodal models must have a native Rust pipeline — there is no Python
@@ -533,16 +517,13 @@ class RustServer:
         self.server.wait_request(timeout_ms)
 
     def close(self) -> None:
-        """Stop the embedded server, finishing a `/metrics` scrape that is still
-        inside this interpreter.
+        """Stop the embedded server.
 
-        With `--enable-metrics` the Rust listener calls back into Python here, so
-        the server has to be stopped while this interpreter can still hand the GIL
-        back — not when it is finalizing, where the only thing left to do is wait
-        for a lock another thread is holding. The scheduler's exit path calls this
-        (`run_scheduler_process`'s `finally`); the extension registers the same
-        call at interpreter exit for a server nobody owns. Idempotent, so the two
-        (and a drop) can all happen.
+        A `/metrics` scrape in flight is a Rust file read and never touches this
+        interpreter, so shutdown is a bounded join with the GIL handed back —
+        nothing left to drain. The scheduler's exit path calls this
+        (`run_scheduler_process`'s `finally`). Idempotent, so this and a drop can
+        both happen.
         """
         self.server.shutdown()
 

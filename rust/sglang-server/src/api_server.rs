@@ -5,9 +5,11 @@
 //! `http_server.generate_request`; `/server_info` reuses it for one control result.
 mod anthropic;
 pub mod app;
+mod auth;
 mod common;
 mod disaggregation;
 mod frame;
+mod grafana_live;
 mod guard;
 mod log;
 pub(crate) mod metrics;

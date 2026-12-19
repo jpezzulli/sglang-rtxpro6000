@@ -24,7 +24,7 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use crate::message::config::{
-    DefaultSamplingParams, DisaggregationMode, MmFamily, MmResample, MmSpec, ModelConfig,
+    ApiKey, DefaultSamplingParams, DisaggregationMode, MmFamily, MmResample, MmSpec, ModelConfig,
     RuntimeConfig, RustServerServerArgs, ServerArgs,
 };
 use crate::utils::{logging, runtime};
@@ -84,11 +84,10 @@ struct Server {
 }
 
 impl Server {
-    /// Stop the runtime and drain any scrape inside the interpreter, handing the
-    /// GIL back for the whole wait: the gate's drain is exactly the render that
-    /// needs the lock, and waiting for it while holding that lock is a cycle — the
-    /// join timeout no longer bounds it, because a drain must not let a render
-    /// escape into interpreter finalization.
+    /// Stop the runtime, handing the GIL back for the whole join: an api worker
+    /// still finishing a `/metrics` scrape no longer needs the interpreter at
+    /// all, but the worker join is bounded, not instant, and holding the lock
+    /// across it would park every other Python thread for that long.
     fn stop(&self, py: Python<'_>) {
         py.detach(|| self.rt.request_shutdown());
     }
@@ -97,11 +96,10 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         // The teardown the scheduler actually takes: the pyclass is released by a
-        // thread state that already holds the GIL, so the same `stop` runs here —
-        // this is the only place the drain can happen before the Rust fields drop.
-        // On an interpreter that is already finalizing (no `atexit` hook ran) the
-        // token is unavailable and the plain join is enough: the renders refuse a
-        // finalizing interpreter themselves, so the gate drains on its own.
+        // thread state that already holds the GIL, so the same `stop` runs here.
+        // On an interpreter that is already finalizing the token is unavailable
+        // and the plain join is enough — nothing a scrape does reaches Python
+        // anymore, so there is nothing left to drain.
         if Python::try_attach(|py| self.stop(py)).is_none() {
             self.rt.request_shutdown();
         }
@@ -121,30 +119,45 @@ impl Server {
         from_scheduler_cap = 8192,
         channel_cap = 8192,
         cores = None,
-        metrics_provider = None,
+        metrics_dir = None,
+        api_key = None,
     ))]
     // pyo3 `#[new]` constructor: the wide arg list is the Python-facing boot
     // surface (all optional overrides), not a call-site ergonomics problem.
     #[allow(clippy::too_many_arguments)]
     fn start(
-        py: Python<'_>,
+        _py: Python<'_>,
         server_args: ServerArgs,
         http_addr: Option<String>,
         to_scheduler_cap: usize,
         from_scheduler_cap: usize,
         channel_cap: usize,
         cores: Option<Vec<usize>>,
-        // `--enable-metrics` only: a no-argument callable returning
-        // `(exposition_bytes, content_type)`, i.e. Python's own rendering of the
-        // scheduler's multiprocess samples. Handed to the api server as `/metrics`
-        // and never called here, so nothing about a scrape reaches request handling.
-        metrics_provider: Option<Py<PyAny>>,
+        // `--enable-metrics` only: the configured `PROMETHEUS_MULTIPROC_DIR`,
+        // already set (and already fed by the scheduler's writers) when metrics
+        // are on. The api server reads those files itself for `/metrics` — no
+        // callback, no interpreter on the scrape path — and nothing about a
+        // scrape reaches request handling. A dir that cannot be read fails
+        // scrapes, not boot: the Python mount raised per request too.
+        metrics_dir: Option<String>,
+        // `--api-key` only: the bearer token the listener enforces. A boot-time
+        // argument rather than a `ServerArgs` field on purpose — that pyclass is
+        // readable from Python and is the dump `/server_info` is shaped out of,
+        // so a key there would be a key on the wire (see `api_server::auth`).
+        api_key: Option<String>,
     ) -> PyResult<Self> {
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
         // mistyped field when Python constructed it); only value checks remain.
         server_args
             .validate()
             .map_err(|e| value_error("server_args", e))?;
+        // The key becomes a boot decision, not a runtime surprise: a PD prefill
+        // node's KV bootstrap registry shares this listener and its KV peers carry
+        // no token, so that pair is refused here — before the port is bound.
+        let api_key = ApiKey::new(api_key);
+        server_args
+            .validate_api_key(&api_key)
+            .map_err(|e| value_error("api_key", e))?;
         // The HTTP listen address, tokenizer source/threads/shards all live in
         // `server_args`; resolve them from there so the scheduler doesn't re-pass
         // them. The explicit params stay as optional overrides (per-DP-rank port,
@@ -154,23 +167,6 @@ impl Server {
             .parse()
             .map_err(|e| value_error("bad http_addr", e))?;
 
-        // The `/metrics` renderer, wrapped where the interpreter is in hand.
-        // This is the one place the api server enters Python, and the one place a
-        // Python failure of the scrape becomes a log line: `try_attach` rather than
-        // `attach` so a scrape racing interpreter shutdown fails its own request
-        // instead of panicking on a GIL that is already going away.
-        let scrape = metrics_provider.map(|render| {
-            move || {
-                Python::try_attach(|py| {
-                    render
-                        .call0(py)
-                        .and_then(|scraped| scraped.extract(py).map_err(Into::into))
-                        .map_err(|e| format!("metrics renderer failed: {e}"))
-                })
-                .unwrap_or_else(|| Err("no python interpreter to scrape".to_string()))
-            }
-        });
-
         let cfg = RuntimeConfig {
             rust_server_args: RustServerServerArgs {
                 http_addr,
@@ -179,29 +175,20 @@ impl Server {
                 from_scheduler_cap,
                 channel_cap,
                 cores,
+                api_key,
             },
             server_args: std::sync::Arc::new(server_args),
         };
-        // The provider is built here, where the interpreter is still in hand, so
-        // its teardown handle can be handed to `atexit` before anything else owns
-        // the server.
-        let metrics = scrape.map(api_server::metrics::Provider::new);
-        let metrics_gate = metrics.as_ref().map(api_server::metrics::Provider::gate);
+        // The same `--enable-metrics` decision that names the dir also makes
+        // the request series this process has to contribute (see
+        // `api_server::metrics`): no dir, no route, no accountant, no
+        // per-request tracking anywhere.
+        let metrics = metrics_dir.map(|dir| {
+            api_server::metrics::Provider::new(dir)
+                .with_accountant(api_server::metrics::Accountant::new(&cfg.server_args))
+        });
         let rt =
             runtime::start(cfg, metrics).map_err(|e| value_error("runtime start failed", e))?;
-        if let Some(gate) = metrics_gate.as_ref() {
-            // Pre-finalization cleanup, for the server nobody closes: `atexit`
-            // runs in a normal frame, where the GIL can be handed back and the
-            // drain can therefore finish a scrape that is already in the
-            // interpreter — a `Drop` during finalization can only wait for it with
-            // the lock held, which is the hang. What the hook holds is the close
-            // handle, never the server, so registering it cannot keep a listener
-            // open past the owner's own teardown, and `close` is idempotent, so
-            // the hook, `close` and the drop can all happen.
-            let handle = Py::new(py, api_server::metrics::CloseHandle(gate.clone()))?;
-            py.import("atexit")?
-                .call_method1("register", (handle.bind(py).getattr("close")?,))?;
-        }
         Ok(Self { rt })
     }
 
@@ -322,11 +309,9 @@ impl Server {
     /// Signal all threads to stop (best effort). Idempotent, and safe to call
     /// from a teardown hook: a second call finds nothing left to do.
     ///
-    /// The join runs with the GIL released, and the `/metrics` gate is closed
-    /// ahead of it: an in-flight scrape waits on that same GIL on the blocking
-    /// pool and the api runtime cannot drop until it returns, so holding the lock
-    /// here would stall teardown for the whole join timeout — and abandoning the
-    /// wait instead would let the render survive into interpreter finalization.
+    /// The join runs with the GIL released. A `/metrics` scrape in flight is
+    /// plain Rust file IO and cannot wait on the interpreter, so the join
+    /// timeout alone bounds it.
     fn shutdown(&self, py: Python<'_>) {
         self.stop(py);
     }

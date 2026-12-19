@@ -54,12 +54,6 @@ pub struct Runtime {
     /// MM results parked between a worker's `MmEncoded` and the scheduler drain
     /// (`Server.take_mm`).
     pub mm_sidecar: crate::multi_modality::sidecar::Sidecar,
-    /// The `/metrics` teardown gate, `None` on a server started without
-    /// `--enable-metrics` (nothing can then enter Python from the api server).
-    /// Held here so stopping the server closes it ahead of joining the threads;
-    /// only the gate is kept, not the provider, so no `PyObject` is reachable
-    /// from a teardown that has to hand the GIL back.
-    metrics_gate: Option<Arc<metrics::Gate>>,
     /// Worker join handles, joined by `request_shutdown` / `Drop`.
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// The single shutdown sender.
@@ -92,14 +86,12 @@ impl Runtime {
 
     /// Stop the runtime and join every worker thread (with a bounded wait).
     ///
-    /// The gate goes first: it stops new scrapes and waits out the one already
-    /// inside the interpreter, so no render is left in Python — or in front of the
-    /// api runtime's blocking pool — once this returns. Callers holding the GIL
-    /// must release it for the duration (`Server::shutdown`, the `Server` `Drop`).
+    /// A `/metrics` scrape in flight is pure Rust file IO: it finishes on its
+    /// own, and the join below waits it out — there is no interpreter hand-off
+    /// left anywhere on the scrape path. Callers holding the GIL must still
+    /// release it for the duration (`Server::shutdown`, the `Server` `Drop`),
+    /// because the join is a join.
     pub fn request_shutdown(&self) {
-        if let Some(gate) = &self.metrics_gate {
-            gate.close();
-        }
         drop(self.shutdown_tx.lock().unwrap().take());
         // Idempotent: a `Drop` after an explicit shutdown finds nothing to join.
         let handles = std::mem::take(&mut *self.threads.lock().unwrap());
@@ -120,15 +112,17 @@ impl Drop for Runtime {
 /// Boot the whole frontend. Returns once threads are spawned (non-blocking).
 /// `Err` on a startup misconfiguration (e.g. no tokenizer for a non-skip server).
 ///
-/// `scrape` is the `/metrics` renderer (see `api_server::metrics`) for the api
-/// server to mount; `None` leaves the route off entirely.
+/// `scrape` is the `/metrics` provider — the multiprocess dir and the request
+/// series (see `api_server::metrics`) for the api server to mount; `None`
+/// leaves the route off entirely.
 pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Runtime, String> {
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
     let mut threads = Vec::new();
     let plan = plan_cores(&cfg);
-    // Cloned out before the provider moves into the api runtime, so what the
-    // teardown holds is the gate alone — no `PyObject`, no callback.
-    let metrics_gate = scrape.as_ref().map(metrics::Provider::gate);
+    // The request series: the detok shards are the only writers,
+    // so they get the handle directly and no request has to find it through a
+    // global. `None` (metrics off) and no shard keeps a tracker at all.
+    let accountant = scrape.as_ref().and_then(|p| p.accountant()).cloned();
 
     // --- rings (Rust ↔ Python) ---
     let (to_scheduler_tx, to_scheduler_rx): (ToSchedulerTx, ToSchedulerRx) =
@@ -179,10 +173,19 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
         skip_tokenizer_init,
     )?;
     // The `TextTokenizer` view of it, shared by the tokenizer pool and the MM
-    // worker path (which encodes the placeholder-expanded prompt itself).
-    let text_tokenizer: Option<Arc<dyn tokenizer::TextTokenizer>> = dyn_tokenizer
-        .as_ref()
-        .map(|t| Arc::new(tokenizer::DynamoTokenizer::new(t.clone())) as _);
+    // worker path (which encodes the placeholder-expanded prompt itself). The
+    // pool additionally gets the opt-in rendered-prompt token reuse (see
+    // `tokenizer::prefix_cache`); one backend — one token budget — per server.
+    let text_tokenizer: Option<Arc<dyn tokenizer::TextTokenizer>> =
+        dyn_tokenizer.as_ref().map(|t| {
+            tokenizer::prefix_cache::text_backend(
+                t,
+                // The same source `load_tokenizer` used; empty is skip-only.
+                (!cfg.server_args.tokenizer_path.is_empty())
+                    .then_some(&*cfg.server_args.tokenizer_path),
+                cfg.server_args.revision.as_deref(),
+            )
+        });
 
     // Shared: MM workers park, the Python drain pops.
     let mm_sidecar: crate::multi_modality::sidecar::Sidecar = Default::default();
@@ -207,6 +210,7 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
                 detokenizer_rxs.next().unwrap(),
                 backend.clone(),
                 abort_tx.clone(),
+                accountant.clone(),
             )
         });
     }
@@ -334,6 +338,9 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
                     response_activity,
                     shutdown_rx,
                     scrape,
+                    // The launch api key, moved out of the config so the value
+                    // exists only inside the request gate from here.
+                    cfg.rust_server_args.api_key,
                 ))
             })
             .expect("spawn api runtime");
@@ -347,7 +354,6 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
         from_mm_worker_tx: tok_manager_tx,
         tokenizer: text_tokenizer,
         mm_sidecar,
-        metrics_gate,
         threads: Mutex::new(threads),
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
     })
@@ -538,9 +544,10 @@ mod tests {
 
     /// Regression: `GET /metrics` on the served listener. The Rust frontend owns
     /// the port the Python api-server used to serve Prometheus on, so the scrape
-    /// has to answer here — with the provider `RustServer.launch` hands over when
-    /// `--enable-metrics` is set — and stay a 404 when metrics are off. Through
-    /// `serve`, so it is the assembled router under test, not just the module's.
+    /// has to answer here — rendering the multiprocess dir the provider names,
+    /// handed over when `--enable-metrics` is set — and stay a 404 when metrics
+    /// are off. Through `serve`, so it is the assembled router under test, not
+    /// just the module's.
     #[test]
     fn metrics_route_follows_the_scrape_provider() {
         use std::io::{Read, Write};
@@ -578,16 +585,17 @@ mod tests {
             "metrics off must leave the route unmounted: {off}"
         );
 
-        let on = boot(Some(metrics::Provider::new(|| {
-            Ok((
-                b"# help\nsglang_prometheus_scraped 1\n".to_vec(),
-                "text/plain; version=0.0.4; charset=utf-8".to_string(),
-            ))
-        })));
+        let dir = metrics::multiproc::test_support::temp_metrics_dir("runtime-route");
+        std::fs::write(
+            dir.join("counter_1.db"),
+            metrics::multiproc::test_support::counter_db("sglang_prometheus_scraped", 1.0),
+        )
+        .unwrap();
+        let on = boot(Some(metrics::Provider::new(dir)));
         assert!(
             on.starts_with("HTTP/1.1 200")
-                && on.contains("content-type: text/plain; version=0.0.4")
-                && on.contains("sglang_prometheus_scraped 1"),
+                && on.contains("content-type: text/plain; version=1.0.0")
+                && on.contains("sglang_prometheus_scraped_total 1.0"),
             "the scrape was not served: {on}"
         );
     }
@@ -596,13 +604,19 @@ mod tests {
     /// Releasing it is the ordinary teardown — nothing in the scheduler calls
     /// `Server.shutdown` — and the next launch binds that same port, so a listener
     /// still open behind the drop is an `EADDRINUSE` at the next startup. Checked
-    /// idle, with metrics off, and with a scrape still rendering: the worker join
-    /// is still synchronous and bounded, and the render is drained rather than
-    /// abandoned, so it is finished by the time the drop returns.
+    /// idle with metrics off; then, on a plain regular `.db` file and with a
+    /// one-shot test-only hand-off inside the reader (`test_sync`: bounded,
+    /// compiled only for tests, armed for this one file, no production
+    /// special-casing), with the scrape proven to be inside its file read at
+    /// the moment of the drop — the `entered` signal arriving is the fact of
+    /// it. The release is driven by shutdown itself, not a sleep: a weak
+    /// handle to the runtime's own shutdown sender says when `drop` has
+    /// reached `request_shutdown`, and only then does the pause lift. The
+    /// join is still synchronous and bounded, and the scrape finishes rather
+    /// than stranding anything.
     #[test]
     fn dropping_the_runtime_frees_the_port_at_once() {
-        use std::io::{Read, Write};
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::io::Write;
         use std::time::{Duration, Instant};
 
         let addr = {
@@ -628,45 +642,60 @@ mod tests {
         drop(boot(None));
         rebind("a server with metrics off");
 
-        let (entered_tx, entered_rx) = flume::unbounded::<()>();
-        let finished = Arc::new(AtomicBool::new(false));
-        let rt = boot(Some(metrics::Provider::new({
-            let finished = finished.clone();
-            move || {
-                entered_tx.send(()).ok();
-                // Finite, and it ends on its own — as `generate_latest` does when
-                // the interpreter hands the lock back.
-                std::thread::sleep(Duration::from_millis(250));
-                finished.store(true, Ordering::SeqCst);
-                Ok((Vec::new(), "text/plain".to_string()))
-            }
-        })));
+        let dir = metrics::multiproc::test_support::temp_metrics_dir("runtime-drop");
+        std::fs::write(
+            dir.join("counter_1.db"),
+            metrics::multiproc::test_support::counter_db("fed", 1.0),
+        )
+        .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let armed_file = dir.join("counter_1.db");
+        metrics::multiproc::test_sync::arm(armed_file, entered_tx, release_rx);
+        let rt = boot(Some(metrics::Provider::new(dir)));
+
         let client = std::thread::spawn(move || {
             let mut conn = std::net::TcpStream::connect(addr).expect("connect");
             conn.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
                 .unwrap();
             conn.flush().unwrap();
-            // The handler is aborted with the shutdown, so the answer may not come
-            // back: only the drain, the timing and the port below are under test.
+            // The handler is aborted with the shutdown, so the answer may not
+            // come back: only the timing and the port below are under test.
             let mut response = String::new();
-            let _ = conn.read_to_string(&mut response);
+            let _ = std::io::Read::read_to_string(&mut conn, &mut response);
         });
+
         entered_rx
-            .recv()
-            .expect("the scrape never reached the provider");
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the scrape never reached the reader");
+
+        // The observable mark of "the drop has begun": `request_shutdown`
+        // drops the runtime's sole shutdown sender, after which a weak
+        // handle to it can no longer upgrade. Release only on that signal —
+        // bounded by the same deadline the pause itself answers to.
+        let shutdown_weak = rt.shutdown_tx.lock().unwrap().as_ref().unwrap().downgrade();
+        let releaser = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                // Each upgrade's strong ref is dropped on the spot: holding
+                // one would itself keep the channel — and shutdown — alive.
+                if shutdown_weak.upgrade().is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(release_tx);
+        });
 
         let started = Instant::now();
         drop(rt);
         let elapsed = started.elapsed();
+        releaser.join().unwrap();
 
         rebind("a server dropped with a scrape in flight");
         assert!(
-            finished.load(Ordering::SeqCst),
-            "the drop returned with a render still inside the interpreter"
-        );
-        assert!(
             elapsed < Duration::from_secs(2),
-            "the drop waited {elapsed:?} on the in-flight scrape (the join timeout?)"
+            "the drop waited {elapsed:?} on the in-flight scrape (the join timeout?)",
         );
         client.join().unwrap();
     }

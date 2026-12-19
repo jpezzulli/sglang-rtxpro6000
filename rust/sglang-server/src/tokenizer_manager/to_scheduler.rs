@@ -361,15 +361,22 @@ impl Intake {
     /// Register the response sink with the owning detok shard (by id) so the response
     /// has a home. Carries the per-request detok flags — `return_text_in_logprobs`
     /// (decode logprob text on this shard) and `no_stop_trim` (keep the matched
-    /// stop in the output) — so the shard needs no back-reference to the request.
+    /// stop in the output) — so the shard needs no back-reference to the request,
+    /// plus the submission clock and the client's own `stream` flag for the
+    /// request series the shard accounts.
+    ///
+    /// `streaming` is read from the request, not from the `stream` the handler
+    /// passed to `submit`: that one only picks the error shape, and
+    /// `/v1/responses`/`/v1/messages always send `false` there.
     /// Returns `false` if the shard is gone.
     fn register_detok(&self, req: &Request) -> bool {
-        let (decode_logprob_text, no_stop_trim) = match &req.kind {
+        let (decode_logprob_text, no_stop_trim, streaming) = match &req.kind {
             RequestKind::Generate(g) => (
                 g.return_text_in_logprobs.unwrap_or(false),
                 g.sampling_params.no_stop_trim,
+                g.stream,
             ),
-            RequestKind::Control(_) | RequestKind::Detokenize { .. } => (false, false),
+            RequestKind::Control(_) | RequestKind::Detokenize { .. } => (false, false, false),
         };
         self.senders
             .detok_for(&req.rid)
@@ -378,6 +385,8 @@ impl Intake {
                 sink: req.sink.clone(),
                 decode_logprob_text,
                 no_stop_trim,
+                start: req.start,
+                streaming,
             })
             .is_ok()
     }
@@ -527,6 +536,18 @@ impl Intake {
                 return;
             }
         };
+
+        // Chat's `return_token_ids` / `return_prompt_token_ids` want the FINAL
+        // prompt ids, so this is the one place that can hand them over: every
+        // path (client ids, the tokenizer pool, an MM-expanded prompt) converges
+        // here after the pre-send length checks. MOVING `input_ids` is free —
+        // `ids` above is already the serialized wire copy — and nothing new is
+        // sent to the scheduler. No cell (every other caller) pays nothing.
+        if let RequestKind::Generate(g) = &mut req.kind
+            && let Some(cell) = &g.prompt_token_ids
+        {
+            let _ = cell.set(g.input_ids.take().unwrap_or_default());
+        }
 
         if !self
             .to_scheduler_tx
@@ -860,6 +881,8 @@ mod tests {
             rid: id.to_string().into(),
             state: RequestState::Received,
             sink: ResponseSink::Local(tx),
+            // Metrics timing anchor (see `Request::start`).
+            start: std::time::Instant::now(),
             kind: RequestKind::Generate(Box::new(GenerateRequest {
                 rid: id.to_string().into(),
                 input_ids: Some(vec![1, 2, 3]),
@@ -1093,6 +1116,35 @@ mod tests {
         );
     }
 
+    /// Chat's opt-in prompt-id cell is filled with the FINAL `input_ids` at the
+    /// ring hand-off, and the ids are MOVED there — the scheduler's own copy
+    /// rides the already-serialized `ids` cell, so neither side loses them.
+    #[test]
+    fn push_to_ring_hands_the_final_prompt_ids_to_the_requested_cell() {
+        let (mut intake, _detok_rx, consumer, _tm_tx, _mm_rx) = make_intake();
+        let cell = std::sync::Arc::new(std::sync::OnceLock::new());
+        let mut req = generate_req(40, SamplingParams::default());
+        if let RequestKind::Generate(g) = &mut req.kind {
+            g.input_ids = Some(vec![7, 8, 9]);
+            g.prompt_token_ids = Some(cell.clone());
+        }
+
+        intake.drive(req);
+
+        assert_eq!(cell.get(), Some(&vec![7, 8, 9]), "the cell got the ids");
+        let batch = consumer.drain(8);
+        assert_eq!(batch.headers.len(), 1, "one request on the ring");
+        let expected: Vec<u8> = [7i64, 8, 9]
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
+        assert_eq!(
+            batch.ids[0].as_ref(),
+            expected.as_slice(),
+            "the wire kept its own copy of the ids"
+        );
+    }
+
     /// A `Detokenize` request terminates at the detok stage, and the shard must
     /// see its `Register` BEFORE its `Decode` — the shard delivers the result
     /// through the sink registered under that rid, so a `Decode` that arrives
@@ -1107,6 +1159,8 @@ mod tests {
             rid: "41".into(),
             state: RequestState::Received,
             sink: ResponseSink::Local(tx),
+            // Metrics timing anchor (see `Request::start`).
+            start: std::time::Instant::now(),
             kind: RequestKind::Detokenize {
                 token_ids: vec![7, 8, 9],
             },
@@ -1145,6 +1199,8 @@ mod tests {
             rid: "43".into(),
             state: RequestState::Received,
             sink: ResponseSink::Local(tx),
+            // Metrics timing anchor (see `Request::start`).
+            start: std::time::Instant::now(),
             kind: RequestKind::Detokenize {
                 token_ids: vec![1, -1],
             },
@@ -1437,6 +1493,8 @@ mod tests {
             rid: rid.to_string().into(),
             state: RequestState::Received,
             sink: ResponseSink::Local(tx),
+            // Metrics timing anchor (see `Request::start`).
+            start: std::time::Instant::now(),
             kind: RequestKind::Generate(Box::new(GenerateRequest {
                 rid: rid.to_string().into(),
                 text: Some("<image> hi".into()),
