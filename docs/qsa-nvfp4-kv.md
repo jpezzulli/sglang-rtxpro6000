@@ -26,6 +26,33 @@ draft layers. Compressed index keys and recurrent state retain their own
 host pools. Capacity depends on all of these pools; check model quality
 with representative prompts before changing the default KV precision.
 
+### Experimental SM120 direct attention
+
+Set `SGLANG_QSA_NATIVE_FP4=decode` for decode and speculative paged rows,
+`prefill` for prefix chunks or `all` for both. Unset it for the gather path.
+The direct kernel requires BF16 queries, 24 query heads, 2 KV heads, D=256
+and up to 2,051 index columns for prefix chunks. Paged rows accept up to
+2,059 columns to include the W8 draft tail when MTP shares indices.
+Fresh prefill still uses the original K/V. The kernel maps logical
+positions to slots via `req_to_token`; it reads
+the global scales on the GPU, including during graph replay.
+
+Adapted from [ZenQSA](https://github.com/ZenCompute/ZenQSA/tree/bf89d02d8df398eba1b29309b5b0bba63527b74f)
+and [Quasar](https://github.com/Lesilva/quasar/tree/d4aeb2b0737c0a09a96cd03eb58643fe0b6c109f).
+QK uses two NVFP4 terms per query with FP32 accumulation. V is unpacked
+on chip for FP16 PV. Unlike ZenQSA's tile union, each warp walks one row
+and one 12-head group; shared positions may be reread across queries.
+While the current K/V tile is in flight, each lane resolves the physical
+slot for the next tile in its split, following Quasar's `resolve_tile`.
+This uses the existing packed buffers and preserves the reduction order.
+Split-K targets four blocks per SM across both KV heads, capped at 32
+splits and one split per 32-position tile. The captured query shape fixes
+the split count during graph replay. Different batch or padding sizes can
+change the FP32 reduction order and the rounded output. Short prefix chunks
+may allocate extra partial results; sufficiently large chunks skip the merge.
+Check numerical error and graph replay with
+`python -m pytest test/registered/kernels/test_qsa_native_fp4.py`.
+
 Run `python test/registered/kernels/test_qsa_nvfp4_hicache.py` on SM120.
 For a server-level check, use a small test-only `--max-total-tokens` cap,
 `--hicache-write-policy write_through`, and a context length below the cap.

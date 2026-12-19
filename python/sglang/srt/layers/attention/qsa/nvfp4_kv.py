@@ -7,7 +7,7 @@ The NVFP4 recipe stores each full-attention layer as packed E2M1 pairs
 block scale per 16 elements ``[slots, heads, dim/16]``; a value is
 ``e2m1 * block_scale * global_scale`` (flashinfer ``nvfp4_kv_quantize``).
 
-QSA never reads the pool directly: decode/verify/draft gather the selected
+In the default path, decode/verify/draft gather the selected
 top-k rows into a scratch, and prefix chunk-prefill gathers the whole context
 into a packed tensor.  These kernels do the same gathers but dequantize on the
 way, so the scratch keeps its FP8 (or BF16) dtype and every downstream kernel
@@ -22,40 +22,56 @@ import triton.language as tl
 
 
 @triton.jit
-def _e2m1_to_f32(nib):
-    # nib: 4-bit code, bit 3 = sign, bits 2..1 = exponent, bit 0 = mantissa.
-    # Magnitudes 0,.5,1,1.5,2,3,4,6 as exact piecewise-linear fp32 math
-    # (tl.exp2 may lower to ex2.approx and miss the last bit).
-    m = (nib & 7).to(tl.float32)
-    val = tl.where(m < 4.0, 0.5 * m, tl.where(m < 6.0, m - 2.0, 2.0 * m - 8.0))
-    return tl.where((nib & 8) != 0, -val, val)
-
-
-@triton.jit
 def _dequant_rows(
     data, sf, rows, row_mask, head, g, heads: tl.constexpr, dim: tl.constexpr, dims
 ):
     # rows: [R] slot ids; returns [R, dim] float32.
-    mask = row_mask[:, None] & (dims[None, :] < dim)
+    pairs = tl.arange(0, dims.shape[0] // 2)
+    mask = row_mask[:, None] & (pairs[None, :] < dim // 2)
     byte = tl.load(
         data
         + rows[:, None] * (heads * (dim // 2))
         + head * (dim // 2)
-        + dims[None, :] // 2,
+        + pairs[None, :],
         mask=mask,
         other=0,
     )
-    nib = (byte >> ((dims[None, :] % 2) * 4).to(tl.uint8)) & 15
+    # Four packed bytes per register; each conversion yields low/high FP16.
+    packed = tl.inline_asm_elementwise(
+        """{
+        .reg .b8 b<4>;
+        mov.b32 {b0,b1,b2,b3}, $4;
+        cvt.rn.f16x2.e2m1x2 $0, b0;
+        cvt.rn.f16x2.e2m1x2 $1, b1;
+        cvt.rn.f16x2.e2m1x2 $2, b2;
+        cvt.rn.f16x2.e2m1x2 $3, b3;
+        // Match the software decoder's positive zero for E2M1 code 8.
+        .reg .b32 zero;
+        mov.b32 zero, 0;
+        add.rn.f16x2 $0, $0, zero;
+        add.rn.f16x2 $1, $1, zero;
+        add.rn.f16x2 $2, $2, zero;
+        add.rn.f16x2 $3, $3, zero;
+        }""",
+        constraints="=r,=r,=r,=r,r",
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=4,
+        args=[byte],
+    )
+    lo = packed.to(tl.uint16).to(tl.float16, bitcast=True)
+    hi = (packed >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
     scale = tl.load(
         sf
         + rows[:, None] * (heads * (dim // 16))
         + head * (dim // 16)
-        + dims[None, :] // 16,
+        + pairs[None, :] // 8,
         mask=mask,
         other=0,
     )
     scale = scale.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    return _e2m1_to_f32(nib) * scale * g
+    values = tl.join(lo.to(tl.float32) * scale, hi.to(tl.float32) * scale)
+    return tl.reshape(values, (rows.shape[0], dims.shape[0])) * g
 
 
 @triton.jit
@@ -133,7 +149,7 @@ def qwen_sparse_kv_extraction_compact_nvfp4_triton(
     """
     _, heads, half = k.shape
     dim = half * 2
-    block_topk = 16
+    block_topk = 8
     _compact_kv_nvfp4[(batch, heads, triton.cdiv(topk, block_topk))](
         k.view(torch.uint8),
         v.view(torch.uint8),
@@ -155,7 +171,7 @@ def qwen_sparse_kv_extraction_compact_nvfp4_triton(
         indices.stride(0),
         BLOCK_TOPK=block_topk,
         BLOCK_D=triton.next_power_of_2(dim),
-        num_warps=8,
+        num_warps=4,
     )
 
 
@@ -210,7 +226,7 @@ def nvfp4_gather_dequant(data, sf, g, index, out_dtype):
         dim,
         BLOCK_N=block_n,
         BLOCK_D=triton.next_power_of_2(dim),
-        num_warps=8,
+        num_warps=4,
     )
     return out
 

@@ -466,6 +466,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             else torch.float8_e4m3fn
         )
         self._kv_quant_method = False  # resolved lazily; False = not looked up yet
+        self._native_fp4 = os.environ.get("SGLANG_QSA_NATIVE_FP4", "")
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
         self.qsa_stall_diagnostics = (
@@ -1942,6 +1943,27 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
             (1, 0),
         ).contiguous()
+        if (
+            getattr(self, "_native_fp4", "") in ("prefill", "all")
+            and save_kv_cache
+            and any(prefix_lens)
+            and sum(extend_lens) == num_valid_rows
+            and len(extend_lens) == len(forward_batch.req_pool_indices)
+        ):
+            from sglang.srt.layers.attention.qsa.native_fp4 import native_attention
+
+            output = native_attention(
+                q,
+                self._nvfp4_view(layer),
+                topk_indices,
+                self.req_to_token_pool.req_to_token,
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                layer.scaling,
+                cu_seqlens_q,
+            )
+            if output is not None:
+                return self._pad_extend_output(output, num_output_rows)
         if not any(prefix_lens):
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
@@ -2258,6 +2280,24 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         metadata = self._resolve_metadata(forward_batch)
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        if nvfp4 is not None and getattr(self, "_native_fp4", "") in ("decode", "all"):
+            from sglang.srt.layers.attention.qsa.native_fp4 import native_attention
+
+            output = native_attention(
+                q,
+                nvfp4,
+                topk_indices,
+                self.req_to_token_pool.req_to_token,
+                (
+                    metadata.row_req_pool_indices
+                    if metadata.row_req_pool_indices is not None
+                    else forward_batch.req_pool_indices
+                ),
+                metadata.sequence_lengths,
+                layer.scaling,
+            )
+            if output is not None:
+                return output.flatten(1)
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             return self._forward_trtllm_sparse(
