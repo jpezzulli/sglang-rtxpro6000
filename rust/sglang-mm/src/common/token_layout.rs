@@ -100,35 +100,69 @@ pub fn apply_layout(
 /// Build the simplest layout: each occurrence of `placeholder_id` in `ids`
 /// becomes `counts[i]` copies (i-th occurrence ↔ i-th media item). Errs when
 /// the occurrence count and `counts` disagree.
+///
+/// `image_slots` disambiguates placeholders that also appear as literal text
+/// tokens (a quoted `<image>` in user text survives tokenization with the same
+/// id). `Some(mask)` is indexed by *every* occurrence of `placeholder_id` in
+/// `ids`: `true` expands as a media item (true occurrences, in order, consume
+/// `counts`), `false` leaves that token untouched in the text. Requires
+/// `mask.len()` == occurrence count and exactly `counts.len()` true entries.
+/// `None` keeps the original all-occurrences behavior.
 pub fn layout_by_placeholder(
     ids: &[i32],
     placeholder_id: i32,
     counts: &[usize],
+    image_slots: Option<&[bool]>,
 ) -> Result<TokenLayout, String> {
     let found = ids.iter().filter(|&&id| id == placeholder_id).count();
-    if found != counts.len() {
-        return Err(format!(
-            "prompt has {found} media placeholder(s) but {} media item(s)",
-            counts.len()
-        ));
+    match image_slots {
+        None => {
+            if found != counts.len() {
+                return Err(format!(
+                    "prompt has {found} media placeholder(s) but {} media item(s)",
+                    counts.len()
+                ));
+            }
+        }
+        Some(mask) => {
+            if mask.len() != found {
+                return Err(format!(
+                    "prompt has {found} media placeholder(s) but image_slots has {} entries",
+                    mask.len()
+                ));
+            }
+            let real = mask.iter().filter(|&&slot| slot).count();
+            if real != counts.len() {
+                return Err(format!(
+                    "image_slots marks {real} media placeholder(s) but {} media item(s)",
+                    counts.len()
+                ));
+            }
+        }
     }
     let mut segments = Vec::new();
     let mut text_start = 0;
     let mut item = 0;
+    let mut occurrence = 0;
     for (pos, &id) in ids.iter().enumerate() {
         if id == placeholder_id {
-            if text_start < pos {
-                segments.push(Segment::Text(text_start..pos));
+            // Literal (mask `false`) occurrences fall through into the text
+            // range that ends at the next real placeholder — token unchanged.
+            if image_slots.is_none_or(|mask| mask[occurrence]) {
+                if text_start < pos {
+                    segments.push(Segment::Text(text_start..pos));
+                }
+                segments.push(Segment::Media {
+                    item,
+                    pattern: TokenPattern::Repeat {
+                        id: placeholder_id,
+                        n: counts[item],
+                    },
+                });
+                item += 1;
+                text_start = pos + 1;
             }
-            segments.push(Segment::Media {
-                item,
-                pattern: TokenPattern::Repeat {
-                    id: placeholder_id,
-                    n: counts[item],
-                },
-            });
-            item += 1;
-            text_start = pos + 1;
+            occurrence += 1;
         }
     }
     if text_start < ids.len() {
@@ -144,9 +178,60 @@ mod tests {
     fn expand(ids: &[i32], placeholder: i32, counts: &[usize]) -> Result<ExpandedPrompt, String> {
         apply_layout(
             ids,
-            &layout_by_placeholder(ids, placeholder, counts)?,
+            &layout_by_placeholder(ids, placeholder, counts, None)?,
             counts.len(),
         )
+    }
+
+    /// Masked mode: only `true` occurrences expand; literal ones stay text.
+    fn expand_masked(
+        ids: &[i32],
+        placeholder: i32,
+        counts: &[usize],
+        image_slots: &[bool],
+    ) -> Result<ExpandedPrompt, String> {
+        apply_layout(
+            ids,
+            &layout_by_placeholder(ids, placeholder, counts, Some(image_slots))?,
+            counts.len(),
+        )
+    }
+
+    #[test]
+    fn image_slots_mask_expands_only_real_occurrences() {
+        // [7, PAD, 8, PAD, 9, PAD, 0]: occurrences 0 and 2 are real images,
+        // occurrence 1 is a quoted `<image>` token in user text. Unequal
+        // expansion lengths (3 then 1) also pin item ↔ mask order.
+        let e = expand_masked(&[7, 1, 8, 1, 9, 1, 0], 1, &[3, 1], &[true, false, true]).unwrap();
+        assert_eq!(e.input_ids, vec![7, 1, 1, 1, 8, 1, 9, 1, 0]);
+        assert_eq!(e.offsets, vec![(1, 3), (7, 7)]);
+    }
+
+    #[test]
+    fn image_slots_all_true_matches_unmasked() {
+        let masked = expand_masked(&[7, 1, 8, 1, 9], 1, &[2, 3], &[true, true]).unwrap();
+        let plain = expand(&[7, 1, 8, 1, 9], 1, &[2, 3]).unwrap();
+        assert_eq!(masked.input_ids, plain.input_ids);
+        assert_eq!(masked.offsets, plain.offsets);
+    }
+
+    #[test]
+    fn image_slots_all_false_leaves_prompt_untouched() {
+        let e = expand_masked(&[7, 1, 9], 1, &[], &[false]).unwrap();
+        assert_eq!(e.input_ids, vec![7, 1, 9]);
+        assert!(e.offsets.is_empty());
+    }
+
+    #[test]
+    fn image_slots_bad_masks_err() {
+        // Mask length must match the occurrence count…
+        assert!(expand_masked(&[7, 1, 8, 1, 9], 1, &[2, 2], &[true, false, true]).is_err());
+        assert!(expand_masked(&[7, 1, 8, 1, 9], 1, &[2], &[true]).is_err());
+        // …and true entries must match the item count.
+        assert!(expand_masked(&[7, 1, 8, 1, 9], 1, &[2, 3], &[true, false]).is_err());
+        assert!(expand_masked(&[7, 1, 8, 1, 9], 1, &[2], &[true, true]).is_err());
+        // Mask mode still rejects zero-count items via apply_layout.
+        assert!(expand_masked(&[7, 1, 9], 1, &[0], &[true]).is_err());
     }
 
     #[test]
@@ -159,6 +244,7 @@ mod tests {
 
     #[test]
     fn count_mismatch_errs() {
+        // Unmasked (None) behavior unchanged.
         assert!(expand(&[7, 1, 9], 1, &[2, 3]).is_err());
         assert!(expand(&[7, 1, 1, 9], 1, &[2]).is_err());
     }

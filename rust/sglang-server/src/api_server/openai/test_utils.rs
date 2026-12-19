@@ -36,12 +36,27 @@ pub(super) fn senders() -> Senders {
 }
 
 pub(crate) fn chunk(rid: &str, text: &str, done: bool) -> ResponseItem {
+    chunk_counted(rid, text, done, 0, 0)
+}
+
+/// [`chunk`] with the scheduler's per-request counters set, so a `usage` test can
+/// tell a count the pipeline stated from one it never reported. Both are
+/// cumulative for the request — every frame of it repeats them.
+pub(crate) fn chunk_counted(
+    rid: &str,
+    text: &str,
+    done: bool,
+    cached_tokens: u32,
+    reasoning_tokens: u32,
+) -> ResponseItem {
     let output = ChunkEvent {
         rid: rid.into(),
         text: text.into(),
         token_ids: vec![1],
         prompt_tokens: 5,
         completion_tokens: 1,
+        cached_tokens,
+        reasoning_tokens,
         finish_reason: done.then(|| {
             serde_json::from_value(serde_json::json!({
                 "type": "stop",
