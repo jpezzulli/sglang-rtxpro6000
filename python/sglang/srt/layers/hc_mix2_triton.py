@@ -9,9 +9,14 @@
 # and `hc_norm_mix2` carry the donor's math, launch geometry (the pinned FP8
 # sweep values, which is the only weight format this fork resident-quantises)
 # and PDL ordering. The deviations, all deletions or a narrower gate:
-#   * the FUSE_APPLY / FUSE_GATE / FUSE_SHARED stages and the `after_normed`
-#     hook are not carried; they belong to the early-gate, combine_then_mix and
-#     shared-expert items, which are out of scope here;
+#   * FUSE_APPLY is carried -- the donor's K0 prologue, its exact gate formula
+#     (in CUDA's own `expf` and round-to-nearest division, so the applied row
+#     rounds where `hc_combine_apply_kernel` rounds it) and its bf16-rounded
+#     residual -- but reached without the donor's early gate: the caller hands `hc_norm_mix2` the `(block_output, gate_partials)`
+#     pair the split gate kernel had already produced (`apply_inputs`), and the
+#     partials are consumed by that very next launch. FUSE_GATE / FUSE_SHARED
+#     and the `after_normed` hook are not carried; they belong to the
+#     early-gate and shared-expert items, which are out of scope here;
 #   * only the donor's pinned `stats_mode="norm"` mode is carried, so K0 always
 #     materialises `normed` and K1 always reads it. The `inv_rms` buffer, the
 #     "stats"/"redundant" branches of K0/K1 and `SINGLE_TILE`/`READ_NORMED`/
@@ -50,7 +55,10 @@ three independent launches, each of which streams one thing:
 * K0 (grid = M * hc) -- one CTA per (row, branch): the sum of squares, the
   ``inv_rms`` it implies, the bf16 ``normed`` row chunk, and a slice of the
   fp32 split-K workspace cleared for K1's atomics. Folding the clear in here
-  is what keeps the graph free of a separate memset node.
+  is what keeps the graph free of a separate memset node. With ``apply_inputs``
+  the CTA first runs the *previous* HC boundary's combine apply on its own
+  branch slice (the donor's ``FUSE_APPLY`` stage), so the applied row is written
+  once, here, and never read back from memory.
 * K1 (grid = k_groups x n_blocks) -- ``BLOCK_G`` chunks of ``BLOCK_K`` columns
   against the matching ``w_down`` tile, accumulated in registers, scaled by the
   per-n fp32 row scale and pushed to ``t_raw`` with one device-scope atomic per
@@ -77,6 +85,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 from sglang.kernels.triton_pdl import PDL, pdl_at_exit, pdl_trigger, pdl_wait
 
@@ -190,9 +199,14 @@ def _hc_branch_stats_kernel(
     K,
     HS,
     eps,
+    apply_resid_ptr,
+    apply_block_ptr,
+    apply_part_ptr,
     HC: tl.constexpr,
     BLOCK_S: tl.constexpr,
     ZERO_BLOCK: tl.constexpr,
+    FUSE_APPLY: tl.constexpr = False,
+    PREV_SPLITS: tl.constexpr = 1,
     USE_PDL: tl.constexpr = False,
     PDL_AT_EXIT: tl.constexpr = False,
 ):
@@ -209,7 +223,45 @@ def _hc_branch_stats_kernel(
     # the weight latency overlaps the sum-of-squares reduction instead of
     # starting a second dependent round trip after it.
     mask_s = offs < HS
-    x = tl.load(x_ptr + base + offs, mask=mask_s, other=0.0).to(tl.float32)
+    if FUSE_APPLY:
+        # The previous boundary's combine apply, as the donor's FUSE_APPLY
+        # stage (aiueo52/sglang-rtxpro6000@5105985116eb00dea8e6138aabeb5363387cb9de,
+        # `_hc_branch_stats_kernel`). This CTA owns branch `c` of the row, which
+        # is exactly the slice the apply would have written, so the new residual
+        # is formed here and kept in registers instead of being stored by a
+        # separate kernel and read back. `x_ptr` is the applied row -- written
+        # out of place, once, so the caller's residual stays intact and the next
+        # combine still reads the row it expects. The gate is the split gate's
+        # own: sum this branch's PREV_SPLITS fp32 partial dots and apply the
+        # combine's exact 2 * sigmoid(total / HC) to them. Rounding the result
+        # to the storage dtype happens before the sum of squares below, because
+        # the unfused path stores the residual in that dtype and reads it back.
+        # The exponential and the two quotients are CUDA's own, not Triton's:
+        # `hc_combine_apply_kernel` computes `2.0f / (1.0f + math::exp(-total /
+        # kHcCount))` with expf and a correctly-rounded divide under normal
+        # (non-fast) math, and Triton's `tl.exp` / `/` can differ by an ulp
+        # there, which is exactly where the bf16 rounding of the residual flips.
+        # The eight partials are still accumulated by the same fp32 adds, in the
+        # same order, with ordinary FMA contraction.
+        total = 0.0
+        for ps in tl.static_range(PREV_SPLITS):
+            total += tl.load(apply_part_ptr + (m * PREV_SPLITS + ps) * HC + c)
+        hc_32 = tl.full((), float(HC), tl.float32)
+        one_32 = tl.full((), 1.0, tl.float32)
+        two_32 = tl.full((), 2.0, tl.float32)
+        sigmoid_arg = libdevice.div_rn(-total, hc_32)
+        a = libdevice.div_rn(two_32, one_32 + libdevice.exp(sigmoid_arg))
+        y = tl.load(apply_block_ptr + m * HS + offs, mask=mask_s, other=0.0).to(
+            tl.float32
+        )
+        r = tl.load(apply_resid_ptr + base + offs, mask=mask_s, other=0.0).to(
+            tl.float32
+        )
+        xb = (r + a * y).to(x_ptr.dtype.element_ty)
+        tl.store(x_ptr + base + offs, xb, mask=mask_s)
+        x = xb.to(tl.float32)
+    else:
+        x = tl.load(x_ptr + base + offs, mask=mask_s, other=0.0).to(tl.float32)
     w = tl.load(norm_w_ptr + c * HS + offs, mask=mask_s, other=0.0).to(tl.float32)
     inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / HS + eps)
     nrm = (x * inv_rms * (1.0 + w)).to(normed_ptr.dtype.element_ty)
@@ -498,6 +550,47 @@ def hc_norm_mix2_supported(
     return all(w.is_cuda and w.device == hyper_input.device for w in (w_down, w_up))
 
 
+def hc_apply_norm_mix2_supported(hs: int) -> bool:
+    """Whether `hc_norm_mix2` can absorb the previous boundary's combine apply.
+
+    K0 has to exist and has to materialise `normed` (both pinned in this port,
+    where the donor could sweep `stats_mode`), and one branch has to fit in one
+    tile, which is what lets the applied row stay in registers instead of being
+    written and read back inside the same kernel.
+    """
+    return _STATS_BLOCK >= hs
+
+
+def _apply_prologue(apply_inputs: Optional[tuple], hyper_input: torch.Tensor, hs: int):
+    """K0's apply arguments, from `(block_output, gate_partials)` or from None.
+
+    Returns `(x_for_k0, apply_resid, apply_block, apply_partials, fuse_apply,
+    prev_splits, applied)`. With no `apply_inputs` the three apply operands are
+    aliases of `hyper_input`: FUSE_APPLY is a constexpr, so the prologue's loads
+    are not even traced and the launch is the one this call had before. Passing
+    a row the prologue cannot serve raises rather than mixing the un-applied row
+    in silence.
+    """
+    if apply_inputs is None:
+        return hyper_input, hyper_input, hyper_input, hyper_input, False, 1, None
+    if not hc_apply_norm_mix2_supported(hs):
+        raise RuntimeError(
+            "hc_norm_mix2: this config cannot absorb the apply (one branch is "
+            f"wider than K0's tile); check hc_apply_norm_mix2_supported first"
+        )
+    gate_partials = apply_inputs[1]
+    applied = torch.empty_like(hyper_input)
+    return (
+        applied,
+        hyper_input,
+        apply_inputs[0],
+        gate_partials,
+        True,
+        gate_partials.shape[1],
+        applied,
+    )
+
+
 def hc_norm_mix2(
     hyper_input: torch.Tensor,
     norm_w: torch.Tensor,
@@ -508,6 +601,7 @@ def hc_norm_mix2(
     hs: int,
     s_down: Optional[torch.Tensor] = None,
     s_up: Optional[torch.Tensor] = None,
+    apply_inputs: Optional[tuple] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-branch Gemma RMSNorm followed by the gated low-rank mix.
 
@@ -521,6 +615,15 @@ def hc_norm_mix2(
     they are read off the resident Parameters. Every buffer is allocated per
     call, so two in-flight calls never share the split-K workspace and a
     captured graph keeps them in its own pool.
+
+    ``apply_inputs=(block_output, gate_partials)`` is the *previous* HC
+    boundary's combine, with the fp32 ``[M, 8, hc]`` partials of
+    ``hc_combine_gate``: K0 then applies that combine to ``hyper_input`` (which
+    is therefore the residual, not the combined row) before normalising it, and
+    the return grows to ``(mixed, normed, applied)`` -- ``applied`` being the
+    combined residual, written once and out of place. The two outputs are
+    unchanged when it is omitted; check ``hc_apply_norm_mix2_supported`` and
+    ``hc_norm_mix2_supported`` first.
     """
     rows, k = hyper_input.shape
     lowrank = w_down.shape[0]
@@ -547,8 +650,12 @@ def hc_norm_mix2(
             hc=hc,
             hs=hs,
             use_pdl=PDL,
+            apply_inputs=apply_inputs,
         )
     rows_pad = _HC_MIX2_MAX_ROWS
+    x_for_k0, apply_resid, apply_block, apply_part, fuse_apply, prev_splits, applied = (
+        _apply_prologue(apply_inputs, hyper_input, hs)
+    )
 
     mixed = torch.empty((rows, hs), dtype=hyper_input.dtype, device=device)
     normed = torch.empty_like(hyper_input)
@@ -556,7 +663,7 @@ def hc_norm_mix2(
     num_tasks = rows * hc
     zero_span = rows * lowrank
     _hc_branch_stats_kernel[(num_tasks,)](
-        hyper_input,
+        x_for_k0,
         norm_w,
         normed,
         t_raw,
@@ -565,9 +672,14 @@ def hc_norm_mix2(
         k,
         hs,
         eps,
+        apply_resid,
+        apply_block,
+        apply_part,
         HC=hc,
         BLOCK_S=_STATS_BLOCK,
         ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
+        FUSE_APPLY=fuse_apply,
+        PREV_SPLITS=prev_splits,
         USE_PDL=PDL,
         PDL_AT_EXIT=pdl_at_exit(device),
         launch_pdl=PDL,
@@ -593,6 +705,8 @@ def hc_norm_mix2(
         launch_pdl=PDL,
         num_warps=_FP8_DOWN_WARPS,
     )
+    # K2 measured faster at 8 warps than 4 only when it folds the combine's
+    # apply (RTX PRO 6000 paired replay); the non-fused call keeps 4.
     _hc_up_kernel[(triton.cdiv(hs, _FP8_BLOCK_J),)](
         normed,
         w_up,
@@ -612,6 +726,8 @@ def hc_norm_mix2(
         USE_PDL=PDL,
         PDL_AT_EXIT=pdl_at_exit(device),
         launch_pdl=PDL,
-        num_warps=_FP8_UP_WARPS,
+        num_warps=8 if fuse_apply else _FP8_UP_WARPS,
     )
+    if apply_inputs is not None:
+        return mixed, normed, applied
     return mixed, normed
