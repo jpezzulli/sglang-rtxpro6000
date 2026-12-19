@@ -85,14 +85,16 @@ services:
       # Optional launcher-level reasoning-effort default (unset keeps the
       # recipe's qualified medium; per-request reasoning_effort still wins).
       PENNY_REASONING_EFFORT: ${PENNY_REASONING_EFFORT:-}
-      # The one native-MTP width selector: 'tiered' (the qualified default:
-      # block 8 at one running request, block 4 at two or more), 'adaptive'
-      # (the v3.0.2 policy: block 4 or 8 at one request under the existing
-      # hold, block 4 at two or more) or 'fixed-w4' (block 4 at every
-      # concurrency). Empty keeps the recipe's own default; the selection also
-      # sets the launch width, and an invalid value stops the launch. Only this
-      # Compose path selects the policy from the environment: a generated launch
-      # folder keeps PENNY_MTP_POLICY in its startup script instead.
+      # The one native-MTP width selector: 'tiered' (block 8 at one running
+      # request, block 4 at two or more), 'adaptive' (the v3.0.2 policy: block 4
+      # or 8 at one request under the existing hold, block 4 at two or more) or
+      # 'fixed-w4' (block 4 at every concurrency). One value picks the policy file
+      # and the launch width that carries it, and an invalid value stops the
+      # launch. Empty leaves the choice to the image: fixed-w4 on the single-GPU
+      # FR-Spec startup, tiered elsewhere and on an image predating that split.
+      # Only this Compose path selects the policy from the environment: a
+      # generated launch folder keeps PENNY_MTP_POLICY in its startup script
+      # instead.
       PENNY_MTP_POLICY: ${PENNY_MTP_POLICY:-}
       # Optional two-GPU experimental topology (TP1 qualified default).
       # TP_SIZE does not grant GPU access: the single-GPU device_ids
@@ -113,12 +115,27 @@ services:
       FLASHINFER_GDN_FP16_ACCUM_MMA: ${FLASHINFER_GDN_FP16_ACCUM_MMA:-}
       # Empty uses the recipe's default. Set false for serial tokenization.
       TOKENIZERS_PARALLELISM: ${TOKENIZERS_PARALLELISM:-}
-      # Capacity pair: unset means "the selected profile's recipe decides", so
-      # next-dflash2 gets its qualified 6/36 and the NEXTN recipes keep 4/24.
-      # A named value here is an explicit operator choice and still wins.
+      # Capacity pair: unset means "the selected profile's recipe decides", for
+      # the ranks being launched: the FR-Spec startup resolves its qualified 7/36
+      # on the single qualified device and 4/24 on every wider launch (an image
+      # predating that split uses the 4/24 it shipped with), next-dflash2 gets its
+      # qualified 6/36 and the plain Next recipe keeps 4/24. A named value here is
+      # an explicit operator choice and still wins.
       MAX_RUNNING_REQUESTS: ${MAX_RUNNING_REQUESTS:-}
       MAX_MAMBA_CACHE_SIZE: ${MAX_MAMBA_CACHE_SIZE:-}
       MAX_TOTAL_TOKENS: ${MAX_TOTAL_TOKENS:-}
+      # Optional Grafana Live push, off by default: the destination the Rust
+      # frontend pushes to, and the path of the file holding the Grafana-issued
+      # bearer token (the path, never the token: no Pennyroyal file and no command
+      # line carries the secret itself). Blank or unset on either line means no
+      # publisher. The path is the container's own and this file adds no mount, no
+      # service and no port for it, so the token file arrives on your own read-only
+      # bind -- and point PENNYROYAL_IMAGE at a Live-capable 3.3 image, since an
+      # image without the publisher just publishes nothing. A generated launch
+      # folder ignores this file: its run.sh forwards the same two names and takes
+      # the bind as one --volume line of its own. See configs/pennyroyal/GRAFANA-LIVE.md.
+      PENNY_GRAFANA_LIVE_URL: ${PENNY_GRAFANA_LIVE_URL:-}
+      PENNY_GRAFANA_LIVE_TOKEN_FILE: ${PENNY_GRAFANA_LIVE_TOKEN_FILE:-}
     volumes:
       - type: bind
         source: ${HOST_MODELS_ROOT:-./models}
