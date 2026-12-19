@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   archive:
-    if: github.repository == 'jpezzulli/sglang-rtxpro6000' && github.ref == 'refs/heads/pennyroyal-main-sm120-final'
+    if: github.repository_id == '1345516815' && github.repository_owner == 'jpezzulli' && github.ref == 'refs/heads/pennyroyal-main-sm120-final'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   label:
-    if: github.repository == 'jpezzulli/sglang-rtxpro6000'
+    if: github.repository_id == '1345516815' && github.repository_owner == 'jpezzulli'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
