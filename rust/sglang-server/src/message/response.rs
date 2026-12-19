@@ -154,6 +154,22 @@ pub struct BatchHeader {
     pub hidden_reqlens: Vec<u32>,
     #[serde(default)]
     pub hidden_poslens: Vec<u32>,
+    /// Prompt tokens served from the prefix cache, one per request — a per-request
+    /// TOTAL (a cumulative scalar, not a per-chunk delta), so a frame's value
+    /// stands for the whole request and must never be summed across its chunks.
+    /// `#[serde(default)]`: a producer that predates the column reads as 0 for
+    /// every request. APPENDED, never inserted: msgpack carries the header as a
+    /// positional array and `rmp_serde` rejects an array LONGER than the
+    /// decoder's struct (`LengthMismatch`), so a new column can only follow the
+    /// existing ones — and Python must pad an inactive family with its empty
+    /// columns so this one's position is never ambiguous (see `push_generation`).
+    #[serde(default)]
+    pub cached_tokens: Vec<u32>,
+    /// Tokens generated for reasoning, one per request; same carriage as
+    /// [`Self::cached_tokens`], and `--enable-cache-report` gates only the cache
+    /// number, never this one.
+    #[serde(default)]
+    pub reasoning_tokens: Vec<u32>,
 }
 
 /// Read a request's flat logprob column (`l` val/idx pairs) from `data` at cursors
@@ -255,8 +271,10 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
     if h.finish_reasons.len() != n || h.prompt_tokens.len() != n || h.tok_lens.len() != n {
         reject!()
     }
-    // The per-request extras columns are either absent (no request asked) or one
-    // entry per request — never partial.
+    // Every per-request column is either absent (nobody asked, or the producer
+    // predates it) or one entry per request — never partial. The counters are
+    // checked here too, so a producer that sent 3 counts for 5 requests fails the
+    // frame instead of silently pairing requests with the wrong cache hits.
     let per_req_ok = |c: &[u32]| c.is_empty() || c.len() == n;
     if !per_req_ok(&h.out_lp_lens)
         || !per_req_ok(&h.in_lp_lens)
@@ -265,6 +283,8 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
         || !per_req_ok(&h.out_tid_reqlens)
         || !per_req_ok(&h.in_tid_reqlens)
         || !per_req_ok(&h.hidden_reqlens)
+        || !per_req_ok(&h.cached_tokens)
+        || !per_req_ok(&h.reasoning_tokens)
     {
         reject!()
     }
@@ -438,6 +458,11 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
             token_ids,
             finish_reason: h.finish_reasons.get(i).cloned().flatten(),
             prompt_tokens: h.prompt_tokens.get(i).copied().unwrap_or(0),
+            // The request's own counters, read straight out of the columns: an
+            // absent column is 0, and NO arithmetic happens here — these are
+            // totals for the request, not this chunk's share of them.
+            cached_tokens: h.cached_tokens.get(i).copied().unwrap_or(0),
+            reasoning_tokens: h.reasoning_tokens.get(i).copied().unwrap_or(0),
             extras,
             // Listed explicitly, NOT `..Default::default()`: a new column added to
             // `ChunkEvent` and wired into the response must fail to compile here
@@ -541,6 +566,14 @@ pub struct ChunkEvent {
     pub finish_reason: Option<FinishReason>,
     /// Prompt token count for this request (constant across its chunks).
     pub prompt_tokens: u32,
+    /// Prompt tokens served from the prefix cache, for this request: arrives on
+    /// every chunk of it with the same value, and is a running total, so the
+    /// accumulator OVERWRITES it (`prompt_tokens` above is treated the same way).
+    /// Summing a request's chunks would double-count the cache.
+    pub cached_tokens: u32,
+    /// Tokens generated for reasoning so far, for this request — a running total
+    /// like [`Self::cached_tokens`], but it grows while the request reasons.
+    pub reasoning_tokens: u32,
     /// Decoded text **delta** for this chunk (empty in skip mode / on partial UTF-8),
     /// filled by the detok shard. `token_ids` doubles as `output_ids`;
     /// `completion_tokens` is this chunk's count.
@@ -1042,12 +1075,171 @@ mod tests {
         );
     }
 
+    /// The header `RustServer.push_generation` ACTUALLY emits, byte for byte —
+    /// pasted from
+    /// `test/registered/unit/managers/test_rust_egress_counters.py`
+    /// (`PINNED_FRAME_HEX`), which fails if the producer changes. Three requests,
+    /// interleaved with DIFFERENT counters, no logprob family active: the positional
+    /// decode must land the cache hits and the reasoning split on the requests they
+    /// belong to, and must not read the two new columns as another family.
+    #[test]
+    fn decodes_the_header_python_actually_produces() {
+        let header = unhex(
+            &[
+                "dc0012",                             // array16, 18 columns
+                "93a57269642d30a472696431a472696432", // rids: rid-0, rid1, rid2
+                "93c0c0c0",                           // finish_reasons: no terminal frame
+                "93030303",                           // prompt_tokens: 3,3,3
+                "93010201",                           // tok_lens: 1,2,1
+                "909090909090909090909090",           // 12 empty extras columns
+                "93070004",                           // cached_tokens: 7,0,4
+                "93000506",                           // reasoning_tokens: 0,5,6
+            ]
+            .concat(),
+        );
+        // tok_lens claims 1 + 2 + 1 ids, so the data buffer is exactly 16 bytes.
+        let data: Vec<u8> = (10i32..14i32).flat_map(|x| x.to_le_bytes()).collect();
+        let framed = frame_decode_batch_cols(&header, &[&data]);
+
+        let mut events = Vec::new();
+        assert!(for_each_chunk(&framed[1..], |ev| events.push(ev)).ok);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].rid, Rid::from("rid-0"));
+        assert_eq!(events[2].rid, Rid::from("rid2"));
+        assert_eq!(events[0].token_ids, vec![10]);
+        assert_eq!(events[1].token_ids, vec![11, 12]);
+        // Per request, in request order: (7, 0), (0, 5), (4, 6). A reader that
+        // took one column for the batch or indexed by position in the DATA buffer
+        // gets a different triple.
+        let counters: Vec<(u32, u32)> = events
+            .iter()
+            .map(|e| (e.cached_tokens, e.reasoning_tokens))
+            .collect();
+        assert_eq!(counters, vec![(7, 0), (0, 5), (4, 6)]);
+        // Empty extras columns are absent columns, not zero-length families.
+        assert!(events.iter().all(|e| e.extras.is_none()));
+    }
+
+    /// A producer that predates the two counter columns (4 or 16 columns) decodes,
+    /// and reports the counters as 0: a count the scheduler never stated is not a
+    /// count of 3, and it must not stop an otherwise valid frame either.
+    #[test]
+    fn a_header_without_the_counters_decodes_as_zero() {
+        use rmpv::Value;
+        let arr_u = |xs: &[u32]| Value::Array(xs.iter().map(|&x| Value::from(x)).collect());
+        let header_arr = Value::Array(vec![
+            Value::Array(vec![Value::from("1")]), // rids
+            Value::Array(vec![Value::Nil]),       // finish
+            arr_u(&[8]),                          // prompt
+            arr_u(&[1]),                          // tok_lens
+        ]);
+        let mut header = Vec::new();
+        rmpv::encode::write_value(&mut header, &header_arr).unwrap();
+        let data: Vec<u8> = [42i32].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let framed = frame_decode_batch_cols(&header, &[&data]);
+
+        let mut events = Vec::new();
+        assert!(for_each_chunk(&framed[1..], |ev| events.push(ev)).ok);
+        let counters = (
+            events[0].prompt_tokens,
+            events[0].cached_tokens,
+            events[0].reasoning_tokens,
+        );
+        assert_eq!(counters, (8, 0, 0), "an unstated count is 0, not an error");
+    }
+
+    /// A counter column that names only some of the batch is a drifted header, not
+    /// a partially known one: requests 2 and 3 would silently inherit request 1's
+    /// cache hit from `get(i)` defaulting. The frame is rejected and every rid in it
+    /// is reported, so the caller can fail them instead of hanging.
+    #[test]
+    fn a_partial_counter_column_rejects_the_whole_frame() {
+        use rmpv::Value;
+        let arr_u = |xs: &[u32]| Value::Array(xs.iter().map(|&x| Value::from(x)).collect());
+        let header_arr = Value::Array(vec![
+            Value::Array(vec![Value::from("a"), Value::from("b"), Value::from("c")]),
+            Value::Array(vec![Value::Nil, Value::Nil, Value::Nil]),
+            arr_u(&[1, 1, 1]),
+            arr_u(&[1, 1, 1]),
+            arr_u(&[]), // out_lp_lens …
+            arr_u(&[]),
+            arr_u(&[]),
+            arr_u(&[]),
+            arr_u(&[]),
+            arr_u(&[]),
+            arr_u(&[]),
+            arr_u(&[]),
+            arr_u(&[]),
+            arr_u(&[]),
+            arr_u(&[]),
+            arr_u(&[]),     // … hidden_poslens
+            arr_u(&[3, 3]), // cached_tokens: 2 counts for 3 requests
+            arr_u(&[]),     // reasoning_tokens
+        ]);
+        let mut header = Vec::new();
+        rmpv::encode::write_value(&mut header, &header_arr).unwrap();
+        let data: Vec<u8> = (1i32..4).flat_map(|x| x.to_le_bytes()).collect();
+        let framed = frame_decode_batch_cols(&header, &[&data]);
+
+        let mut routed = 0usize;
+        let decoded = for_each_chunk(&framed[1..], |_| routed += 1);
+        assert!(
+            !decoded.ok,
+            "a partial per-request column must reject the frame"
+        );
+        assert_eq!(routed, 0);
+        assert_eq!(
+            decoded.rids,
+            vec![Rid::from("a"), Rid::from("b"), Rid::from("c")],
+            "the rejected requests must still be nameable, so they can be failed"
+        );
+    }
+
+    /// The other direction of the same drift: a column the decoder has no field
+    /// for. `rmp_serde` fails the parse rather than reading the extra column as one
+    /// it knows, so a producer that appended a column this build does not have
+    /// cannot quietly reinterpret a request's counters.
+    #[test]
+    fn a_header_with_an_unknown_column_is_rejected() {
+        use rmpv::Value;
+        let arr_u = |xs: &[u32]| Value::Array(xs.iter().map(|&x| Value::from(x)).collect());
+        let mut columns = vec![
+            Value::Array(vec![Value::from("1")]), // rids
+            Value::Array(vec![Value::Nil]),       // finish
+            arr_u(&[1]),                          // prompt
+            arr_u(&[1]),                          // tok_lens
+        ];
+        columns.extend((0..15).map(|_| arr_u(&[]))); // 16 known + one unknown
+        columns.push(arr_u(&[7]));
+        let mut header = Vec::new();
+        rmpv::encode::write_value(&mut header, &Value::Array(columns)).unwrap();
+        let data: Vec<u8> = [5i32].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let framed = frame_decode_batch_cols(&header, &[&data]);
+
+        let mut routed = 0usize;
+        let decoded = for_each_chunk(&framed[1..], |_| routed += 1);
+        assert!(
+            !decoded.ok,
+            "an unexpected arity must be rejected, not realigned"
+        );
+        assert_eq!(routed, 0);
+    }
+
+    /// Decode a hex literal (the pinned Python frame) without a dependency.
+    fn unhex(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16)
+                    .expect("the pinned frame is hex")
+            })
+            .collect()
+    }
+
     /// All SEVEN extras families in one frame, each with a distinct length AND
-    /// distinct values. The existing extras test exercises only `out_lp` /
-    /// `out_top` / `hidden`, so transposing a header pair — `in_top_*` with
-    /// `out_tid_*`, say — leaves every assertion passing while the client receives
-    /// another request's logprobs under the wrong key. Lengths differ per family
-    /// (2/1/2/1/2/1/3 elements) so a swap misaligns the cursors too.
+    /// distinct values. Here the two new counter columns ride too, so a
+    /// transposition of any pair — `in_top_*` with `out_tid_*`, the counters with
+    /// a `poslens` column, say — cannot pass silently.
     #[test]
     fn decodes_all_extras_families_without_transposition() {
         use rmpv::Value;
@@ -1072,6 +1264,8 @@ mod tests {
             arr_u(&[1]),                          // in_tid_poslens   …1 id)
             arr_u(&[1]),                          // hidden_reqlens   (1 row…
             arr_u(&[3]),                          // hidden_poslens   …dim 3)
+            arr_u(&[7]),                          // cached_tokens
+            arr_u(&[1]),                          // reasoning_tokens
         ]);
         let mut header = Vec::new();
         rmpv::encode::write_value(&mut header, &header_arr).unwrap();
@@ -1117,6 +1311,10 @@ mod tests {
         assert_eq!(ex.in_tid_lens, vec![1]);
         assert_eq!(ex.hidden_val, vec![7.1, 7.2, 7.3]);
         assert_eq!(ex.hidden_lens, vec![3]);
+        // The counters stayed in their own columns instead of borrowing a
+        // family's length (7 cached / 1 reasoning, above, are all distinct).
+        assert_eq!(events[0].cached_tokens, 7);
+        assert_eq!(events[0].reasoning_tokens, 1);
         // Every byte of the data buffer was consumed by exactly one family.
         assert_eq!(events[0].token_ids, vec![100]);
     }

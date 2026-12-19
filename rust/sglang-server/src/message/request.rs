@@ -2,7 +2,7 @@
 //! ([`GenerateBody`] → [`GenerateRequest`]s).
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use bytes::Bytes;
 use itertools::izip;
@@ -32,7 +32,7 @@ static MAX_BATCH_REQS_PER_HTTP_REQ: LazyLock<usize> =
 
 /// Hard cap on the total bytes a broadcast value may clone into the batch (see
 /// the `One` arms of the fan-out).
-const MAX_BROADCAST_CLONE_BYTES: usize = 64 << 20;
+pub(crate) const MAX_BROADCAST_CLONE_BYTES: usize = 64 << 20;
 
 /// Live heap per byte of serialized JSON. Measured across shapes at 1.0–7.0×
 /// (`serde_json::Value` pays for enum tags, `String` headers and map nodes that
@@ -402,12 +402,16 @@ impl GenerateBody {
                 rid,
                 text,
                 input_ids,
+                // Native `/generate` has no prompt-id echo; only the chat route
+                // hands out a cell.
+                prompt_token_ids: None,
                 // Native text prompts keep the post-processor specials; the
                 // chat flow sets this explicitly.
                 skip_special_tokens: false,
                 sampling_params,
                 stream,
                 // Python `GenerateReqInput` defaults.
+                require_reasoning: false,
                 return_logprob: return_logprob.unwrap_or(false),
                 logprob_start_len: logprob_start_len.unwrap_or(-1),
                 top_logprobs_num: top_logprobs_num.unwrap_or(0),
@@ -536,6 +540,8 @@ pub struct MmWorkItem {
     pub prefetched: Vec<Bytes>,
     /// See [`GenerateBody::mm_hashes`].
     pub mm_hashes: Vec<String>,
+    /// See [`MmData::image_slots`].
+    pub image_slots: Option<Vec<bool>>,
 }
 
 /// Whether an optional mm field counts as multimodal input, via the same
@@ -557,6 +563,14 @@ pub struct Request {
     pub sink: ResponseSink,
     /// Discriminant + variant body (generate vs control).
     pub kind: RequestKind,
+    /// Submission clock, taken at the one place a `Request` is built (see
+    /// `DetokMsg::start` and the request series in `api_server::metrics`). The
+    /// boundary: tokenizing, media encoding, queueing and generating are all
+    /// inside the span, the body parse and the chat-template render are outside
+    /// it — Python's `TokenizerManager` started its own clock at ingress, before
+    /// either, so a rendered chat request's TTFT/E2E read one render shorter here
+    /// than they did there. Ignored when metrics are off.
+    pub start: std::time::Instant,
 }
 
 /// One to_scheduler channel entry, split columnar: the scalar `header` (msgpack, `input_ids`
@@ -611,6 +625,18 @@ pub struct GenerateRequest {
     pub text: Option<String>,
     /// Client-supplied token ids, or filled by the Tokenizer stage.
     pub input_ids: Option<TokenIds>,
+    /// Chat's opt-in holder for this request's FINAL prompt token ids — the
+    /// `return_token_ids` / `return_prompt_token_ids` echo of Python's
+    /// `serving_chat`. `None` everywhere else (and for every ordinary chat
+    /// request) costs nothing: no allocation, no write, nothing added to the
+    /// scheduler wire. The intake stage fills it exactly once, in
+    /// `to_scheduler::push_to_ring`, with the ids the request actually went out
+    /// with — after tokenization, MM expansion, prefix reuse and the pre-send
+    /// length checks — by MOVING [`Self::input_ids`] (the wire copy is already
+    /// serialized by then), so the prompt is never tokenized twice and no
+    /// in-flight prompt table is needed. `Arc` because the chat route keeps a
+    /// handle after the request moves into the intake stage.
+    pub prompt_token_ids: Option<Arc<OnceLock<TokenIds>>>,
     /// Template-rendered prompts (chat) already contain their role/special
     /// tokens, so the tokenizer pool strips the auto-added BOS/EOS prefix —
     /// the Rust analogue of Python's `add_special_tokens=False` at the
@@ -622,6 +648,8 @@ pub struct GenerateRequest {
     pub sampling_params: SamplingParams,
     /// Whether the client asked for SSE streaming.
     pub stream: bool,
+    /// Whether generation starts inside the template's reasoning block.
+    pub require_reasoning: bool,
     /// Logprob / hidden-state options. This path bypasses the Python
     /// `TokenizerManager`, so `into_requests` replicates its scalar
     /// normalization. Resolved to concrete values THERE rather than at the wire
@@ -677,6 +705,12 @@ pub struct MmData {
     pub prefetched: Vec<bytes::Bytes>,
     /// See [`GenerateBody::mm_hashes`]; applied by the MM worker.
     pub mm_hashes: Vec<String>,
+    /// Per-occurrence mask of which image-placeholder tokens in `input_ids`
+    /// are real image slots (true) versus literal text tokens that merely
+    /// share the placeholder id (false); see
+    /// `sglang_mm::common::token_layout::layout_by_placeholder`. Internal:
+    /// set by chat/render, never a wire field.
+    pub image_slots: Option<Vec<bool>>,
 }
 
 impl GenerateRequest {
@@ -710,6 +744,7 @@ impl GenerateRequest {
             work.audio_data = m.audio_data.take();
             work.prefetched = std::mem::take(&mut m.prefetched);
             work.mm_hashes = std::mem::take(&mut m.mm_hashes);
+            work.image_slots = m.image_slots.take();
         }
         work
     }
@@ -734,8 +769,9 @@ impl GenerateRequest {
 /// Fan one scalar-or-list option out to `n` per-item values: absent → `None`
 /// each, a scalar broadcasts, a list must match the batch size.
 /// Bytes a broadcast value costs per clone. Only the heap matters — the inline
-/// part is bounded by the type.
-trait HeapBytes {
+/// part is bounded by the type. `pub(crate)` for the same reason as
+/// [`check_broadcast_budget`]: the chat route charges its payload with this walk.
+pub(crate) trait HeapBytes {
     fn heap_bytes(&self) -> usize;
 }
 impl HeapBytes for bool {
@@ -789,7 +825,9 @@ fn flatten_column<T>(column: Vec<Option<Option<T>>>) -> Vec<Option<T>> {
 }
 
 /// Reject a broadcast whose clones would exceed [`MAX_BROADCAST_CLONE_BYTES`].
-fn check_broadcast_budget(per_clone: usize, n: usize, name: &str) -> Result<(), Error> {
+/// `pub(crate)` because the OpenAI chat route broadcasts its own packed
+/// `image_data` across choices and must charge the same budget, not a new one.
+pub(crate) fn check_broadcast_budget(per_clone: usize, n: usize, name: &str) -> Result<(), Error> {
     // `n == 1` is not a broadcast — there is one value and one prompt, so nothing
     // is duplicated. Charging it here rejected ordinary single requests with a
     // message about a batch they never sent.

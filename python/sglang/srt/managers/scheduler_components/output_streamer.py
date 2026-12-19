@@ -457,14 +457,24 @@ class _GenerationStreamAccumulator:
         req.send_token_offset = len(output_ids_)
         self.prompt_tokens.append(len(req.origin_input_ids))
 
+        # The counters the Rust egress cannot rebuild for itself: a prefix-cache
+        # hit and the reasoning split exist only on the request (its
+        # `completion_tokens` twin does not — the Rust detok shards count the token
+        # deltas they forward). Appended in BOTH modes so the usage the two
+        # servers report is the same number; they are per-request totals, not
+        # per-step deltas, so every chunk of a request repeats them.
+        self.reasoning_tokens.append(req.reasoning_tokens)
+        self.cached_tokens.append(req.cached_tokens)
+
         if not self.rust_server_mode:
             # Everything below feeds the Python DetokenizerManager /
             # TokenizerManager (incremental detok, meta_info, per-request metrics)
             # or gets pickled into the payload (time_stats). The Rust server
             # replaces those stages and builds its own metadata from the
             # ChunkEvent, so `push_generation` never reads these — skip the whole
-            # block. The parallel lists stay empty; the payload goes straight to
-            # `push_generation`, which only indexes the fields appended above.
+            # block (the counters appended above excepted). The parallel lists
+            # stay empty; the payload goes straight to `push_generation`, which
+            # only indexes the fields appended above.
             self.http_worker_ipcs.append(req.http_worker_ipc)
             self.decoded_texts.append(req.decoded_text)
             decode_ids, read_offset = req.init_incremental_detokenize()
@@ -476,9 +486,7 @@ class _GenerationStreamAccumulator:
                 req.sampling_params.spaces_between_special_tokens
             )
             self.no_stop_trim.append(req.sampling_params.no_stop_trim)
-            self.reasoning_tokens.append(req.reasoning_tokens)
             self.completion_tokens.append(len(output_ids_))
-            self.cached_tokens.append(req.cached_tokens)
 
             # Collect detailed cache breakdown if available
             self.cached_tokens_details.append(self.get_cached_tokens_details(req))

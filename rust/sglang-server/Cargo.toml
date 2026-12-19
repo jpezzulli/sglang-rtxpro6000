@@ -37,6 +37,10 @@ axum = { version = "0.8.9", features = ["json", "tokio"] }
 # Safe POD slice casts (feature buffers viewed as bytes for the shm copy).
 bytemuck = "1"
 core_affinity = "0.8"
+# Constant-time token comparison for the API-key gate (the guarantee Python's
+# `secrets.compare_digest` gives). Not a new fetch: this exact version is already
+# in `Cargo.lock` as a `blake3` dependency, so the lockfile only gains an edge.
+constant_time_eq = "0.4.2"
 # the dynamo-tokenizers is deps on hf-hub, should bump version together.
 dynamo-tokenizers = "1.7.0"
 # Keep the HTTP adapter on Dynamo's public OpenAI types, renderer, and parsers.
@@ -48,6 +52,11 @@ dynamo-renderer = "5.0.0"
 flume = "0.12.0"
 hf-hub = { version = "0.4", default-features = false }
 itertools = "0.14"
+# The chat renderer's request trait (`OAIChatLikeRequest`) speaks
+# `minijinja::Value`; implementing it for the kwargs wrapper needs the type
+# nameable. Not an upgrade: this is the crate version `dynamo-renderer`
+# already pulls into the tree (see Cargo.lock).
+minijinja = "2"
 # POSIX shm for the MM feature fan-out (`mm::ShmSegment`).
 libc = "0.2"
 # Same major as the workspace pyo3: the zero-copy MM drain (`take_mm`) moves
@@ -63,6 +72,15 @@ rmpv = { version = "1", features = ["with-serde"] }
 # pyo3 bindings so it links as a plain rlib; renamed so `use sglang_mm::…` reads
 # naturally while the crate keeps its own artifact name in the shared target/.
 sglang_mm = { package = "sglang-mm", path = "../sglang-mm", default-features = false }
+# The optional Grafana Live push (`api_server::grafana_live`): the one outbound
+# socket in this server. Client-side only, so the crate's default `connect` and
+# `handshake` features are exactly what is needed, plus `rustls-tls-webpki-roots`
+# so a `wss://` endpoint is verified against bundled roots rather than skipped.
+# No new crypto provider: rustls (ring) and tokio-rustls are already in this
+# tree, so `rustls-tls-webpki-roots` adds an edge to `Cargo.lock`, not a stack.
+# Not `native-tls`: this is a Linux-only launch surface and rustls is what the
+# rest of the tree already speaks.
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
 # `Router::oneshot` for handler-level router tests.

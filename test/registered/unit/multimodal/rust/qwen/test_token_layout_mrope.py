@@ -83,7 +83,13 @@ class TestQwenPromptGeometry(CustomTestCase):
 
         actual, delta = QWEN_CORE.mrope_image_only_py(len(ids), items, 2)
         actual = np.asarray(actual).reshape(3, -1)
-        for model_type in ("qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_5"):
+        for model_type in (
+            "qwen2_vl",
+            "qwen2_5_vl",
+            "qwen3_vl",
+            "qwen3_5",
+            "qwen4_exp",  # Flash-Next: same image-only branch of get_rope_index
+        ):
             with self.subTest(model_type=model_type):
                 expected, expected_delta = MRotaryEmbedding.get_rope_index(
                     spatial_merge_size=2,

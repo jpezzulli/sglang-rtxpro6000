@@ -5473,6 +5473,13 @@ def run_scheduler_process(
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.
             scheduler.metrics_reporter._shutdown_fpm()
+            # The embedded rust server calls back into this interpreter for
+            # `--enable-metrics`, so it has to be stopped here — while the
+            # interpreter can still hand the GIL back to a scrape in flight —
+            # rather than left to its destructor during finalization. No-op for a
+            # rank that does not host one, and idempotent.
+            if scheduler.rust_server is not None:
+                scheduler.rust_server.close()
             # Graceful path only: on the exception path the GPU may be wedged
             # and the synchronize() in destroy() could itself hang.
             if scheduler.gracefully_exit:

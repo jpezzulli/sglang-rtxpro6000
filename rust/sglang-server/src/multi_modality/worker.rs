@@ -55,6 +55,26 @@ pub struct Context {
     /// (`NativeMmHost._use_feature_shm`) exactly when the scheduler broadcasts
     /// across TP ranks and will unwrap `ShmPointerMMData`.
     pub feature_shm: bool,
+    /// Reusable per-image preprocessing outputs, shared by the whole pool (one
+    /// `Context` per pool, so its byte budget bounds the pool rather than a
+    /// thread). `None` unless the private `SGL_MM_RS_CACHE_BYTES` knob is set:
+    /// the production default stays uncached.
+    pub cache: Option<sglang_mm::cache::MmPreprocessCache>,
+}
+
+/// Byte budget for the shared preprocessing cache, from the private
+/// `SGL_MM_RS_CACHE_BYTES` knob (unset, invalid or `0` → off, as
+/// `SGL_MM_RS_THREADS` is read by `sglang-mm`). Deliberately not a `MmSpec`
+/// field: the comparison runs before anything about it is public configuration.
+fn cache_from_env() -> Option<sglang_mm::cache::MmPreprocessCache> {
+    cache_from_budget(crate::utils::environ::env_u64("SGL_MM_RS_CACHE_BYTES", 0))
+}
+
+/// The knob's value → cache mapping. `0` is off; a budget too wide for `usize`
+/// saturates rather than wrapping to something tiny.
+fn cache_from_budget(bytes: u64) -> Option<sglang_mm::cache::MmPreprocessCache> {
+    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    (bytes > 0).then(|| sglang_mm::cache::MmPreprocessCache::new(bytes))
 }
 
 impl Context {
@@ -68,6 +88,7 @@ impl Context {
             tokenizer,
             sidecar,
             feature_shm: spec.feature_shm,
+            cache: cache_from_env(),
         })
     }
 }
@@ -80,13 +101,20 @@ fn process(
     mut work: crate::message::request::MmWorkItem,
 ) -> Result<Vec<i32>, String> {
     let caller_hashes = std::mem::take(&mut work.mm_hashes);
+    let image_slots = work.image_slots.take();
     let input = super::payload::to_mm_input(work)?;
-    let output = sglang_mm::driver::process(ctx.family.as_ref(), input, |text| {
-        let tokenizer = ctx.tokenizer.as_ref().ok_or_else(|| {
-            "skip_tokenizer_init is set: multimodal text prompts require input_ids".to_string()
-        })?;
-        tokenizer.encode(text).map_err(|error| error.to_string())
-    })?;
+    let output = sglang_mm::driver::process_cached_with_slots(
+        ctx.family.as_ref(),
+        input,
+        ctx.cache.as_ref(),
+        image_slots.as_deref(),
+        |text| {
+            let tokenizer = ctx.tokenizer.as_ref().ok_or_else(|| {
+                "skip_tokenizer_init is set: multimodal text prompts require input_ids".to_string()
+            })?;
+            tokenizer.encode(text).map_err(|error| error.to_string())
+        },
+    )?;
     let mut drain = sglang_mm::qwen_vl::pack_drain(output)?;
     apply_caller_hashes(&mut drain.hashes, &caller_hashes);
     let features = if ctx.feature_shm {
@@ -153,6 +181,26 @@ impl Runnable for MmWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The knob's value → cache mapping, read straight from an argument: this
+    /// test binary runs every server test in threads, so it must not mutate the
+    /// shared process environment. Parsing/defaults of the variable itself are
+    /// already covered by `utils::environ`.
+    #[test]
+    fn only_a_byte_count_turns_the_cache_on() {
+        assert!(cache_from_budget(0).is_none(), "the production default");
+
+        let cache = cache_from_budget(4096).expect("a byte count turns reuse on");
+        assert!(cache.is_enabled() && cache.is_empty());
+        assert_eq!(cache.budget_bytes(), 4096);
+
+        // An unparsable value reaches this as the default 0 (off, with a warn),
+        // and an absurd one saturates instead of wrapping to a tiny budget.
+        assert_eq!(
+            cache_from_budget(u64::MAX).map(|cache| cache.budget_bytes()),
+            Some(usize::MAX)
+        );
+    }
 
     /// Caller hashes override computed ones; mismatched lengths and malformed
     /// entries fall back per item, never reject (Python parity).
