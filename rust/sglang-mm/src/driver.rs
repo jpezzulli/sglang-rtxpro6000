@@ -89,6 +89,18 @@ pub fn process_cached(
     cache: Option<&MmPreprocessCache>,
     tokenize: impl FnOnce(&str) -> Result<Vec<i32>, String>,
 ) -> Result<Output, String> {
+    process_cached_with_slots(family, input, cache, None, tokenize)
+}
+
+/// Chat can distinguish quoted placeholders from typed images. These positions
+/// belong to this render only, so even a cache hit must use the current mask.
+pub fn process_cached_with_slots(
+    family: &dyn MmFamilyProcessor,
+    input: MmInput,
+    cache: Option<&MmPreprocessCache>,
+    image_slots: Option<&[bool]>,
+    tokenize: impl FnOnce(&str) -> Result<Vec<i32>, String>,
+) -> Result<Output, String> {
     if input.images.is_empty() {
         return Err("multimodal request without image sources".into());
     }
@@ -160,7 +172,7 @@ pub fn process_cached(
         .iter()
         .map(|(item, _)| item.geometry.clone())
         .collect::<Vec<_>>();
-    let layout = family.layout(&input_ids, &geometries)?;
+    let layout = family.layout(&input_ids, &geometries, image_slots)?;
     let expanded = token_layout::apply_layout(&input_ids, &layout, processed.len())?;
     let positions = family.positions(expanded.input_ids.len(), &expanded.offsets, &geometries)?;
 
@@ -214,6 +226,29 @@ mod tests {
             panic!("qwen emits mrope")
         };
         assert_eq!(positions.len(), 3 * out.input_ids.len());
+    }
+
+    #[test]
+    fn cached_image_moves_between_identical_quoted_markers() {
+        let family = pipeline_from_spec(SPEC).unwrap();
+        let cache = MmPreprocessCache::new(1 << 20);
+        for (slots, span) in [([false, true], (5, 8)), ([true, false], (1, 4))] {
+            let out = process_cached_with_slots(
+                family.as_ref(),
+                MmInput {
+                    text: None,
+                    input_ids: Some(vec![7, 1, 8, 9, 7, 1, 8]),
+                    images: vec![ImageSource::Bytes(png(8, 8))],
+                },
+                Some(&cache),
+                Some(&slots),
+                |_| unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(out.offsets, [span]);
+            let literal = if slots[0] { 7 } else { 0 };
+            assert_eq!(&out.input_ids[literal..literal + 3], &[7, 1, 8]);
+        }
     }
 
     /// String sources — HTTP URL, `file://`, and bare path — all resolve to
@@ -663,8 +698,14 @@ mod tests {
                 &self,
                 input_ids: &[i32],
                 items: &[crate::pipeline::Geometry],
+                image_slots: Option<&[bool]>,
             ) -> Result<crate::pipeline::TokenLayout, String> {
-                token_layout::layout_by_placeholder(input_ids, 1, &vec![1; items.len()])
+                token_layout::layout_by_placeholder(
+                    input_ids,
+                    1,
+                    &vec![1; items.len()],
+                    image_slots,
+                )
             }
         }
 

@@ -2,30 +2,42 @@
 
 `SGLANG_RUST_SERVER` moves the api listener from Python to the Rust frontend, and
 with it the Prometheus scrape the Python server mounted under `--enable-metrics`.
-These are the things that transfer has to keep true, checked against the real
-PyO3 extension and a real socket (CPU only — no scheduler, no GPU):
+Since the native reader landed, `/metrics` is served by Rust reading the
+scheduler's `PROMETHEUS_MULTIPROC_DIR` files itself — no callback, no interpreter
+on the scrape path, no exit cleanup to drain one. These are the things that
+transfer has to keep true, checked against the real PyO3 extension and a real
+socket (CPU only — no scheduler, no GPU):
 
-* a scrape is served, with the body the provider returned and its content type;
-* a second scrape re-renders instead of replaying the first;
-* a scrape Python cannot answer is a generic 500, and the next one works;
-* metrics off (no provider) means the route does not exist;
-* teardown finishes a scrape that is in flight rather than stalling on the GIL or
-  letting the render survive into interpreter finalization — on every path: the
-  explicit ``shutdown()``, the ordinary release of the extension object, and a
-  normal interpreter exit with the server still live. All three still hand the
-  port back synchronously, so the next launch can bind it.
+* metrics off (no dir) means the route does not exist, on either path, and a
+  metrics launch registers no interpreter-exit cleanup anymore;
+* a scrape is a 200 with the version content type on both `/metrics` and
+  `/metrics/`, and carries the request series the Rust server accounts for
+  itself — the families no scheduler sample can supply, appended after
+  whatever the dir holds, labelled as python labels them;
+* the reader re-walks the dir per scrape: samples written between two scrapes
+  are in the second one, not a replay of the first;
+* a file the reader cannot parse — or a dir that is gone — is a generic 500,
+  and the next scrape of a repaired dir works: a bad sample must not read as
+  an empty server, and a failed scrape must not poison the route;
+* teardown hands the port back synchronously — idle, after a completed
+  scrape, and at interpreter exit with the server still held — because the
+  next launch binds that port. (Drop-during-a-live-scrape is pinned in Rust,
+  where the reader is: `dropping_the_runtime_frees_the_port_at_once` hand-
+  offs inside the read itself, bounded and test-only.)
 
-The exposition itself — a real `prometheus_client` multiprocess dir — is covered
-by `test_rust_server_metrics_scrape.py`; what is under test here is the route and
-the Python↔Rust boundary in front of it.
+The exposition itself — the real `prometheus_client` file format, merge
+semantics and text rendering — is covered by `test_rust_server_metrics_scrape.py`;
+what is under test here is the route and the Python↔Rust boundary in front of
+it.
 
 Usage:
 python3 -m unittest test_rust_server_metrics_route
-python3 test_rust_server_metrics_route.py exit-with-active-callback   # child body
 """
 
+import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,7 +47,6 @@ import unittest
 from unittest import mock
 
 import requests
-from prometheus_client import CONTENT_TYPE_LATEST
 
 from sglang.srt.rust_extensions import load_rust_extension
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -43,7 +54,28 @@ from sglang.test.test_utils import CustomTestCase, is_rust_server_built
 
 register_cpu_ci(est_time=25, suite="base-a-test-cpu")
 
-_EXPOSITION = b"# help\nsglang_prometheus_scraped 1\n"
+# The content type `generate_latest`'s output is published as — the format
+# version the native reader emits.
+CONTENT_TYPE = "text/plain; version=1.0.0; charset=utf-8"
+
+
+def _db(records):
+    """The bytes of one multiprocess `.db` file: the 4-byte committed length,
+    4 bytes of padding, then records as `MmapedDict._init_value` lays them out
+    (length, `json.dumps(..., sort_keys=True)` key, space padding to the next
+    8-byte boundary — always at least 1 byte and always 8 when the length
+    alone aligns — then the value and timestamp as two doubles), then the
+    preallocated capacity."""
+    body = b""
+    for family, name, labels, help_text, value in records:
+        key = json.dumps(
+            [family, name, dict(labels), help_text], sort_keys=True
+        ).encode()
+        body += struct.pack("<i", len(key))
+        body += key
+        body += b" " * (8 - (len(key) + 4) % 8)
+        body += struct.pack("<dd", value, 0.0)
+    return struct.pack("<ii", 8 + len(body), 0) + body + b"\xc7" * (1 << 16)
 
 
 def _server_args(ext, host: str, port: int):
@@ -96,58 +128,21 @@ def _free_host_port() -> tuple[str, int]:
     return host, port
 
 
-class _Provider:
-    """A callback that ends on its own, as `generate_latest` does once the
-    interpreter hands the GIL back: it stays inside python long enough that a
-    teardown starting now has to wait for it, and says so on both sides."""
+class _ScrapeThread(threading.Thread):
+    """One scrape from a background thread, swallowing the disconnect: the
+    handler is aborted as teardown takes the runtime down, so an in-flight
+    scrape may not get its 200 back and only its timing matters below."""
 
-    def __init__(self, marker: str | None = None, inside: float = 0.25):
-        self.entered, self.finished = threading.Event(), threading.Event()
-        self.marker, self.inside = marker, inside
+    def __init__(self, url: str):
+        super().__init__(daemon=True)
+        self.url = url
+        self.ok = False
 
-    def __call__(self):
-        self.entered.set()
-        time.sleep(self.inside)
-        if self.marker is not None:
-            with open(self.marker, "w") as handle:
-                handle.write("drained")
-        self.finished.set()
-        return _EXPOSITION, CONTENT_TYPE_LATEST
-
-
-def _scrape_quietly(url: str) -> None:
-    """One scrape from a background thread, swallowing the disconnect: the handler
-    is aborted as teardown takes the runtime down, so an in-flight scrape may not
-    get its 200 back and only its timing matters below."""
-    try:
-        requests.get(url, timeout=10)
-    except requests.RequestException:
-        pass
-
-
-def _exit_with_active_callback() -> None:
-    """The child body: a scrape in flight, the server still referenced, main done.
-
-    Nothing closes the server and nothing drops it — the interpreter shuts itself
-    down around a live server and a live callback, which is what an unhooked
-    teardown aborted on. The only thing that can save it is the cleanup the
-    extension registered at boot, so the callback writes `SGLANG_TEST_MARKER` on
-    its way out and the parent looks for that file and for a clean exit status.
-    """
-    ext = load_rust_extension("sglang.srt.rust_extensions._server", mode="never")
-    host, port = _free_host_port()
-    # Long enough that a teardown which cannot hand the GIL back abandons it.
-    provider = _Provider(os.environ["SGLANG_TEST_MARKER"], inside=2.0)
-    server = ext.Server(
-        _server_args(ext, host, port),
-        http_addr=f"{host}:{port}",
-        metrics_provider=provider,
-    )
-    threading.Thread(
-        target=_scrape_quietly, args=(f"http://{host}:{port}/metrics",), daemon=True
-    ).start()
-    provider.entered.wait(10)
-    # main ends here, with the scrape still inside the callback.
+    def run(self):
+        try:
+            self.ok = requests.get(self.url, timeout=10).status_code == 200
+        except requests.RequestException:
+            pass
 
 
 @unittest.skipUnless(is_rust_server_built(), "embedded rust server extension not built")
@@ -162,22 +157,36 @@ class TestRustServerMetricsRoute(CustomTestCase):
     def setUp(self):
         self.host, self.port = _free_host_port()
         self.server = None
+        multiproc_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(multiproc_dir.cleanup)
+        self.dir = multiproc_dir.name
 
     def tearDown(self):
         if self.server is not None:
             self.server.shutdown()
 
-    def _boot(self, metrics_provider=None):
-        self.server = self.ext.Server(
-            _server_args(self.ext, self.host, self.port),
-            http_addr=f"{self.host}:{self.port}",
-            metrics_provider=metrics_provider,
-        )
+    def _boot(self, metrics_dir=None):
+        registered = []
+        with mock.patch("atexit.register", registered.append):
+            self.server = self.ext.Server(
+                _server_args(self.ext, self.host, self.port),
+                http_addr=f"{self.host}:{self.port}",
+                metrics_dir=metrics_dir,
+            )
+        # A scrape never enters the interpreter now, so there is nothing to
+        # drain at teardown and no exit cleanup is registered — on either
+        # launch.
+        self.assertEqual(registered, [], "the boot registered an exit cleanup")
         return self.server
 
     @property
     def _url(self) -> str:
         return f"http://{self.host}:{self.port}/metrics"
+
+    def _write(self, *files) -> None:
+        for name, body in files:
+            with open(os.path.join(self.dir, name), "wb") as handle:
+                handle.write(body)
 
     def _rebind(self) -> None:
         """The next launch's bind, in this thread, right now.
@@ -194,13 +203,7 @@ class TestRustServerMetricsRoute(CustomTestCase):
         finally:
             sock.close()
 
-    def _start_scrape(self) -> threading.Thread:
-        thread = threading.Thread(target=_scrape_quietly, args=(self._url,))
-        thread.start()
-        self.addCleanup(thread.join, 10)
-        return thread
-
-    def test_the_route_is_absent_without_a_provider(self):
+    def test_the_route_is_absent_without_a_dir(self):
         self._boot()
         for path in ("", "/"):
             response = requests.get(self._url + path, timeout=10)
@@ -208,141 +211,198 @@ class TestRustServerMetricsRoute(CustomTestCase):
                 response.status_code, 404, f"/metrics{path} was mounted anyway"
             )
 
-    def test_a_scrape_is_served_and_re_rendered(self):
-        samples = iter([1, 2])
-
-        def provider():
-            return (
-                _EXPOSITION + f"scraped {next(samples)}\n".encode(),
-                CONTENT_TYPE_LATEST,
+    def test_a_scrape_carries_the_request_series(self):
+        # An empty dir is a valid snapshot: the scheduler has rendered nothing
+        # yet, but the seven families this server owns must still be there, in
+        # Python's label shape, from the first scrape.
+        self._boot(self.dir)
+        response = requests.get(self._url, timeout=10)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["Content-Type"], CONTENT_TYPE)
+        for family in (
+            b"# TYPE sglang:num_requests_total counter",
+            b"# TYPE sglang:prompt_tokens_total counter",
+            b"# TYPE sglang:generation_tokens_total counter",
+            b"# TYPE sglang:cached_tokens_total counter",
+            b"# TYPE sglang:time_to_first_token_seconds histogram",
+            b"# TYPE sglang:inter_token_latency_seconds histogram",
+            b"# TYPE sglang:e2e_request_latency_seconds histogram",
+        ):
+            self.assertIn(
+                family,
+                response.content,
+                f"{family.decode()} is missing from the scrape",
             )
+        self.assertIn(
+            b'sglang:num_requests_total{engine_type="unified",is_streaming="false"'
+            b',model_name="dummy"} 0',
+            response.content,
+            "the request series are not labelled as python labels them: "
+            f"{response.content!r}",
+        )
 
-        self._boot(provider)
-        first = requests.get(self._url, timeout=10)
-        self.assertEqual(first.status_code, 200)
-        self.assertEqual(first.headers["Content-Type"], CONTENT_TYPE_LATEST)
-        self.assertIn(b"scraped 1", first.content)
-
-        second = requests.get(self._url + "/", timeout=10)
+    def test_the_route_answers_both_paths_without_redirecting(self):
+        self._boot(self.dir)
+        response = requests.get(self._url + "/", timeout=10, allow_redirects=False)
         self.assertEqual(
-            second.status_code,
+            response.status_code,
             200,
             "/metrics/ redirected instead of answering (a 307 is a lost scrape)",
         )
+
+    def test_the_scrape_re_reads_the_dir(self):
+        counter = (
+            "test_rust_route_tokens",
+            "test_rust_route_tokens_total",
+            (),
+            "t",
+            3.0,
+        )
+        self._boot(self.dir)
+        self._write(("counter_1.db", _db([counter])))
+        first = requests.get(self._url, timeout=10)
+        self.assertIn(b"test_rust_route_tokens_total 3.0", first.content)
+
+        # A second writer process, then a bumped first one: every scrape is the
+        # dir's current state, never a cached body.
+        self._write(("counter_2.db", _db([counter])))
+        self._write(
+            (
+                "counter_1.db",
+                _db(
+                    [
+                        (
+                            "test_rust_route_tokens",
+                            "test_rust_route_tokens_total",
+                            (),
+                            "t",
+                            5.0,
+                        )
+                    ]
+                ),
+            )
+        )
+        second = requests.get(self._url, timeout=10)
         self.assertIn(
-            b"scraped 2",
+            b"test_rust_route_tokens_total 8.0",
             second.content,
-            "the route replayed an old scrape instead of asking python again",
+            "the route served a scrape from before the new samples",
         )
 
-    def test_a_failed_scrape_is_generic_and_the_next_one_works(self):
-        answers = iter([RuntimeError("the multiprocess dir went away"), None])
-
-        def provider():
-            answer = next(answers)
-            if answer is not None:
-                raise answer
-            return _EXPOSITION, CONTENT_TYPE_LATEST
-
-        self._boot(provider)
+    def test_a_malformed_file_is_generic_and_the_next_scrape_works(self):
+        self._boot(self.dir)
+        whole = _db(
+            [("test_rust_route_tokens", "test_rust_route_tokens_total", (), "t", 1.0)]
+        )
+        self._write(("counter_1.db", whole[:12]))
         failed = requests.get(self._url, timeout=10)
         self.assertEqual(failed.status_code, 500)
         self.assertNotIn(
-            "multiprocess", failed.text, "python internals reached the scrape"
+            "counter_1", failed.text, "the reader's internals reached the scrape"
+        )
+        self._write(("counter_1.db", whole))
+        recovered = requests.get(self._url, timeout=10)
+        self.assertEqual(recovered.status_code, 200)
+        self.assertIn(b"test_rust_route_tokens_total 1.0", recovered.content)
+
+    def test_a_vanished_dir_fails_the_scrape_and_coming_back_fixes_it(self):
+        # Metrics on, dir gone: the Python mount raised per request too — a
+        # scrape the reader cannot answer is a 500, not an empty 200 — and the
+        # route is fine again the moment the dir is.
+        self._boot(self.dir)
+        os.rmdir(self.dir)
+        failed = requests.get(self._url, timeout=10)
+        self.assertEqual(failed.status_code, 500)
+        self.assertEqual(failed.text, "metrics collection failed\n")
+
+        os.mkdir(self.dir)
+        self._write(
+            (
+                "counter_1.db",
+                _db(
+                    [
+                        (
+                            "test_rust_route_tokens",
+                            "test_rust_route_tokens_total",
+                            (),
+                            "t",
+                            2.0,
+                        )
+                    ]
+                ),
+            )
         )
         recovered = requests.get(self._url, timeout=10)
         self.assertEqual(recovered.status_code, 200)
-        self.assertEqual(recovered.content, _EXPOSITION)
-
-    def _assert_teardown_drains(self, teardown) -> float:
-        """Teardown with one scrape inside the callback, and what it owes us."""
-        provider = _Provider()
-        self._boot(provider)
-        scrape = self._start_scrape()
-        self.assertTrue(provider.entered.wait(10), "the scrape never reached python")
-
-        started = time.monotonic()
-        teardown()
-        elapsed = time.monotonic() - started
-
-        # The callback is finite, so waiting for it is bounded — but the wait has
-        # to happen, with the GIL handed back: returning here with the render
-        # still inside python is what lets it survive into finalization.
-        self.assertTrue(
-            provider.finished.is_set(),
-            "teardown returned with the callback still inside the interpreter",
-        )
-        self._rebind()
-        scrape.join(10)
-        self.assertLess(elapsed, 2.0, f"teardown waited {elapsed:.1f}s on the GIL")
-        return elapsed
-
-    def test_explicit_shutdown_finishes_the_scrape_in_flight(self):
-        self._assert_teardown_drains(lambda: self.server.shutdown())
-
-    def test_a_normal_drop_finishes_the_scrape_in_flight(self):
-        # This is the teardown the scheduler actually takes: the object is simply
-        # released, by a thread that holds the GIL, which a plain Rust `Drop`
-        # cannot put down without help.
-        self._assert_teardown_drains(lambda: setattr(self, "server", None))
-
-    def test_boot_registers_the_exit_hook_that_drains_the_callback(self):
-        # The cleanup a direct `_server.Server` depends on at exit, called here by
-        # hand: what it must do is finish the callback already inside python, and
-        # it must be safe to call again after the owner closed the server.
-        provider = _Provider(inside=0.5)
-        registered = []
-        with mock.patch("atexit.register", registered.append):
-            self._boot(provider)
-        self.assertTrue(registered, "a metrics server registered no exit cleanup")
-        self._start_scrape()
-        provider.entered.wait(10)
-
-        for hook in registered:
-            hook()
-        self.assertTrue(
-            provider.finished.is_set(),
-            "the exit cleanup returned with the callback still inside the interpreter",
-        )
-        for hook in registered:
-            hook()  # idempotent: the owner's close and the drop follow
+        self.assertIn(b"test_rust_route_tokens_total 2.0", recovered.content)
 
     def test_a_drop_gives_the_port_back_for_reuse(self):
         # Idle, and with metrics off: the synchronous worker cleanup must still
-        # have happened by the time the released server returns, and nothing else
-        # about that server's teardown changed — including no exit cleanup, since
-        # without the flag there is no callback to drain.
-        registered: list = []
-        with mock.patch("atexit.register", registered.append):
-            self._boot()
-        self.assertEqual(
-            registered, [], "a server without the flag registered exit cleanup"
-        )
+        # have happened by the time the released server returns, and nothing
+        # else about that server's teardown changed.
+        self._boot()
         self.server = None
         self._rebind()
 
-    def test_exit_with_an_active_callback_and_a_live_server(self):
-        # The case a `Drop` cannot fix: nothing closes or releases the server, and
-        # the interpreter is already finalizing when it is freed. Checked on the
-        # real exit status of a real interpreter, not on a client's response.
-        with tempfile.TemporaryDirectory() as tmpdir:
-            marker = os.path.join(tmpdir, "marker")
-            result = subprocess.run(
-                [sys.executable, __file__, "exit-with-active-callback"],
-                env=dict(os.environ, SGLANG_TEST_MARKER=marker),
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-            self.assertTrue(
-                os.path.exists(marker),
-                f"the callback did not outlive the interpreter: {result.stderr[-2000:]}",
-            )
+    def test_a_drop_after_a_served_scrape_gives_the_port_back(self):
+        # Metrics on, one full scrape answered, then the ordinary release:
+        # the synchronous worker cleanup must still have happened by the
+        # time the released server returns, and the next launch must find
+        # the port. (The drop-*while-scraping* case is pinned on the Rust
+        # side, at the reader itself; a Python test here could only hope to
+        # land inside a file read, and faking that with a pipe would be the
+        # behavior this reader deliberately does not have.)
+        self._boot(self.dir)
+        self._write(("counter_1.db", _db([("t", "t_total", (), "h", 1.0)])))
+        response = requests.get(self._url, timeout=10)
+        self.assertEqual(response.status_code, 200)
+        started = time.monotonic()
+        self.server = None
+        elapsed = time.monotonic() - started
+        self._rebind()
+        self.assertLess(elapsed, 2.0, f"the drop took {elapsed:.1f}s")
+
+    def test_exit_with_a_live_server(self):
+        # Nothing closes the server: main ends with it still referenced, and
+        # the interpreter finalizes around it. Before that, a scrape proves
+        # the server is genuinely live (not collected early) at the very end
+        # of the process's normal life. What may NOT happen is a hang or a
+        # nonzero exit — there is no interpreter-side drain left to wait on,
+        # so the ordinary Drop is all teardown there is.
+        result = subprocess.run(
+            [sys.executable, __file__, "exit-with-scrape", self.dir],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
+
+_HELD: list = []
+
+
+def _exit_with_scrape(multiproc_dir: str) -> None:
+    """The child body: a served scrape, then main ends with the server still
+    in `_HELD` — the finalization the scheduler's crash path actually takes."""
+    ext = load_rust_extension("sglang.srt.rust_extensions._server", mode="never")
+    host, port = _free_host_port()
+    server = ext.Server(
+        _server_args(ext, host, port),
+        http_addr=f"{host}:{port}",
+        metrics_dir=multiproc_dir,
+    )
+    _HELD.append(server)
+    with open(os.path.join(multiproc_dir, "counter_1.db"), "wb") as handle:
+        handle.write(_db([("t", "t_total", (), "h", 1.0)]))
+    scrape = _ScrapeThread(f"http://{host}:{port}/metrics")
+    scrape.start()
+    scrape.join(30)
+    assert scrape.ok, "the live server did not answer the last scrape"
+    # main ends here, server still referenced by _HELD, nothing closed.
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["exit-with-active-callback"]:
-        _exit_with_active_callback()
+    if sys.argv[1:2] == ["exit-with-scrape"]:
+        _exit_with_scrape(sys.argv[2])
     else:
         unittest.main()
