@@ -7,7 +7,7 @@
 //! copies duplicated for stills) — plus the image-only M-RoPE fast path.
 //! All parameters come from the runtime spec; nothing is hardcoded per model.
 
-use crate::common::{par, resize, token_layout};
+use crate::common::{self, par, resize, token_layout};
 use crate::pipeline::{
     DecodedMedia, Geometry, MmFamilyProcessor, PositionOutput, ProcessedItem, Tensor, TensorData,
     TokenLayout,
@@ -23,8 +23,10 @@ pub struct MropeItem {
 }
 
 /// Resolved processor params, deserialized from the Python-side spec JSON
-/// (unknown fields like `family` are ignored here).
-#[derive(Clone, Debug, serde::Deserialize)]
+/// (unknown fields like `family` are ignored here). `Serialize` is what the
+/// cache fingerprint canonicalizes: the *resolved* struct, so a spec that
+/// relies on defaults and one that spells them out agree.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct QwenVlSpec {
     pub image_token_id: i32,
     pub patch_size: usize,
@@ -40,7 +42,7 @@ pub struct QwenVlSpec {
 
 /// The HF image processor the pipeline must match bit-exactly. Defaults to the
 /// one a default server runs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Resampler {
     /// `Qwen2VLImageProcessor` / `…Fast` — torchvision on a uint8 tensor.
@@ -63,6 +65,18 @@ pub struct QwenVlProcessor {
     spec: QwenVlSpec,
     /// Per-channel u8 → normalized-f32 lookup; see [`normalize_lut`].
     lut: [[f32; 256]; 3],
+    /// [`crate::cache`] identity of `spec`; see
+    /// [`MmFamilyProcessor::processor_fingerprint`].
+    fingerprint: u64,
+}
+
+/// [`MmFamilyProcessor::processor_fingerprint`] of one resolved spec: every
+/// field, in declaration order, including `resample` (which selects the
+/// normalize LUT and the resize kernel and so changes every output value).
+fn fingerprint_of(spec: &QwenVlSpec) -> Result<u64, String> {
+    let canonical =
+        serde_json::to_vec(spec).map_err(|e| format!("qwen_vl spec fingerprint: {e}"))?;
+    Ok(common::content_hash_u64(&canonical))
 }
 
 /// `1 / rescale_factor`; `resolve_native_spec` rejects any other factor.
@@ -89,7 +103,12 @@ impl QwenVlProcessor {
         let lut = core::array::from_fn(|c| {
             normalize_lut(spec.resample, spec.image_mean[c], spec.image_std[c])
         });
-        Ok(Self { spec, lut })
+        let fingerprint = fingerprint_of(&spec)?;
+        Ok(Self {
+            spec,
+            lut,
+            fingerprint,
+        })
     }
 
     pub fn from_spec_json(json: &str) -> Result<Self, String> {
@@ -154,6 +173,10 @@ impl QwenVlProcessor {
 }
 
 impl MmFamilyProcessor for QwenVlProcessor {
+    fn processor_fingerprint(&self) -> Option<u64> {
+        Some(self.fingerprint)
+    }
+
     fn process_item(&self, media: &DecodedMedia) -> Result<ProcessedItem, String> {
         let DecodedMedia::Image { rgb, height, width } = media;
         let (h, w) = (*height, *width);
@@ -201,12 +224,22 @@ impl MmFamilyProcessor for QwenVlProcessor {
         })
     }
 
-    fn layout(&self, input_ids: &[i32], items: &[Geometry]) -> Result<TokenLayout, String> {
+    fn layout(
+        &self,
+        input_ids: &[i32],
+        items: &[Geometry],
+        image_slots: Option<&[bool]>,
+    ) -> Result<TokenLayout, String> {
         let counts = items
             .iter()
             .map(|Geometry::Grid(grid)| self.tokens_per_image(grid))
             .collect::<Vec<_>>();
-        token_layout::layout_by_placeholder(input_ids, self.spec.image_token_id, &counts)
+        token_layout::layout_by_placeholder(
+            input_ids,
+            self.spec.image_token_id,
+            &counts,
+            image_slots,
+        )
     }
 
     fn positions(
@@ -623,6 +656,47 @@ mod tests {
             .err()
             .expect("degenerate geometry must be an Err, never a panic");
         assert!(err.contains("smart_resize"), "unexpected error: {err}");
+    }
+
+    /// The fingerprint is the *resolved* spec, not the JSON text that carried
+    /// it: a defaulted field and an explicit default agree, and every knob
+    /// `process_item` reads moves it. A stale cache entry costs bit-exactness
+    /// with the HF processor, which is the whole point of this port.
+    #[test]
+    fn fingerprint_tracks_processor_settings() {
+        let base = QwenVlProcessor::new(spec()).unwrap();
+        let explicit_default = QwenVlProcessor::from_spec_json(
+            r#"{"image_token_id":1,"patch_size":2,"merge_size":2,"temporal_patch_size":2,
+                "min_pixels":4,"max_pixels":1073741824,"image_mean":[0.0,0.0,0.0],
+                "image_std":[1.0,1.0,1.0],"resample":"aten_u8"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            base.processor_fingerprint(),
+            explicit_default.processor_fingerprint()
+        );
+        assert!(base.processor_fingerprint().is_some());
+
+        let changes: [fn(&mut QwenVlSpec); 8] = [
+            |s| s.patch_size = 4,
+            |s| s.merge_size = 4,
+            |s| s.temporal_patch_size = 1,
+            |s| s.min_pixels = 8,
+            |s| s.max_pixels = 1 << 20,
+            |s| s.image_mean = [0.485, 0.456, 0.406],
+            |s| s.image_std = [0.229, 0.224, 0.225],
+            |s| s.resample = Resampler::Pil,
+        ];
+        for change in changes {
+            let mut mutated = spec();
+            change(&mut mutated);
+            let other = QwenVlProcessor::new(mutated).unwrap();
+            assert_ne!(
+                base.processor_fingerprint(),
+                other.processor_fingerprint(),
+                "a processor setting changed but the cache identity did not"
+            );
+        }
     }
 
     /// The server's message layer gates modalities on what a family declares,
