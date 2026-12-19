@@ -690,23 +690,38 @@ def eagle_sample(
 
     sanitize_nan_logits(next_token_logits, "verify: target model logits")
 
-    # Apply penalty
-    # This is a relaxed version of penalties for speculative decoding.
-    if sampling_info.acc_additive_penalties is not None:
-        next_token_logits.add_(
-            torch.repeat_interleave(
-                sampling_info.acc_additive_penalties,
-                verify_input.draft_token_num,
-                dim=0,
+    # Apply penalty. getattr: this function is driven with stand-in sampling infos.
+    candidates = verify_input.draft_token.reshape(bs, verify_input.draft_token_num)
+    step_penalties = getattr(sampling_info, "step_penalties", None)
+    if step_penalties is not None:
+        # Owned by the penalty pool: every row is penalized as the non-speculative step
+        # that samples it would be, its request's committed history plus the tokens
+        # above it on its own path -- the columns of the chain, the root excluded
+        # because the history counted it when it was sampled -- and its own depth paid
+        # against min_new_tokens. A branching tree would take the tree links here; the
+        # wiring is closed to top-k=1, so the columns are the path. Draft tokens are
+        # target ids, no translation. Where this block sits relative to the logit bias
+        # and the grammar mask is this function's existing order, unchanged.
+        step_penalties.apply_verify(next_token_logits, candidates)
+    else:
+        # This is a relaxed version of penalties for speculative decoding.
+        if sampling_info.acc_additive_penalties is not None:
+            next_token_logits.add_(
+                torch.repeat_interleave(
+                    sampling_info.acc_additive_penalties,
+                    verify_input.draft_token_num,
+                    dim=0,
+                )
             )
-        )
-    if sampling_info.acc_scaling_penalties is not None:
-        apply_scaling_penalties(
-            next_token_logits,
-            torch.repeat_interleave(
-                sampling_info.acc_scaling_penalties, verify_input.draft_token_num, dim=0
-            ),
-        )
+        if sampling_info.acc_scaling_penalties is not None:
+            apply_scaling_penalties(
+                next_token_logits,
+                torch.repeat_interleave(
+                    sampling_info.acc_scaling_penalties,
+                    verify_input.draft_token_num,
+                    dim=0,
+                ),
+            )
     if sampling_info.logit_bias is not None:
         next_token_logits.add_(
             torch.repeat_interleave(
@@ -718,7 +733,6 @@ def eagle_sample(
     if grammar_mask is not None:
         grammar_mask.apply(next_token_logits)
 
-    candidates = verify_input.draft_token.reshape(bs, verify_input.draft_token_num)
     predict_shape = list(next_token_logits.shape)[:-1]
     predict = torch.zeros(predict_shape, dtype=torch.int32, device=device).flatten()
     accept_index = torch.full(
@@ -776,6 +790,22 @@ def eagle_sample(
             else tree_speculative_sampling_target_only
         )
 
+        from functools import partial
+
+        from sglang.srt.speculative import penny_w4_sampler
+
+        # Private opt-in arm: the screened AIR top-p + chain verify kernels, built
+        # for one exact problem shape. None (and no library load) on every other
+        # path, which then runs the sgl_kernel/triton sampling above unchanged.
+        penny = penny_w4_sampler.plan(
+            verify_input=verify_input,
+            sampling_info=sampling_info,
+            batch_size=bs,
+            vocab_size=next_token_logits.shape[-1],
+            device=device,
+            use_rejection_sampling=use_rejection_sampling,
+        )
+
         # These full-vocabulary matrices are consumed by the sampling kernel
         # within this step. Returned tensors were allocated before the scope,
         # so the next CUDA graph replay may safely reclaim these borrowed bytes.
@@ -789,6 +819,17 @@ def eagle_sample(
             )  # (bs * num_draft_tokens, vocab_size)
             maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
             if sampling_info.need_top_k_sampling:
+                if penny is not None:
+                    # The installed top_k_renorm_prob is out-of-place, so this
+                    # keeps pre_k untouched: the Penny arm hands pr_air_w4 the
+                    # post-k matrix as its read-only probs and reuses this own
+                    # softmax buffer as the dense output, in place, instead of a
+                    # fresh torch.empty — a fully unrestricted request
+                    # (top_p == 1, top_k disabled) then keeps its original
+                    # pre-top-k bits with no copy at all. The partial below and
+                    # this local are the buffer's only references and both go
+                    # away right after the sampling call, inside the borrow.
+                    pre_k = target_probs
                 target_probs = top_k_renorm_prob(
                     target_probs,
                     torch.repeat_interleave(
@@ -798,7 +839,8 @@ def eagle_sample(
                 maybe_detect_nan(
                     target_probs, "v2 verify: target_probs after top_k_renorm"
                 )
-            if sampling_info.need_top_p_sampling:
+            # pr_air does top-p on the top-k output below instead of top_p_renorm_prob.
+            if sampling_info.need_top_p_sampling and penny is None:
                 target_probs = top_p_renorm_prob(
                     target_probs,
                     torch.repeat_interleave(
@@ -822,11 +864,14 @@ def eagle_sample(
                     target_probs, "v2 verify: target_probs after min_p_renorm"
                 )
             target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
-            draft_probs = (
-                verify_input.draft_probs
-                if use_rejection_sampling
-                else torch.zeros_like(target_probs)
-            )
+            if use_rejection_sampling:
+                draft_probs = verify_input.draft_probs
+            elif penny is not None:
+                # pr_chain keeps the sole rejected id in a register, so the dense
+                # zeros_like scratch the tree kernel zeroes out is not allocated.
+                draft_probs = None
+            else:
+                draft_probs = torch.zeros_like(target_probs)
             # Defense-in-depth behind the spec_hook startup allowlist: validate
             # the actual kernel inputs before the Triton kernel.
             if use_rejection_sampling and (
@@ -836,6 +881,22 @@ def eagle_sample(
                     "Rejection sampling requires a target-vocab draft proposal "
                     "distribution; the current speculative algorithm/draft worker "
                     "does not produce one (draft_probs missing or vocab-mismatched)."
+                )
+
+            if penny is not None:
+                # Stand-in for the tree kernel, which never sees the requests'
+                # top_p / top_k arrays that pr_air_w4 samples with, nor the
+                # reused output buffer. pre_k is the (rows, V) softmax; pass a
+                # no-copy view_as of the reshaped target_probs (same data_ptr,
+                # (bs, W, V)) rather than the raw 2D base. The partial holds
+                # that view, so the del after the call drops the last
+                # references and pr_air_w4's async writes land before the
+                # borrow can be re-entered.
+                sampling_fn = partial(
+                    penny.verify,
+                    top_ps=sampling_info.top_ps,
+                    top_ks=sampling_info.top_ks,
+                    pre_k_probs=pre_k.view_as(target_probs),
                 )
 
             coins, coins_for_final_sampling = _verify_coins(
@@ -862,6 +923,12 @@ def eagle_sample(
                 threshold_acc=get_spec().speculative_accept_threshold_acc,
                 deterministic=True,
             )
+            if penny is not None:
+                # Drop the partial and the reused softmax buffer inside the
+                # borrow, not at scope exit: the buffer is pr_air_w4's output,
+                # and its final bits — written or deliberately kept — all come
+                # from operations already ordered later on this same stream.
+                del sampling_fn, pre_k
             del (
                 expanded_temperature,
                 target_probs,
@@ -925,14 +992,45 @@ def eagle_sample(
     return predict, num_correct_drafts + 1, accept_index
 
 
+def commit_accept_tokens_to_penalties(
+    sampling_info: SamplingBatchInfo,
+    predict: torch.Tensor,
+    accept_index: torch.Tensor,
+) -> None:
+    """Count the tokens this verify committed into the requests' penalty histories.
+
+    ``accept_index`` holds the row of ``predict`` each accepted token came from and -1
+    where the row accepted nothing, so the gathered tensor's padding slots keep the
+    first token of the batch and are excluded by the mask rather than by writing a
+    sentinel id -- a padded 0 would otherwise count as the real token 0. The bonus
+    token is one of the accepted rows, so the next round's root is already counted and
+    nothing has to credit it later. Runs on the forward stream, before the step
+    publishes its results, which is what lets the next verify read this history without
+    waiting for the host (see sglang.srt.sampling.penalties).
+    """
+    step_penalties = getattr(sampling_info, "step_penalties", None)
+    if step_penalties is None:
+        return
+    # Guarded here: building the arguments launches device work.
+    step_penalties.commit(
+        predict[accept_index.clamp(min=0)], accept_mask=accept_index >= 0
+    )
+
+
 def eagle_prepare_for_decode(batch: ScheduleBatch):
     batch.maybe_evict_swa()
 
     bs = batch.batch_size()
 
     # Accumulate penalty
-    # This is a relaxed version of penalties for speculative decoding.
-    if batch.sampling_info.penalizer_orchestrator.is_required:
+    # This is a relaxed version of penalties for speculative decoding, and the only
+    # credit path for a batch the penalty pool does not own: an owned batch counted its
+    # accepted run on device at acceptance, and crediting the newest host token here as
+    # well would count it twice.
+    if (
+        batch.sampling_info.penalizer_orchestrator is not None
+        and batch.sampling_info.penalizer_orchestrator.is_required
+    ):
         batch.cumulate_penalty_output_tokens()
 
     page_size = batch.token_to_kv_pool_allocator.page_size
