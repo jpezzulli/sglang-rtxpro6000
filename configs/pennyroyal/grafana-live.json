@@ -1,0 +1,685 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "grafana" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Real-time inference overview for all Penny Royal users. Metrics arrive on the Grafana Live channel stream/<stream>/inference as a single inference measurement with scalar numeric fields. Token rates are shown in tokens/s, cache usage and speculative acceptance as percentages of 0 to 1 ratios, and request counts and KV token values as absolute counts. Stats show the latest sample and may retain it if the stream stops.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 1,
+      "panels": [],
+      "title": "Penny Royal Live Inference",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Instantaneous generation rate, tokens/s.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 1,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "tok/s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 3, "w": 4, "x": 0, "y": 1 },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "generation_tps"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "Generation rate",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Instantaneous prefill rate, tokens/s.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 1,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "tok/s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 3, "w": 4, "x": 4, "y": 1 },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "prefill_tps"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "Prefill rate",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Requests currently running.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 0,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 3, "w": 4, "x": 8, "y": 1 },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "running"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "Running requests",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Requests waiting in queue.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 0,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }] },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 3, "w": 4, "x": 12, "y": 1 },
+      "id": 5,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "queued"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "Queued requests",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Active GPU KV cache usage (0-1 ratio).",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 1,
+          "mappings": [],
+          "max": 1,
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 0.8 }, { "color": "red", "value": 0.95 }] },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 3, "w": 4, "x": 16, "y": 1 },
+      "id": 6,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "kv_usage"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "GPU KV usage",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Occupied host cache (HiCache) usage (0-1 ratio).",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 1,
+          "mappings": [],
+          "max": 1,
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 0.8 }, { "color": "red", "value": 0.95 }] },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 3, "w": 4, "x": 20, "y": 1 },
+      "id": 7,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "hicache_usage"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "Host HiCache usage",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Tokens held in the active GPU KV cache (absolute count).",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 0,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] },
+          "unit": "locale"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 3, "w": 6, "x": 0, "y": 4 },
+      "id": 8,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "kv_used_tokens"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "KV used tokens",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Total GPU KV cache capacity in tokens (absolute count).",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 0,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "rgb(110, 110, 120)", "value": null }] },
+          "unit": "locale"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 3, "w": 6, "x": 6, "y": 4 },
+      "id": 9,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "kv_capacity_tokens"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "KV capacity tokens",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Speculative acceptance rate (0-1 ratio).",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 1,
+          "mappings": [],
+          "max": 1,
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "orange", "value": 0.5 }, { "color": "green", "value": 0.7 }] },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 3, "w": 6, "x": 12, "y": 4 },
+      "id": 10,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "acceptance_rate"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "Spec. acceptance rate",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Accepted tokens per verification step, including the bonus token.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 2,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 3, "w": 6, "x": 18, "y": 4 },
+      "id": 11,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "acceptance_length"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "Acceptance length",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Instantaneous decode throughput, tokens/s.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "semi-dark-green" },
+          "custom": { "axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 8, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "never", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "decimals": 1,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "tok/s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 7 },
+      "id": 12,
+      "options": {
+        "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom", "showLegend": false },
+        "tooltip": { "mode": "single", "sort": "none" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "generation_tps"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "Generation throughput (tokens/s)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Instantaneous prefill throughput, tokens/s. Separate panel from generation because the scales differ by roughly two orders of magnitude.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "semi-dark-purple" },
+          "custom": { "axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 8, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "never", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "decimals": 1,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "tok/s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 7 },
+      "id": 13,
+      "options": {
+        "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom", "showLegend": false },
+        "tooltip": { "mode": "single", "sort": "none" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "prefill_tps"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        }
+      ],
+      "title": "Prefill throughput (tokens/s)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Request load: running vs queued, absolute counts.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic-by-name" },
+          "custom": { "axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 8, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "never", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "decimals": 0,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
+      "id": 14,
+      "options": {
+        "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "running"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "queued"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "B"
+        }
+      ],
+      "title": "Request load (counts)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "KV cache occupancy: used vs capacity, absolute token counts.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic-by-name" },
+          "custom": { "axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 8, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "never", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "decimals": 0,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "locale"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "kv_capacity_tokens" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "rgb(110, 110, 120)" } },
+              { "id": "custom.lineInterpolation", "value": "stepAfter" },
+              { "id": "custom.lineStyle", "value": { "fill": "dash" } }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 15 },
+      "id": 15,
+      "options": {
+        "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "kv_used_tokens"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "kv_capacity_tokens"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "B"
+        }
+      ],
+      "title": "KV cache occupancy (tokens)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "grafana", "uid": "grafana" },
+      "description": "Cache usage and speculative acceptance ratios. The ratio fields are 0-1 fractions shown as percentages; acceptance length is tokens per verification step, including the bonus token, on its own right-hand axis.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic-by-name" },
+          "custom": { "axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "Usage / acceptance ratio", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 8, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "never", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "decimals": 1,
+          "mappings": [],
+          "min": 0,
+          "noValue": "—",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "percentunit"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "kv_usage" },
+            "properties": [
+              { "id": "max", "value": 1 },
+              { "id": "custom.axisPlacement", "value": "auto" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "hicache_usage" },
+            "properties": [
+              { "id": "max", "value": 1 },
+              { "id": "custom.axisPlacement", "value": "auto" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "acceptance_rate" },
+            "properties": [
+              { "id": "max", "value": 1 },
+              { "id": "custom.axisPlacement", "value": "auto" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "acceptance_length" },
+            "properties": [
+              { "id": "custom.axisPlacement", "value": "right" },
+              { "id": "custom.axisLabel", "value": "Tokens per verification step" },
+              { "id": "custom.fillOpacity", "value": 0 },
+              { "id": "decimals", "value": 2 },
+              { "id": "displayName", "value": "Acceptance length (tokens/step, right axis)" },
+              { "id": "min", "value": 0 },
+              { "id": "unit", "value": "none" }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 23 },
+      "id": 16,
+      "options": {
+        "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "kv_usage"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "hicache_usage"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "acceptance_rate"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "grafana", "uid": "grafana" },
+          "filter": { "fields": ["time", "acceptance_length"] },
+          "queryType": "measurements",
+          "channel": "stream/${stream}/inference",
+          "refId": "D"
+        }
+      ],
+      "title": "Cache usage & speculative acceptance (0-1 ratios; length on right axis)",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "",
+  "schemaVersion": 38,
+  "tags": ["pennyroyal", "live"],
+  "templating": {
+    "list": [
+      {
+        "current": { "selected": false, "text": "pennyroyal", "value": "pennyroyal" },
+        "hide": 0,
+        "label": "Stream",
+        "name": "stream",
+        "options": [{ "selected": true, "text": "pennyroyal", "value": "pennyroyal" }],
+        "query": "pennyroyal",
+        "skipUrlSync": false,
+        "type": "textbox"
+      }
+    ]
+  },
+  "time": { "from": "now-5m", "to": "now" },
+  "timepicker": { "refresh_intervals": [] },
+  "timezone": "browser",
+  "title": "Penny Royal Live",
+  "uid": "pennyroyal-live",
+  "version": 0,
+  "weekStart": ""
+}
