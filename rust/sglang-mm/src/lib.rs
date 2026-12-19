@@ -6,6 +6,7 @@
 //! * Pure-Rust `rlib` (`default-features = false`), linked by `sglang-server`'s
 //!   MM worker path — no pyo3 in that dependency graph.
 
+pub mod cache;
 pub mod common;
 pub mod driver;
 pub mod inkling;

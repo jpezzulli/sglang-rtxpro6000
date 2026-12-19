@@ -20,10 +20,26 @@ use crate::runtime::Runnable;
 use crate::tokenizer_manager::wiring::TmEvent;
 use crate::utils::{error::Error, fsm::Event};
 
+pub(crate) mod prefix_cache;
+
+#[cfg(test)]
+mod prefix_cache_integration_test;
+
+#[cfg(test)]
+mod prefix_cache_test;
+
 /// Pluggable text→token-ids backend. `Send + Sync` so one instance is shared
 /// (read-only) across all pinned workers.
 pub trait TextTokenizer: Send + Sync {
     fn encode(&self, text: &str) -> Result<TokenIds, Error>;
+
+    /// A template-rendered prompt under `add_special_tokens=false` semantics —
+    /// exactly `encode` + [`strip_auto_specials`] — served from bounded prefix
+    /// reuse when the backend has a token cache. `None` (the default) keeps the
+    /// pool on its plain encode-then-strip path.
+    fn encode_rendered(&self, _text: &str) -> Option<Result<TokenIds, Error>> {
+        None
+    }
 
     /// The special tokens this tokenizer auto-prepends on every `encode` —
     /// Python's `encode("")` probe (`serving_chat._tokenizer_auto_adds_specials`).
@@ -206,13 +222,24 @@ impl Runnable for TokenizerWorker {
                 if let Some(n) = stop_tokens {
                     g.sampling_params.stop_str_max_len = n;
                 }
-                match self.tokenizer.encode(g.text.as_deref().unwrap_or("")) {
+                let text = g.text.as_deref().unwrap_or("");
+                let encoded = if g.skip_special_tokens {
+                    // Rendered prompt: the reuse fast path when the backend has
+                    // one, else the pool's original encode-then-strip (an empty
+                    // prompt fails in `encode`, as before).
+                    match self.tokenizer.encode_rendered(text) {
+                        Some(result) => result,
+                        None => self
+                            .tokenizer
+                            .encode(text)
+                            .map(|ids| strip_auto_specials(ids, &self.auto_specials)),
+                    }
+                } else {
+                    self.tokenizer.encode(text)
+                };
+                match encoded {
                     Ok(ids) => {
-                        g.input_ids = Some(if g.skip_special_tokens {
-                            strip_auto_specials(ids, &self.auto_specials)
-                        } else {
-                            ids
-                        });
+                        g.input_ids = Some(ids);
                         Event::TokenizeDone
                     }
                     Err(err) => Event::Error(err),
@@ -269,6 +296,8 @@ mod tests {
                 rid: "1".into(),
                 state: RequestState::Tokenizing,
                 sink: ResponseSink::Local(sink_tx),
+                // Metrics timing anchor (see `Request::start`).
+                start: std::time::Instant::now(),
                 kind: RequestKind::Generate(Box::new(GenerateRequest {
                     rid: "1".into(),
                     text: Some("hello world".into()),
@@ -329,6 +358,8 @@ mod tests {
                     rid: "1".into(),
                     state: RequestState::Tokenizing,
                     sink: ResponseSink::Local(tokio::sync::mpsc::channel(4).0),
+                    // Metrics timing anchor (see `Request::start`).
+                    start: std::time::Instant::now(),
                     kind: RequestKind::Generate(Box::new(GenerateRequest {
                         rid: "1".into(),
                         text: Some("hi".into()),
