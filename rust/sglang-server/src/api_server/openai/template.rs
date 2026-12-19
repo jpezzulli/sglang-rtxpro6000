@@ -12,9 +12,11 @@ use dynamo_protocols::types::{
     ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestAssistantMessageContentPart,
     ChatCompletionRequestMessage, ChatCompletionRequestSystemMessageContent,
     ChatCompletionRequestSystemMessageContentPart, ChatCompletionRequestUserMessageContent,
-    ChatCompletionRequestUserMessageContentPart, CreateChatCompletionRequest,
+    ChatCompletionRequestUserMessageContentPart,
 };
-use dynamo_renderer::{ChatTemplate, ContextMixins, PromptContextMixin, PromptFormatter};
+use dynamo_renderer::{
+    ChatTemplate, ContextMixins, OAIChatLikeRequest, PromptContextMixin, PromptFormatter,
+};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -59,11 +61,12 @@ pub enum ChatFormatter {
 }
 
 impl ChatFormatter {
-    /// Render the request's messages to a single prompt string.
-    pub(super) fn render(
-        &self,
-        request: &CreateChatCompletionRequest,
-    ) -> Result<String, TemplateError> {
+    /// Render the request's messages to a single prompt string. Takes the
+    /// Dynamo request trait so callers can carry per-request chat-template
+    /// kwargs (see `dynamo_renderer::OAIChatLikeRequest::chat_template_args`,
+    /// the chat route's `TemplatedChatRequest`); legacy templates read the
+    /// typed messages through the same trait.
+    pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {
         match self {
             ChatFormatter::HuggingFace(formatter) => {
                 let PromptFormatter::OAI(formatter) = formatter;
@@ -136,13 +139,17 @@ pub struct LegacyFormatter {
 }
 
 impl LegacyFormatter {
-    pub(super) fn render(
-        &self,
-        request: &CreateChatCompletionRequest,
-    ) -> Result<String, TemplateError> {
+    pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {
+        // The legacy path formats from the typed messages; every request type
+        // the OpenAI adapter renders (bare or kwargs-wrapped) exposes them.
+        let messages = request
+            .typed_messages()
+            .ok_or_else(|| TemplateError::Renderer {
+                message: "legacy chat templates need typed messages".into(),
+            })?;
         let mut system_message = self.spec.system_message.clone();
-        let mut messages: Vec<(String, String)> = Vec::new();
-        for message in &request.messages {
+        let mut rendered: Vec<(String, String)> = Vec::new();
+        for message in messages {
             match message {
                 ChatCompletionRequestMessage::System(message) => {
                     system_message = extract_system_text(&message.content)?;
@@ -169,7 +176,7 @@ impl LegacyFormatter {
                             text
                         }
                     };
-                    messages.push((self.spec.roles.0.clone(), content));
+                    rendered.push((self.spec.roles.0.clone(), content));
                 }
                 ChatCompletionRequestMessage::Assistant(message) => {
                     let content = message
@@ -178,7 +185,7 @@ impl LegacyFormatter {
                         .map(extract_assistant_text)
                         .transpose()?
                         .unwrap_or_default();
-                    messages.push((self.spec.roles.1.clone(), content));
+                    rendered.push((self.spec.roles.1.clone(), content));
                 }
                 other => {
                     return Err(TemplateError::UnsupportedRole {
@@ -193,8 +200,8 @@ impl LegacyFormatter {
             }
         }
         // Python's `generate_chat_conv` appends the assistant opening.
-        messages.push((self.spec.roles.1.clone(), String::new()));
-        self.render_prompt(&system_message, &messages)
+        rendered.push((self.spec.roles.1.clone(), String::new()));
+        self.render_prompt(&system_message, &rendered)
     }
 
     fn render_prompt(

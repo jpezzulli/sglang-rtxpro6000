@@ -16,7 +16,11 @@ use crate::utils::{error::Error, regex::RegexPattern};
 /// `_SAMPLING_EPS` — temperatures in `[0, eps)` mean greedy decoding.
 const SAMPLING_EPS: f64 = 1e-6;
 /// `TOP_K_ALL = 1 << 30` — `top_k` sentinel for "consider the whole vocabulary".
-const TOP_K_ALL: i64 = 1 << 30;
+pub(crate) const TOP_K_ALL: i64 = 1 << 30;
+/// Python `_DEFAULT_SAMPLING_PARAMS["top_k"]` — the wire value for "no top-k
+/// limit"; `post_init` maps it to `TOP_K_ALL` (a negative other than -1 stays
+/// an error there, as Python's own validation does).
+pub(crate) const TOP_K_DISABLED: i64 = -1;
 /// Most stop STRINGS accepted per request. The scheduler scans the decoded text
 /// once per stop per decode step, so this is a per-step multiplier: 50k stops
 /// measured 20.4 ms/step from a 586 KB body.

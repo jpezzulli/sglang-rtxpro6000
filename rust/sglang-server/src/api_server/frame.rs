@@ -169,6 +169,12 @@ pub(super) fn frame_value(out: &ChunkEvent, rid: &str) -> serde_json::Value {
             "id": rid,
             "prompt_tokens": out.prompt_tokens,
             "completion_tokens": out.completion_tokens,
+            // Python's `TokenizerManager` puts both on every generation frame
+            // (`meta_info.update({... "reasoning_tokens", "cached_tokens"})`),
+            // ungated — `--enable-cache-report` gates only whether the cache hit
+            // reaches an OpenAI `usage`, never whether `/generate` reports it.
+            "reasoning_tokens": out.reasoning_tokens,
+            "cached_tokens": out.cached_tokens,
             // Full dict (type + matched + message + status_code + …), or null.
             "finish_reason": out.finish_reason,
         },
@@ -257,7 +263,8 @@ pub(super) fn cumulative_frame_json(
     // Alphabetical by convention only — a stable order that is easy to extend and
     // diff.
     let mut m = String::new();
-    let _ = write!(m, "{{\"completion_tokens\":{}", o.completion_tokens);
+    let _ = write!(m, "{{\"cached_tokens\":{}", o.cached_tokens);
+    let _ = write!(m, ",\"completion_tokens\":{}", o.completion_tokens);
     let _ = write!(m, ",\"finish_reason\":{finish}");
     if let Some(h) = &acc.hidden_json {
         let _ = write!(m, ",\"hidden_states\":{h}");
@@ -288,7 +295,8 @@ pub(super) fn cumulative_frame_json(
     if !acc.out_top_json.is_empty() {
         let _ = write!(m, ",\"output_top_logprobs\":[{}]", acc.out_top_json);
     }
-    let _ = write!(m, ",\"prompt_tokens\":{}}}", o.prompt_tokens);
+    let _ = write!(m, ",\"prompt_tokens\":{}", o.prompt_tokens);
+    let _ = write!(m, ",\"reasoning_tokens\":{}}}", o.reasoning_tokens);
 
     let mut s = String::with_capacity(acc.text_json.len() + acc.ids_json.len() + m.len() + 40);
     s.push('{');
@@ -432,6 +440,12 @@ impl OutputAccumulator {
         o.token_ids.extend_from_slice(&d.token_ids); // token_ids doubles as output_ids
         o.completion_tokens += d.completion_tokens;
         o.prompt_tokens = d.prompt_tokens; // constant across the request
+        // The counters are per-request totals carried on every chunk, NOT this
+        // chunk's share of them, so — like `prompt_tokens` — the later frame wins.
+        // `completion_tokens` above IS a genuine delta and does sum; conflating the
+        // two would count the prompt cache (and the reasoning trace) once per step.
+        o.cached_tokens = d.cached_tokens;
+        o.reasoning_tokens = d.reasoning_tokens;
         if d.finish_reason.is_some() {
             o.finish_reason = d.finish_reason.clone();
         }
@@ -668,6 +682,57 @@ mod tests {
         assert_eq!(opt_texts(&t), Some(t.as_slice()));
     }
 
+    /// The counters are per-request totals, so the LATEST frame wins rather than
+    /// the sum: a request that streamed two steps and repeated its cache hit in
+    /// both is billed ONE cache hit, and a trace that grew from 1 token to 3 grew
+    /// by 3 — not by 4. `completion_tokens` is the one column that really is a
+    /// per-step delta, and it still adds up.
+    #[test]
+    fn accumulated_counters_are_the_latest_frame_not_a_sum() {
+        let mut acc = OutputAccumulator::default();
+        for (step, reasoning) in [("a", 1u32), ("b", 3u32)] {
+            acc.fold(&ChunkEvent {
+                rid: "5".into(),
+                text: step.into(),
+                token_ids: vec![1],
+                completion_tokens: 1,
+                prompt_tokens: 40,
+                cached_tokens: 12,
+                reasoning_tokens: reasoning,
+                ..Default::default()
+            });
+        }
+        let out = acc.into_output();
+        assert_eq!(out.completion_tokens, 2, "deltas sum");
+        assert_eq!(out.cached_tokens, 12, "a repeated total is not 24");
+        assert_eq!(out.reasoning_tokens, 3, "the latest count, not 1 + 3");
+    }
+
+    /// Both counters reach `/generate`'s `meta_info` — what the Anthropic adapter
+    /// reads — on the memoized fast path as well as the `Value` builder, so the two
+    /// framings of one stream cannot disagree about the bill.
+    #[test]
+    fn meta_info_reports_both_counters_on_both_frame_paths() {
+        let event = ChunkEvent {
+            rid: "5".into(),
+            prompt_tokens: 40,
+            completion_tokens: 2,
+            cached_tokens: 12,
+            reasoning_tokens: 3,
+            ..Default::default()
+        };
+        let slow = frame_value(&event, "5");
+        assert_eq!(slow["meta_info"]["cached_tokens"], 12);
+        assert_eq!(slow["meta_info"]["reasoning_tokens"], 3);
+
+        let mut acc = OutputAccumulator::default();
+        acc.fold(&event);
+        let fast = as_json(&cumulative_frame_json(&acc, "5", None).expect("no extras → fast path"));
+        assert_eq!(fast["meta_info"]["cached_tokens"], 12);
+        assert_eq!(fast["meta_info"]["reasoning_tokens"], 3);
+        assert_eq!(fast, slow, "both paths must emit the same document");
+    }
+
     /// Parse a frame so the fast and slow paths can be compared as documents.
     fn as_json(frame: &str) -> serde_json::Value {
         serde_json::from_str(frame).expect("a frame must be valid JSON")
@@ -799,6 +864,10 @@ mod tests {
                     token_ids: vec![-2, 3],
                     completion_tokens: 2,
                     prompt_tokens: 4,
+                    // Cumulative counters on a delta frame: the fast and the slow
+                    // builder must agree on them too, not just on the logprobs.
+                    cached_tokens: 12,
+                    reasoning_tokens: 3,
                     finish_reason: serde_json::from_value(
                         serde_json::json!({"type": "stop", "matched": 3}),
                     )

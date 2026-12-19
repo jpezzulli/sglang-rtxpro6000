@@ -33,6 +33,8 @@ pub struct RustServerServerArgs {
     /// CPU core ids the pools pin to (e.g. this rank's NUMA-local cores minus
     /// the scheduler's reserved launch cores). `None` → run unpinned.
     pub cores: Option<Vec<usize>>,
+    /// The launch `--api-key` the listener enforces (see `api_server::auth`).
+    pub api_key: ApiKey,
 }
 
 impl Default for RustServerServerArgs {
@@ -44,7 +46,54 @@ impl Default for RustServerServerArgs {
             from_scheduler_cap: 8192,
             channel_cap: 8192,
             cores: None,
+            api_key: ApiKey::new(None),
         }
+    }
+}
+
+/// The launch API key, carried privately from Python to the HTTP gate.
+///
+/// Deliberately NOT a [`ServerArgs`] field: that struct is a `#[pyclass]` whose
+/// fields are readable from Python and are the config dump `/server_info` is
+/// shaped out of, so a secret there is a secret on the wire. It is also not
+/// `Serialize`, and its `Debug` prints only presence, so a `{:?}` of any config
+/// holding one stays publishable; the value itself only goes to the comparison
+/// in the request gate.
+#[derive(Clone)]
+pub struct ApiKey(Option<String>);
+
+impl ApiKey {
+    /// Empty is unset: Python's middleware checks the key for truthiness
+    /// (`if api_key:`), so `--api-key ''` leaves the routes open.
+    pub fn new(key: Option<String>) -> Self {
+        Self(key.filter(|key| !key.is_empty()))
+    }
+
+    /// Hand the value to the gate, which owns it from here.
+    pub(crate) fn into_key(self) -> Option<String> {
+        self.0
+    }
+
+    /// Whether a launch configured a key at all — with no value in hand, so a
+    /// boot-time check cannot print the secret it is talking about.
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl From<String> for ApiKey {
+    fn from(key: String) -> Self {
+        Self::new(Some(key))
+    }
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "ApiKey(set)"
+        } else {
+            "ApiKey(unset)"
+        })
     }
 }
 
@@ -110,6 +159,12 @@ pub struct ServerArgs {
     /// When set, chat completions strip the model's reasoning markers out of
     /// `content` into `reasoning_content` — both unary and streaming.
     pub reasoning_parser: Option<String>,
+    /// `--default-chat-template-kwargs`, verbatim: launch-resolved template
+    /// variables every chat render receives unless the request's own
+    /// `chat_template_kwargs` override them (request wins; the Python
+    /// `OpenAIServingChat` precedence, mirrored in
+    /// `api_server::openai::chat::resolve_chat_template_kwargs`).
+    pub default_chat_template_kwargs: Option<DefaultChatTemplateKwargs>,
     /// Python's global default for whether an SSE stream ends with a usage chunk.
     pub stream_response_default_include_usage: bool,
     /// Pinned tokenizer threads / detok shards (Python asserts both ≥ 1).
@@ -137,6 +192,12 @@ pub struct ServerArgs {
     /// the scheduler simply won't produce them, so the request would 200 with the
     /// field silently missing.
     pub enable_return_hidden_states: bool,
+    /// `--enable-cache-report`. Gates the cache hit in `usage`, exactly as Python's
+    /// `UsageProcessor._details_if_cached` does: the scheduler counted the cached
+    /// prompt tokens either way (they ride the egress frame regardless), but
+    /// advertising them in billing output is opt-in, and the Anthropic adapter
+    /// reads `prompt_tokens_details.cached_tokens` out of that same decision.
+    pub enable_cache_report: bool,
     /// Output slots reserved per request on top of its input (eagle stores draft
     /// tokens there). Not a `server_args` field — `TokenizerManager` derives it and
     /// `RustServer._build_server_args` stamps it in, so both sides count alike.
@@ -164,6 +225,7 @@ impl ServerArgs {
         chat_template,
         tool_call_parser,
         reasoning_parser,
+        default_chat_template_kwargs,
         stream_response_default_include_usage,
         tokenizer_worker_num,
         detokenizer_worker_num,
@@ -174,6 +236,7 @@ impl ServerArgs {
         preferred_sampling_params,
         allow_auto_truncate,
         enable_return_hidden_states,
+        enable_cache_report,
         num_reserved_tokens,
         version,
         max_total_num_tokens,
@@ -194,6 +257,7 @@ impl ServerArgs {
         chat_template: Option<String>,
         tool_call_parser: Option<String>,
         reasoning_parser: Option<String>,
+        default_chat_template_kwargs: Option<DefaultChatTemplateKwargs>,
         stream_response_default_include_usage: bool,
         tokenizer_worker_num: usize,
         detokenizer_worker_num: usize,
@@ -204,6 +268,7 @@ impl ServerArgs {
         preferred_sampling_params: Option<PreferredSamplingParams>,
         allow_auto_truncate: bool,
         enable_return_hidden_states: bool,
+        enable_cache_report: bool,
         num_reserved_tokens: u64,
         version: String,
         max_total_num_tokens: u64,
@@ -222,6 +287,7 @@ impl ServerArgs {
             chat_template,
             tool_call_parser,
             reasoning_parser,
+            default_chat_template_kwargs,
             stream_response_default_include_usage,
             tokenizer_worker_num,
             detokenizer_worker_num,
@@ -232,6 +298,7 @@ impl ServerArgs {
             preferred_sampling_params,
             allow_auto_truncate,
             enable_return_hidden_states,
+            enable_cache_report,
             num_reserved_tokens,
             version,
             max_total_num_tokens,
@@ -258,6 +325,7 @@ impl Default for ServerArgs {
             chat_template: None,
             tool_call_parser: None,
             reasoning_parser: None,
+            default_chat_template_kwargs: None,
             stream_response_default_include_usage: false,
             tokenizer_worker_num: 1,
             detokenizer_worker_num: 1,
@@ -268,6 +336,7 @@ impl Default for ServerArgs {
             preferred_sampling_params: None,
             allow_auto_truncate: false,
             enable_return_hidden_states: false,
+            enable_cache_report: false,
             num_reserved_tokens: 0,
             version: String::new(),
             max_total_num_tokens: 0,
@@ -292,6 +361,34 @@ impl<'py> pyo3::FromPyObject<'_, 'py> for PreferredSamplingParams {
                 "preferred_sampling_params is not valid JSON: {e}"
             ))
         })
+    }
+}
+
+/// `--default-chat-template-kwargs`, carried verbatim as a JSON object. Same
+/// carriage as [`PreferredSamplingParams`] (text across the boundary, parsed
+/// once at boot): the keys are template-specific, so there is no fixed field
+/// list to model, and a non-object is a boot error rather than a silently
+/// ignored knob. `RustServer._build_server_args` dumps the resolved
+/// `server_args.default_chat_template_kwargs` dict; the chat renderer merges
+/// it under each request's own `chat_template_kwargs`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+pub struct DefaultChatTemplateKwargs(pub serde_json::Map<String, serde_json::Value>);
+
+impl<'py> pyo3::FromPyObject<'_, 'py> for DefaultChatTemplateKwargs {
+    type Error = pyo3::PyErr;
+
+    fn extract(obj: pyo3::Borrowed<'_, 'py, pyo3::PyAny>) -> pyo3::PyResult<Self> {
+        let text = obj.extract::<String>()?;
+        match serde_json::from_str(&text) {
+            Ok(serde_json::Value::Object(kwargs)) => Ok(Self(kwargs)),
+            Ok(_) => Err(pyo3::exceptions::PyValueError::new_err(
+                "default_chat_template_kwargs must decode to a JSON object",
+            )),
+            Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "default_chat_template_kwargs is not valid JSON: {e}"
+            ))),
+        }
     }
 }
 
@@ -531,6 +628,25 @@ impl ServerArgs {
         Ok(())
     }
 
+    /// The one launch combination the API key cannot coexist with: a prefill
+    /// node, whose PD KV bootstrap registry is mounted on this same listener
+    /// ([`Self::enable_pd_bootstrap`] — rust-server mode aliases
+    /// `disaggregation_bootstrap_port` to the api port) and is driven by unchanged
+    /// KV peers that send unauthenticated `GET`/`PUT /route`. Once the key gates
+    /// the final router those registrations cannot be sent at all, so say so at
+    /// boot instead of opening a listener that 401s its own topology.
+    pub fn validate_api_key(&self, api_key: &ApiKey) -> Result<(), String> {
+        if self.enable_pd_bootstrap() && api_key.is_set() {
+            return Err(
+                "--api-key cannot protect a prefill listener: the PD KV bootstrap \
+                 registry shares this port and the KV peers call it without a token, \
+                 so run this topology unkeyed or leave PD mode."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// True on a prefill or decode node — requests need bootstrap routing.
     pub fn is_disaggregation(&self) -> bool {
         self.disaggregation_mode != DisaggregationMode::Null
@@ -621,6 +737,36 @@ mod tests {
             ..Default::default()
         };
         assert!(sa.validate().is_ok());
+    }
+
+    /// A prefill node cannot take a key: the bootstrap registry it must expose for
+    /// KV peers lives on the same gated listener. Only that combination fails, and
+    /// the rejection never quotes the key it is talking about.
+    #[test]
+    fn pd_prefill_rejects_a_configured_api_key() {
+        let key = ApiKey::new(Some("fake-launch-key".into()));
+        let mut sa = ServerArgs {
+            served_model_name: "m".into(),
+            ..Default::default()
+        };
+        // PD off: the key is the whole point of the listener.
+        assert!(sa.validate_api_key(&key).is_ok());
+        sa.disaggregation_mode = DisaggregationMode::Prefill;
+        let err = sa.validate_api_key(&key).unwrap_err();
+        assert!(err.contains("--api-key"), "{err}");
+        assert!(
+            !err.contains("fake-launch-key"),
+            "the value stays private: {err}"
+        );
+        // No key, and an empty one (which is no key), both still boot.
+        assert!(sa.validate_api_key(&ApiKey::new(None)).is_ok());
+        assert!(
+            sa.validate_api_key(&ApiKey::new(Some(String::new())))
+                .is_ok()
+        );
+        // Decode registers nothing, so a keyed decode node is fine.
+        sa.disaggregation_mode = DisaggregationMode::Decode;
+        assert!(sa.validate_api_key(&key).is_ok());
     }
 
     /// `--log-level-http` overrides `--log-level` for the access log; unset or
