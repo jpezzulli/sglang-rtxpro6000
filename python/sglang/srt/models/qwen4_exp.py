@@ -1618,6 +1618,33 @@ _ONLINE_ROWWISE_FP8_LOGGED_SIGNATURES = set()
 _HC_APPLY_FUSED_ROWS = frozenset({4, 8, 12, 16, 20, 24, 28})
 
 
+class _PendingHCCombine:
+    """A layer's MoE-boundary HC combine that has not been launched yet.
+
+    Step 2 of the private TP1 fixed-W4 trial: at the one boundary step 1 did not
+    reach -- a layer's packed-expert output feeding the next layer's attention --
+    the apply is the only thing standing between the block the MoE returned and
+    the next mix's K0, and that K0 already owns the row slice the apply writes.
+    So the combine travels across the model loop in place of the packed residual
+    and is launched as that K0's prologue by the same
+    ``GatedResidual.combine_then_mix`` step 1 uses inside a layer: the standalone
+    apply launch goes away, and with it the residual's round trip through memory.
+    The pack itself does not -- K0 still writes the applied residual once, out of
+    place, and hands it back as the pair the next combine consumes -- but it is
+    written by the launch that needed it anyway, and this layer's block is what
+    crosses the boundary. ``hidden_states`` stays that block tensor. The object
+    is ephemeral: one forward, one consumer, no state kept between calls. Any
+    path that needs the residual as a real tensor materializes it with the
+    ordinary ``combine`` instead.
+    """
+
+    __slots__ = ("hc", "residuals")
+
+    def __init__(self, hc: "GatedResidual", residuals) -> None:
+        self.hc = hc
+        self.residuals = residuals
+
+
 class Qwen4ExpLayerExtensionMixin:
     def _init_qwen4_exp_layer_extensions(
         self,
@@ -1926,6 +1953,23 @@ class Qwen4ExpLayerExtensionMixin:
         *,
         ple_batch: Optional[_PLEBatch],
     ):
+        if isinstance(residual, _PendingHCCombine):
+            # Step 2: the previous layer handed its MoE combine to this mix. It
+            # becomes the K0 prologue exactly as step 1's does at the in-layer
+            # boundary, and this is the one and only place it is consumed --
+            # before the block is repeated to the packed width, which is the
+            # point the pack would have been materialized at.
+            if self.ple is None:
+                fused = residual.hc.combine_then_mix(
+                    hidden_states, residual.residuals, self.attn_hyper_connection
+                )
+                if fused is not None:
+                    return fused
+            # Declined (an unsupported layout, `SGLANG_HC_COMBINE_SPLIT=0`, a
+            # deterministic run) or a PLE after all: launch the apply the
+            # ordinary way, once, and continue on the path this call had before.
+            hidden_states = residual.hc.combine(hidden_states, residual.residuals)
+            residual = None
         hc_dim = self.hc_count * self.hidden_size
         if hidden_states.shape[-1] != hc_dim:
             assert hidden_states.shape[-1] == self.hidden_size
@@ -2050,7 +2094,19 @@ class Qwen4ExpLayerExtensionMixin:
         hidden_states: torch.Tensor,
         residual: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
+        defer_hc_combine: bool = False,
     ):
+        if defer_hc_combine:
+            # Step 2: hand the apply to the next layer's mix rather than
+            # launching it here. Nothing between here and that mix reads the
+            # residual -- `Qwen4ExpModel._hc_defer_to_next_layer` excluded the
+            # PLE layer, the last layer, the draft's captured layers and the
+            # stall diagnostics -- so this boundary launches no apply kernel of
+            # its own: the next mix's K0 writes the applied residual instead.
+            return (
+                hidden_states,
+                _PendingHCCombine(self.mlp_hyper_connection, residual),
+            )
         hidden_states = self.mlp_hyper_connection.combine(hidden_states, residual)
         return hidden_states, None
 
@@ -2096,7 +2152,12 @@ class Qwen4ExpLinearDecoderLayer(
         mark_decoder_stage("before_experts")
         hidden_states = self._run_qwen4_exp_mlp(hidden_states, forward_batch)
         mark_decoder_stage("experts")
-        return self._postprocess_qwen4_exp_layer(hidden_states, residual, forward_batch)
+        return self._postprocess_qwen4_exp_layer(
+            hidden_states,
+            residual,
+            forward_batch,
+            kwargs.get("defer_hc_combine", False),
+        )
 
 
 class Qwen4ExpAttentionDecoderLayer(
@@ -2284,7 +2345,12 @@ class Qwen4ExpAttentionDecoderLayer(
         mark_decoder_stage("before_experts")
         hidden_states = self._run_qwen4_exp_mlp(hidden_states, forward_batch)
         mark_decoder_stage("experts")
-        return self._postprocess_qwen4_exp_layer(hidden_states, residual, forward_batch)
+        return self._postprocess_qwen4_exp_layer(
+            hidden_states,
+            residual,
+            forward_batch,
+            kwargs.get("defer_hc_combine", False),
+        )
 
 
 ALL_DECODER_LAYER_TYPES = {
@@ -2392,6 +2458,61 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 )
         self._dflash_completed_layer_ids = tuple(ids)
 
+    def _hc_defer_to_next_layer(
+        self, layer_id: int, block_rows: int, diagnostics: Any
+    ) -> bool:
+        """May ``layer_id``'s MoE combine wait for the next layer's attention mix?
+
+        The order is the gate. First nothing may be read at all while a trace is
+        in flight; then the private W4 trial's own proof -- the qualified row
+        count, matched against the block rows this fold consumes, on one
+        tensor-parallel rank -- because that is what makes a launch a candidate:
+        an ineligible forward (draft, prefill, idle, warmup, TP2, deterministic,
+        the flag off) stops here, reading neither the parallel bag nor anything
+        on the layers, so a forward whose layers are not HC layers at all never
+        meets an attribute it does not have, and step 1's boundary is left
+        exactly as it was.
+
+        Only a candidate then asks what this pair may defer: the next layer has
+        to exist (its combined output is the model's own packed HC return, which
+        NEXTN and the draft consume) and must not run a PLE (the PLE query reads
+        the combined residual); this layer's completed output must not feed the
+        DFlash2 draft or an aux capture, nor the next layer's; and the QSA stall
+        diagnostics, which records the packed layer-entry shape, must be off for
+        this forward -- tested on the resolved local, never on
+        `SGLANG_QSA_STALL_DIAGNOSTICS`, since the diagnostics are None under
+        capture and on every decode-shaped launch, so a run that never asked for
+        them still fuses and turning them on costs the fusion and nothing else.
+        Last the split pair's own switch: no split combine, no fold to hand the
+        apply to. The fold's geometry check remains the backstop -- a hand-off
+        it declines is materialized with the ordinary combine.
+        """
+        if torch.compiler.is_compiling():
+            return False
+        rows = get_forward().penny_m16_both
+        if rows not in _HC_APPLY_FUSED_ROWS or rows != block_rows:
+            return False
+        if get_parallel().tp_size != 1:
+            return False
+        if layer_id + 1 >= self.end_layer:
+            return False
+        layer, next_layer = self.layers[layer_id], self.layers[layer_id + 1]
+        if (
+            getattr(next_layer, "ple", None) is not None
+            or diagnostics is not None
+            or layer_id in self._dflash_completed_layer_ids
+            or getattr(layer, "_is_layer_to_capture", False)
+            or getattr(next_layer, "_is_layer_to_capture", False)
+        ):
+            return False
+        return bool(
+            getattr(
+                getattr(layer, "mlp_hyper_connection", None),
+                "_split_combine_ok",
+                False,
+            )
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -2440,6 +2561,11 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 next_ple = getattr(self.layers[i + 1], "ple", None)
                 if next_ple is not None:
                     next_ple.start_prefetch(ple_batch, forward_batch)
+            # Step 2: this forward's own decision, per transition and per layer --
+            # a hint travels, not a flag on the layer or on the batch.
+            defer_hc_combine = self._hc_defer_to_next_layer(
+                i, hidden_states.shape[0], diagnostics
+            )
             if diagnostics is not None:
                 layer_span = diagnostics.track(
                     layer_id=i,
@@ -2459,6 +2585,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     residual=residual,
                     forward_batch=forward_batch,
                     ple_batch=ple_batch,
+                    defer_hc_combine=defer_hc_combine,
                     captured_last_layer_outputs=(
                         aux_hidden_states
                         if getattr(layer, "_is_layer_to_capture", False)
