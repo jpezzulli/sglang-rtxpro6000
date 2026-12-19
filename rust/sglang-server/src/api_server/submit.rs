@@ -45,6 +45,8 @@ pub(super) async fn submit(
         state: RequestState::Received,
         sink: ResponseSink::Local(tx),
         kind,
+        // The request series time from here (see `Request::start`).
+        start: std::time::Instant::now(),
     };
     match state
         .senders

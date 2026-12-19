@@ -139,6 +139,22 @@ from sglang.version import __version__
 logger = logging.getLogger(__name__)
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
+
+def _redacted_server_args_for_log(server_args) -> dict:
+    """``resolved_dict()`` for log output, with API credentials masked.
+
+    Log-only: masks the credential fields on the freshly projected copy, so
+    the record, the published runtime config, the /server_info readback and
+    the warmup Authorization header all keep the real values; unset
+    credentials are left untouched.
+    """
+    projected = server_args.resolved_dict()
+    for secret_field in ("api_key", "admin_api_key"):
+        if projected.get(secret_field):
+            projected[secret_field] = "***"
+    return projected
+
+
 _is_cuda = is_cuda()
 
 
@@ -251,7 +267,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 kwargs["log_level"] = "error"
             server_args = self.server_args_class(**kwargs)
         self.server_args = server_args
-        logger.info(f"server_args={server_args.resolved_dict()}")
+        logger.info(f"server_args={_redacted_server_args_for_log(server_args)}")
 
         # Rust Server is not supported with the offline Engine API
         if envs.SGLANG_RUST_SERVER.get():
@@ -1076,7 +1092,7 @@ class Engine(EngineScoreMixin, EngineBase):
             # Allocate ports for inter-process communications
             if port_args is None:
                 port_args = PortArgs.init_new(server_args)
-            logger.info(f"server_args={server_args.resolved_dict()}")
+            logger.info(f"server_args={_redacted_server_args_for_log(server_args)}")
 
             # Start the engine info bootstrap server if per-rank info is needed.
             engine_info_bootstrap_server = None
