@@ -94,6 +94,37 @@ NIXL_TOML_BY_PROFILE = {
     "next-dflash2": "nixl-posix.toml",
     "27b": "nixl-posix.toml",
 }
+# The optional Grafana Live push is one pair: where to push, and the path of the
+# file that holds the Grafana-issued bearer token. Neither line exists by
+# default, which is how every launch stayed before the pair existed. The runtime
+# reads the token file itself: this program never opens, copies, prints or
+# rewrites it, so neither half of the pair can carry the secret.
+GRAFANA_LIVE_URL_KEY = "PENNY_GRAFANA_LIVE_URL"
+GRAFANA_LIVE_TOKEN_FILE_KEY = "PENNY_GRAFANA_LIVE_TOKEN_FILE"
+GRAFANA_LIVE_KEYS = (GRAFANA_LIVE_URL_KEY, GRAFANA_LIVE_TOKEN_FILE_KEY)
+GRAFANA_LIVE_PUSH_ROUTE = "/api/live/push/"
+GRAFANA_LIVE_URL_RULE = (
+    f"must be a ws:// or wss:// destination ending {GRAFANA_LIVE_PUSH_ROUTE}"
+    "<stream id>: a host or bracketed IPv6, an optional numeric port, an "
+    "optional proxy path in front of the route, a stream id of letters, digits, "
+    "'-' and '_', and no user info, password, query, fragment, space or "
+    "credential anywhere in it"
+)
+# One host, one optional port, proxy path segments without a '/', then the fixed
+# route and its one-segment id. No nested quantifier over a class that can
+# itself match '/', so a wrong tail cannot backtrack into a pass.
+GRAFANA_LIVE_URL_RE = re.compile(
+    r"^(?:ws|wss)://"
+    r"(?:[A-Za-z0-9][A-Za-z0-9.\-]*|\[[0-9A-Za-z:.%]+\])"
+    r"(?::[1-9][0-9]{0,4})?"
+    r"(?:/[A-Za-z0-9.\-_~%+]+)*"
+    + re.escape(GRAFANA_LIVE_PUSH_ROUTE)
+    + r"[A-Za-z0-9_-]+$"
+)
+GRAFANA_LIVE_TOKEN_FILE_RULE = (
+    "must be the absolute path of the file holding the token (inside a "
+    "container, the path inside it), not the token itself"
+)
 # Runtime settings the mounted startup scripts deliberately leave to the
 # container environment, so the generated run.sh forwards them with -e. This is
 # exactly the list the manual docker/pennyroyal/compose.yaml environment block
@@ -129,6 +160,8 @@ CONTAINER_PASSTHROUGH_KEYS = (
     "PENNY_REASONING_EFFORT",
     "NCCL_P2P_DISABLE",
     "FLASHINFER_GDN_FP16_ACCUM_MMA",
+    GRAFANA_LIVE_URL_KEY,
+    GRAFANA_LIVE_TOKEN_FILE_KEY,
 ) + EXPERIMENTAL_EXEC_KEYS
 # Settings that only mean something while the disk tier is mounted, so a
 # generated launch with the tier off does not carry them at all.
@@ -412,6 +445,24 @@ SHARED_KEYS: tuple[KeySpec, ...] = (
         advanced=True,
         prompt="Max total tokens (empty = automatic KV sizing)",
     ),
+    KeySpec(
+        GRAFANA_LIVE_URL_KEY,
+        "Grafana Live push destination: ws:// or wss:// …"
+        f"{GRAFANA_LIVE_PUSH_ROUTE}<stream id> (blank = Live off)",
+        "live-url",
+        advanced=True,
+        prompt="Grafana Live push URL (blank = off; "
+        f"wss://host/api/live/push/<stream id>, or the same under a proxy path)",
+    ),
+    KeySpec(
+        GRAFANA_LIVE_TOKEN_FILE_KEY,
+        "file the runtime reads the Grafana Live bearer token from (a path, "
+        "never the token; blank = Live off)",
+        "live-token-file",
+        advanced=True,
+        prompt="Grafana Live token file path (blank = off; the file holding "
+        "the token, not the token itself)",
+    ),
 )
 
 NATIVE_KEYS: tuple[KeySpec, ...] = (
@@ -579,11 +630,18 @@ def parse_env_text(text: str, source: str = "<config>") -> dict[str, str]:
             line = line[len("export ") :].lstrip()
         key, sep, value = line.partition("=")
         key = key.strip()
+        # The line and the key are not repeated in either refusal: the line an
+        # operator pasted into the file may be a credential with its '=' left off,
+        # and a credential can sit on the left of the '=' too, while these messages
+        # are printed on a terminal, written to a log and quoted back in an issue.
+        # The source, the 1-based line number and the reason are what to act on.
         if not sep or not key:
-            raise ConfigError(f"{source}:{number}: expected KEY=value: {raw!r}")
+            raise ConfigError(f"{source}:{number}: expected KEY=value")
         if not _KEY_RE.match(key):
-            raise ConfigError(f"{source}:{number}: invalid key: {key!r}")
+            raise ConfigError(f"{source}:{number}: invalid key")
         if key in values:
+            # A repeated key is already a name this parser accepted, so it is safe
+            # to say which one.
             raise ConfigError(f"{source}:{number}: duplicate key: {key}")
         values[key] = _unquote(value.strip(), f"{source}:{number}")
     return values
@@ -808,6 +866,28 @@ def validate_value(spec: KeySpec, value: str, source: str) -> str:
             raise ConfigError(
                 f"{source}: {spec.name} must be cpu or cuda:N, " f"got {value!r}"
             )
+        return value
+    if kind == "live-url":
+        # No value in the refusal: an unusable destination may well be a URL with
+        # the credential in it, and a refused value is not echoed anywhere else
+        # either (not the summary, not the generated launch files).
+        if not GRAFANA_LIVE_URL_RE.match(value):
+            raise ConfigError(f"{source}: {spec.name} {GRAFANA_LIVE_URL_RULE}")
+        return value
+    if kind == "live-token-file":
+        if len(value.splitlines()) > 1 or chr(0) in value:
+            raise ConfigError(
+                f"{source}: {spec.name} must not contain line breaks or NUL"
+            )
+        if value != value.strip():
+            raise ConfigError(f"{source}: {spec.name} {SPACE_RULE}")
+        # An absolute path, read as written by the runtime in its own filesystem:
+        # inside a container that is the container's path, and a '~' or a relative
+        # path would mean whatever the launch's working directory happens to be.
+        # Again no value in the refusal, because the classic wrong value here is
+        # the token itself.
+        if not value.startswith("/"):
+            raise ConfigError(f"{source}: {spec.name} {GRAFANA_LIVE_TOKEN_FILE_RULE}")
         return value
     if kind == "int":
         if not _INT_RE.match(value):
@@ -1389,6 +1469,8 @@ def _plan_native(
         "NIXL",
         "TP_SIZE",
         MTP_POLICY_KEY,
+        GRAFANA_LIVE_URL_KEY,
+        GRAFANA_LIVE_TOKEN_FILE_KEY,
     ):
         _adopt(plan, config, environ, name)
     gpu = _adopt(plan, config, environ, "GPU") or "0"
@@ -1477,6 +1559,7 @@ def _plan_native(
     _profile_pinned_issues(plan)
     _topology_issues(plan, environ)
     _mm_preprocess_cache_issues(plan, environ)
+    _grafana_live_issues(plan)
     # With the disk tier off the recipe needs no NIXL root at all, so a missing
     # or unwritable one must not hold the launch up (and nothing is deleted).
     if disk_tier == "on":
@@ -1502,6 +1585,7 @@ def _plan_native(
         f"GPU: {gpu}",
         _hicache_size_line(plan.env.get("PENNY_HICACHE_SIZE_GB", ""), config.profile),
         _mm_preprocess_cache_line(plan),
+        _grafana_live_line(plan),
     ]
     # The width policy is a setting of the native-MTP profiles only, so the
     # DFlash2 summaries keep saying what they said before, and what they say for
@@ -1964,6 +2048,12 @@ def _adopt_generated_launch_settings(
         value = _frozen_assignment(startup_text, pattern)
         if value is not None:
             frozen[name] = value
+    # The Live pair is a setting of the launcher rather than of the mounted
+    # script, so it is read out of run.sh's own docker arguments, and both halves
+    # are answered even when the folder carries neither: what this folder does is
+    # what --check says, not what somebody has exported since it was generated.
+    for name, value in _frozen_live_pair(run_text).items():
+        frozen[name] = value
     for name, value in frozen.items():
         plan.env[name] = value
         plan.origins[name] = (
@@ -2344,6 +2434,121 @@ def _mm_preprocess_cache_line(plan: Plan) -> str:
     return "image preprocessing cache: off (no directory and no budget given)"
 
 
+def _grafana_live_issues(plan: Plan) -> None:
+    """Validate the effective pair, then say what it can and cannot do.
+
+    Every value goes through the validator here, saved or inherited or frozen in
+    an existing folder, because the settings file is not the only way one of these
+    two names can arrive and a wrong one is likely to be the secret itself: so a
+    refusal names the setting, never the value, and the unusable value is dropped
+    from the environment before any output, save or forward can repeat it.
+
+    Absent or blank on both is off, which is the ordinary launch. A destination
+    with no token file is the one half-pair not to leave to the runtime: every
+    push it configures comes back refused for a reason the operator has to go
+    looking for, so this is not a thing 'save anyway' can settle. A token file
+    with no destination is only dead weight -- with nothing to push to the
+    publisher never starts, and an operator who cleared the destination to turn
+    Live off keeps a launchable setup.
+    """
+    specs = specs_for(plan.config.mode)
+    refused = False
+    for name in GRAFANA_LIVE_KEYS:
+        value = plan.env.get(name, "")
+        if not value:
+            continue
+        try:
+            plan.env[name] = validate_value(
+                specs[name], value, plan.origins.get(name, "the settings")
+            )
+        except ConfigError as exc:
+            plan.env[name] = ""
+            refused = True
+            # Not overridable: 'save anyway' here would approve a pair this
+            # program has just refused to carry, secret and all, into the file
+            # and the generated launch.
+            plan.issues.append(
+                Issue(
+                    "error",
+                    f"{exc} (the value is not repeated here)",
+                    key=name,
+                    overridable=False,
+                )
+            )
+    url = plan.env.get(GRAFANA_LIVE_URL_KEY, "")
+    token_file = plan.env.get(GRAFANA_LIVE_TOKEN_FILE_KEY, "")
+    if refused:
+        return  # one root cause, named once: the launch above is already refused.
+    if url and not token_file:
+        plan.issues.append(
+            Issue(
+                "error",
+                f"{GRAFANA_LIVE_URL_KEY} needs {GRAFANA_LIVE_TOKEN_FILE_KEY}: the "
+                "path of the file holding the Grafana-issued token (never the "
+                "token itself, which belongs in no Pennyroyal file)",
+                key=GRAFANA_LIVE_TOKEN_FILE_KEY,
+                overridable=False,
+            )
+        )
+    elif token_file and not url:
+        plan.issues.append(
+            Issue(
+                "warn",
+                f"{GRAFANA_LIVE_TOKEN_FILE_KEY} is set with no "
+                f"{GRAFANA_LIVE_URL_KEY}, so Grafana Live stays off",
+                key=GRAFANA_LIVE_URL_KEY,
+            )
+        )
+
+
+def _grafana_live_line(plan: Plan) -> str:
+    """What the optional pair is set up to do, with nothing but valid values shown.
+
+    This is a statement about the settings this launch carries, not a claim that
+    a frame arrived: the runtime publishes, and the folder forwards.
+    """
+    refused = any(
+        issue.level == "error" and issue.key in GRAFANA_LIVE_KEYS
+        for issue in plan.issues
+    )
+    if refused:
+        return "Grafana Live: refused, nothing forwarded (see the error above)"
+    url = plan.env.get(GRAFANA_LIVE_URL_KEY, "")
+    token_file = plan.env.get(GRAFANA_LIVE_TOKEN_FILE_KEY, "")
+    if not url:
+        return "Grafana Live: off (no push destination forwarded)"
+    where = " inside the container" if plan.config.mode == "container" else ""
+    return (
+        f"Grafana Live: configured to push to {quote_command_arg(url)}, with the "
+        f"token read by the runtime from {quote_command_arg(token_file)}{where} "
+        "(the token itself stays out of every Pennyroyal file)"
+    )
+
+
+def _frozen_live_pair(text: str) -> dict[str, str]:
+    """The Live pair one generated run.sh forwards, blanks where it forwards nothing.
+
+    Only the exact form `container_launch_files` writes is read -- one -e line,
+    one shlex-quoted NAME=value, never a shell expansion -- and the value is
+    shlex-split, not evaluated. A folder that names neither half does not push,
+    whatever the settings file or today's shell says, so the absence has to be an
+    answer and not a silence: a folder generated with Live off, and a pair
+    exported afterwards, is an off launch.
+    """
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.startswith("  -e "):
+            continue
+        try:
+            argument = shlex.split(line.strip())[1]
+        except (ValueError, IndexError):
+            continue
+        name, sep, value = argument.partition("=")
+        if sep and name in GRAFANA_LIVE_KEYS:
+            found[name] = value
+    return {name: found.get(name, "") for name in GRAFANA_LIVE_KEYS}
+
+
 def _nixl_budget_line(budget: str) -> str:
     """Name the NIXL disk budget honestly: 0 means no cap, not cache off.
 
@@ -2612,6 +2817,7 @@ def _plan_container(
     _profile_pinned_issues(plan)
     _topology_issues(plan, environ)
     _mm_preprocess_cache_issues(plan, environ)
+    _grafana_live_issues(plan)
 
     if check_mounted_cache:
         issue = _startup_file_cache_issue(
@@ -2641,6 +2847,7 @@ def _plan_container(
         f"GPU: {gpu}",
         _hicache_size_line(plan.env.get("PENNY_HICACHE_SIZE_GB", ""), config.profile),
         _mm_preprocess_cache_line(plan),
+        _grafana_live_line(plan),
     ]
     policy_line = _mtp_policy_line(
         plan.env.get(MTP_POLICY_KEY, ""),
