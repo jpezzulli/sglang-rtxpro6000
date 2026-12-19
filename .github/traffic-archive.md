@@ -6,10 +6,12 @@ Scheduled execution can be delayed or dropped by GitHub. An independent persiste
 timer on thegrid now ensures a daily capture (details below). Run manually with:
 
 ```sh
-gh workflow run archive-traffic.yml --repo jpezzulli/sglang-rtxpro6000 --ref pennyroyal-main-sm120-final
+gh workflow run archive-traffic.yml --repo jpezzulli/pennyroyal --ref pennyroyal-main-sm120-final
 ```
 
-Read the [archive summary](https://github.com/jpezzulli/sglang-rtxpro6000/tree/traffic-history).
+Use the old slug `jpezzulli/sglang-rtxpro6000` for this command before the rename
+cutover. Read the
+[archive summary](https://github.com/jpezzulli/pennyroyal/tree/traffic-history).
 The independent `traffic-history` branch contains only archive data, no runtime
 source or workflows. Every update is one atomic Git Data API commit. No checkout,
 clone, Git fetch, package installation, or third-party Action is used. The script
@@ -17,24 +19,17 @@ itself is retrieved using Contents API at the workflow's exact commit SHA.
 
 ## Repository identity and the planned rename
 
-The planned rename `jpezzulli/sglang-rtxpro6000` → `jpezzulli/pennyroyal` must not
-disrupt collection, and no fork may ever run this pipeline. The workflow guards in
-`archive-traffic.yml`, `labeler.yml`, and `pennyroyal-container.yml` therefore pin
-the stable `github.repository_id == '1345516815'` and
-`github.repository_owner == 'jpezzulli'` instead of the old name; branch guards and
-all permissions are unchanged. The collectors resolve the repository from the
-Actions-provided `GITHUB_REPOSITORY` (the actual slug, before or after the rename)
-and accept only the two authorized slugs of this one repository; before any archive
-read or write, the collector verifies the repository root REST response reports
-exactly id `1345516815` owned by `jpezzulli`, so an unrelated owner or repository —
-including one merely renamed into an allowlisted slot — fails loudly. Every existing
-immutable archive file keeps whichever slug it was written with and stays readable
-forever, including in baseline comparisons; the next collection updates only the
-canonical metadata to the current slug. No reseeding, no history rewrites. The GHCR
-package name `sglang-rtxpro6000`, the `IMAGE` value, and all download semantics are
-separate from repository identity and are unchanged. The thegrid watchdog and daily
-report must be pointed at the actual current slug (`@REPOSITORY@` at install time);
-they accept documents written under either slug of the authorized pair.
+The workflow guards pin the stable `github.repository_id` (`1345516815`) and
+`github.repository_owner` instead of the old name, so the rename to
+`jpezzulli/pennyroyal` passes them and forks still cannot run the jobs. The
+collectors bind to the actual `GITHUB_REPOSITORY` slug, allow only the two
+authorized slugs of this one repository, and verify the id and owner in the
+repository REST response before writing. Existing archive files keep the slug
+they were written with and stay readable; later writes update the canonical
+metadata to the current slug, with no reseeding and no history rewrites. When
+the rename happens, update the installed watchdog and daily-report repository
+arguments together and render the service templates with the current slug. The
+GHCR package name and all download semantics are unchanged.
 
 ## Files and data semantics
 

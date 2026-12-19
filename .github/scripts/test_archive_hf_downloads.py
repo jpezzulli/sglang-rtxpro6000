@@ -7,6 +7,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+import archive_traffic
+
 scripts = Path(__file__).parent
 spec = importlib.util.spec_from_file_location('hf_archive', scripts / 'archive_hf_downloads.py')
 h = importlib.util.module_from_spec(spec)
@@ -354,9 +356,10 @@ class HFArchiveTests(unittest.TestCase):
         history, _ = h.merge(None, h.extract_counts(meta()), raw,
                              '2026-09-17T12:00:00Z', '2026-09-17T03:42:44.000Z')
         self.assertEqual(history['repository'], 'jpezzulli/sglang-rtxpro6000')
-        try:
-            with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'jpezzulli/pennyroyal'}):
-                self.assertEqual(h.resolve_repository(), 'jpezzulli/pennyroyal')
+        env_before = os.environ.get('GITHUB_REPOSITORY')
+        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'jpezzulli/pennyroyal'}), \
+                patch.object(archive_traffic, 'REPOSITORY'):
+            self.assertEqual(h.resolve_repository(), 'jpezzulli/pennyroyal')
             h.validate_hf_history(history)  # immutable old metadata stays readable
             raw2 = json.dumps(meta(1050, 1000, 9)).encode()
             history, _ = h.merge(history, h.extract_counts(meta(1050, 1000, 9)), raw2,
@@ -369,9 +372,11 @@ class HFArchiveTests(unittest.TestCase):
                 unrelated['repository'] = bad
                 with self.subTest(repository=bad), self.assertRaises(h.ArchiveError):
                     h.validate_hf_history(unrelated)
-        finally:
-            os.environ['GITHUB_REPOSITORY'] = 'jpezzulli/sglang-rtxpro6000'
-            h.resolve_repository()
+        # In-process proof: caller env (including an unset variable) and the
+        # shared archive_traffic.REPOSITORY are restored exactly.
+        self.assertEqual(os.environ.get('GITHUB_REPOSITORY'), env_before)
+        self.assertEqual(archive_traffic.REPOSITORY,
+                         'jpezzulli/sglang-rtxpro6000')
 
     def test_established_but_lost_canonical_fails_not_resets(self):
         """read_hf_history with existing artifacts but missing canonical raises before publish."""
