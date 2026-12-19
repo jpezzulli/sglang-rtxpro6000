@@ -8,18 +8,18 @@ RUN dnf install -y --setopt=install_weak_deps=False --nodocs \
       ca-certificates curl-minimal git gcc15 gcc15-c++ make ninja-build \
       libaio-devel liburing-devel numactl libibverbs \
       libsndfile ffmpeg-free \
-      cuda-nvcc-13-3 cuda-libraries-devel-13-3 cuda-driver-devel-13-3 \
+      cuda-nvcc-13-4-13.4.92-1 cuda-libraries-devel-13-4-13.4.3-1 cuda-driver-devel-13-4-13.4.92-1 \
       shadow-utils \
     && dnf clean all \
     && useradd --uid 1000 --create-home penny \
     && git config --system --add safe.directory /opt/pennyroyal
-ENV CUDA_HOME=/usr/local/cuda-13.3 \
-    CUDACXX=/usr/local/cuda-13.3/bin/nvcc \
+ENV CUDA_HOME=/usr/local/cuda-13.4 \
+    CUDACXX=/usr/local/cuda-13.4/bin/nvcc \
     CC=/usr/bin/gcc-15 CXX=/usr/bin/g++-15 CUDAHOSTCXX=/usr/bin/g++-15 \
     NVCC_CCBIN=/usr/bin/g++-15 \
     TORCH_CUDA_ARCH_LIST="8.6 8.9 12.0+PTX" \
-    PATH=/opt/pennyroyal/.venv/bin:/usr/local/cuda-13.3/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    LD_LIBRARY_PATH=/usr/local/cuda-13.3/lib64 \
+    PATH=/opt/pennyroyal/.venv/bin:/usr/local/cuda-13.4/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LD_LIBRARY_PATH=/usr/local/cuda-13.4/lib64 \
     UV_PYTHON_INSTALL_DIR=/opt/python UV_NO_CACHE=1 UV_LINK_MODE=copy \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
