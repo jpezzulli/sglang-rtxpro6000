@@ -30,6 +30,10 @@ _decoder = ContextVar("qsa_decoder", default=None)
 
 
 def mark_decoder_stage(stage: str) -> None:
+    # ContextVar reads break torch.compile(fullgraph=True); stall diagnostics
+    # are eager-only by design.
+    if torch.compiler.is_compiling():
+        return
     current = _decoder.get()
     if current is None:
         return
