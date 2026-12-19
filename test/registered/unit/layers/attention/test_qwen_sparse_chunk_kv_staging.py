@@ -120,6 +120,7 @@ def _run_chunk_forward(monkeypatch, sequence_lens):
         out_cache_loc=torch.arange(total_tokens, dtype=torch.int64),
     )
     backend = SimpleNamespace(
+        _kv_quant_method=False,
         token_to_kv_pool=SimpleNamespace(
             get_key_buffer=lambda layer_id: _cuda_like(k_buffer),
             get_value_buffer=lambda layer_id: _cuda_like(v_buffer),
@@ -131,9 +132,9 @@ def _run_chunk_forward(monkeypatch, sequence_lens):
         ),
         _pad_extend_output=staticmethod(QwenSparseAttnBackend._pad_extend_output),
     )
-    topk_indices = _cuda_like(
-        torch.zeros(total_tokens, 1, _HEADS, dtype=torch.int32)
-    )
+    backend._nvfp4_view = QwenSparseAttnBackend._nvfp4_view.__get__(backend)
+    backend._set_kv_buffer = QwenSparseAttnBackend._set_kv_buffer.__get__(backend)
+    topk_indices = _cuda_like(torch.zeros(total_tokens, 1, _HEADS, dtype=torch.int32))
 
     QwenSparseAttnBackend.forward_extend(
         backend, q, q, q, layer, forward_batch, topk_indices=topk_indices
@@ -149,7 +150,7 @@ def _run_chunk_forward(monkeypatch, sequence_lens):
 def _expected_packed(buffer, table_rows, sequence_lens):
     # Baseline semantics: per-request gather of the table rows, concatenated.
     gathered = [
-        buffer.index_select(0, row[: length])
+        buffer.index_select(0, row[:length])
         for row, length in zip(table_rows, sequence_lens)
     ]
     return _REAL_CAT(gathered)
@@ -160,12 +161,8 @@ def test_multi_request_packed_kv_identical_to_baseline(monkeypatch):
     call, _cat_sizes, k_buffer, v_buffer, table_rows = _run_chunk_forward(
         monkeypatch, sequence_lens
     )
-    assert torch.equal(
-        call["k"], _expected_packed(k_buffer, table_rows, sequence_lens)
-    )
-    assert torch.equal(
-        call["v"], _expected_packed(v_buffer, table_rows, sequence_lens)
-    )
+    assert torch.equal(call["k"], _expected_packed(k_buffer, table_rows, sequence_lens))
+    assert torch.equal(call["v"], _expected_packed(v_buffer, table_rows, sequence_lens))
     assert call["cu_k"].tolist() == [0, 7, 12, 21]
     assert call["kv_lens"].tolist() == sequence_lens
 
@@ -192,12 +189,8 @@ def test_single_request_packed_kv_without_cat_copy(monkeypatch):
     call, cat_sizes, k_buffer, v_buffer, table_rows = _run_chunk_forward(
         monkeypatch, sequence_lens
     )
-    assert torch.equal(
-        call["k"], _expected_packed(k_buffer, table_rows, sequence_lens)
-    )
-    assert torch.equal(
-        call["v"], _expected_packed(v_buffer, table_rows, sequence_lens)
-    )
+    assert torch.equal(call["k"], _expected_packed(k_buffer, table_rows, sequence_lens))
+    assert torch.equal(call["v"], _expected_packed(v_buffer, table_rows, sequence_lens))
     # torch.cat allocates even for a one-element list, so the length-1 case
     # must not stage a gathered-row cat at all.
     for pieces in cat_sizes:

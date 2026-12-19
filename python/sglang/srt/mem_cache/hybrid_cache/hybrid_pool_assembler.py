@@ -826,7 +826,13 @@ def build_hybrid_mamba_stack(
             mamba_host_size = _bias_mamba_host_size(mamba_host_size)
             kv_qsa_budget = get_memory().hicache_size - mamba_host_size
             kv_bytes_per_token = (
-                kv_pool.head_dim
+                (
+                    kv_pool.head_dim * 9 // 16
+                    if getattr(
+                        getattr(kv_pool, "quant_method", None), "qsa_packed_kv", False
+                    )
+                    else kv_pool.head_dim
+                )
                 * kv_pool.head_num
                 * (
                     kv_pool.layer_num
