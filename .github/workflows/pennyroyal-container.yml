@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   image:
-    if: github.repository == 'jpezzulli/sglang-rtxpro6000'
+    if: github.repository_id == '1345516815' && github.repository_owner == 'jpezzulli'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
