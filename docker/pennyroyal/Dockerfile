@@ -144,6 +144,16 @@ RUN MAX_JOBS="$FLASHINFER_BUILD_JOBS" FLASHINFER_NINJA_JOBS="$FLASHINFER_BUILD_J
     .venv/bin/python scripts/pennyroyal/flashinfer/install.py \
     && .venv/bin/python scripts/pennyroyal/flashinfer/install.py --check >/dev/null \
     && rm -rf /tmp/penny-fi-sm120
+# The screened W4 verify pair is the second package-local native build: the two
+# tested sources under python/sglang/srt/speculative/csrc compile here into
+# compact_{air,chain}.so beside them, so serving only dlopens and never
+# compiles. The step takes its headers from the FlashInfer above and honours
+# this stage's CUDACXX/CUDA_HOME/CUDAHOSTCXX; both builds are export-checked
+# before either installs, and --check requires both libraries and the exports
+# the sampler binds (dynamic exports, not a freshness proof). A runtime opts in
+# with SGLANG_PENNY_W4_SAMPLER_DIR=package; unset leaves the ordinary arm.
+RUN .venv/bin/python scripts/pennyroyal/w4_sampler/install.py \
+    && .venv/bin/python scripts/pennyroyal/w4_sampler/install.py --check >/dev/null
 # NIXL POSIX and the optional NVMe PLE reader are built from pinned/vendored
 # source. The reader installs outside the environment, so the gates that close
 # this layer still see exactly the baseline, now including the two source-built

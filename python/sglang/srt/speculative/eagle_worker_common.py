@@ -19,6 +19,7 @@ from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import (
     TreeMaskMode,
     build_tree_kernel_efficient,
+    commit_accept_tokens_to_penalties,
     eagle_prepare_for_verify,
     eagle_sample,
 )
@@ -585,6 +586,13 @@ def run_eagle_verify(
         accept_lens,
         accept_index,
     ) = eagle_sample(verify_input, batch, logits_output, grammar_mask)
+    if not batch.forward_mode.is_idle():
+        # Count what this round committed, on the forward stream and before the step
+        # publishes: the accepted run is committed output from here on, and the bonus
+        # token that seeds the next round is one of those rows, so the next verify reads
+        # a history that already covers this round instead of the one the host will
+        # catch up to a round late (see commit_accept_tokens_to_penalties).
+        commit_accept_tokens_to_penalties(batch.sampling_info, predict, accept_index)
     new_seq_lens = batch.seq_lens + accept_lens
     clear_unaccepted_c128 = getattr(
         token_to_kv_pool_allocator.get_kvcache(),
