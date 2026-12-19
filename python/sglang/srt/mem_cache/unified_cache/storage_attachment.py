@@ -73,6 +73,15 @@ class StorageAttachment:
                 "launch with --enable-hierarchical-cache to attach a backend.",
             )
 
+        # Storage serialization assumes unpacked pages and cannot preserve scales.
+        from sglang.srt.mem_cache.pool_host.mha import NVFP4MHAHost
+
+        if any(
+            isinstance(entry.host_pool, NVFP4MHAHost)
+            for entry in controller.mem_pool_host.entries
+        ):
+            return False, "NVFP4 KV supports RAM HiCache only"
+
         if cache.enable_storage:
             current_backend = controller.storage_backend_type
             if current_backend != storage_backend:
