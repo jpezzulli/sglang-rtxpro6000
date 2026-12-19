@@ -164,14 +164,14 @@ The 3.2.2 checks covered TP2 setup on CPU and serving on one GPU.
 
 ### CUDA memory allocation
 
-The [two-GPU startup report](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
+The [two-GPU startup report](https://github.com/jpezzulli/pennyroyal/issues/161)
 traced a CUDA graph capture failure to a memory-sharing path that could
 not export expandable segments. Penny disables them by default above TP1.
 An unset or empty override keeps the topology default. An explicit value,
 including a compound setting, passes through unchanged.
 
 On one GPU, @lordfist reported a WSL2 workaround in
-[issue #177](https://github.com/jpezzulli/sglang-rtxpro6000/issues/177).
+[issue #177](https://github.com/jpezzulli/pennyroyal/issues/177).
 We checked that the setting reaches the process. The WSL2 result comes
 from the reporter. Choose the route you use.
 

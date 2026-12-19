@@ -50,10 +50,10 @@ separate checks. The first started cold. The second restored a 31,940-token
 prompt except for four tokens, with its Mamba state, after a process restart.
 The Docker restart checks exercised the model’s startup files with NIXL off.
 
-[Issue #217](https://github.com/jpezzulli/sglang-rtxpro6000/issues/217)
+[Issue #217](https://github.com/jpezzulli/pennyroyal/issues/217)
 tracks a TP2 report of short or missing disk writes when the host Mamba
 pool filled on 3.1.7 and 3.2.0. On the same host, a
-[3.2.1 follow-up](https://github.com/jpezzulli/sglang-rtxpro6000/issues/217#issuecomment-7590338593)
+[3.2.1 follow-up](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7590338593)
 restored 24,064 tokens after a full-pool write. That successful run leaves
 the cause of the earlier failures open. To check your own workload, compare
 `cached_storage_len` with the prefix you expected to reuse after restart.
@@ -79,12 +79,12 @@ as the final answer. A parseable call can still request the wrong operation.
 
 ### Reports under investigation
 
-- [#84](https://github.com/jpezzulli/sglang-rtxpro6000/issues/84) reports
+- [#84](https://github.com/jpezzulli/pennyroyal/issues/84) reports
   different next-token log probabilities on repeated long prompts in older
   versions. The 3.2 replay did not isolate the cause.
-- [#213](https://github.com/jpezzulli/sglang-rtxpro6000/issues/213) tracks
+- [#213](https://github.com/jpezzulli/pennyroyal/issues/213) tracks
   a literal `</parameter>` inside a string argument.
-  [#241](https://github.com/jpezzulli/sglang-rtxpro6000/issues/241) tracks
+  [#241](https://github.com/jpezzulli/pennyroyal/issues/241) tracks
   argument types defined through local JSON Schema `$ref` references.
   Both are parser investigations prompted by outside reports. Neither
   establishes an end-to-end failure on Penny Royal 3.2.2.
@@ -120,7 +120,7 @@ GPU configuration and the source commit or image digest.
 
 ## Earlier release evidence
 
-The [archived limitations page](https://github.com/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-v3.2.2/LIMITATIONS.md)
+The [archived limitations page](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.2.2/LIMITATIONS.md)
 retains the full test conditions and exceptions for earlier releases.
 
 ### v2.5.0 scope

@@ -20,7 +20,7 @@ On two GPUs, FR-Spec uses the model’s default scales and a 0.94 static memory
 fraction. You can also select CUTLASS. [Community members](COMMUNITY-RESULTS.md#flash-next-on-two-gpus)
 tested `3.2.0-tp2-test` and 3.2.1 on two GPUs. For 3.2.2 we checked the
 two-GPU launch settings on CPU and tested serving on one GPU.
-[Launch selection](configs/pennyroyal/qfn-execution.sh) · [Results](RESULTS.md#penny-royal-322) · [Discussion #215](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+[Launch selection](configs/pennyroyal/qfn-execution.sh) · [Results](RESULTS.md#penny-royal-322) · [Discussion #215](https://github.com/jpezzulli/pennyroyal/discussions/215)
 
 ## Attention and speculative verification
 
@@ -94,4 +94,4 @@ Target and native draft KV use FP8 E4M3 with 64-token pages. QSA keeps one compr
 
 The launcher selects FlashInfer for GDN prefill and decode. SGLang dispatches the output-only verification and accepted-state replay separately, preserving the state-writing fallback. QSA uses FlashInfer’s XQA dispatch on SM120. The TRTLLM-Gen QSA cubin examined in the original bring-up targets SM100. [Source lineage](PROVENANCE.md) · [FlashInfer issue 3628](https://github.com/flashinfer-ai/flashinfer/issues/3628) · [TensorRT-LLM issue 11799](https://github.com/NVIDIA/TensorRT-LLM/issues/11799)
 
-Earlier backend matrices remain available with the releases that used them. [3.1.7 backend reference](https://github.com/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-v3.1.7/BACKENDS.md)
+Earlier backend matrices remain available with the releases that used them. [3.1.7 backend reference](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.1.7/BACKENDS.md)

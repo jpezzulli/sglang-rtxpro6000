@@ -31,7 +31,7 @@ The cold 489,921-token prompt returned all three keys. In a separate restart che
 - **Packed gate/up tile at 4,096 rows.** The paired warm-kernel, cold-prefix runs recorded with the accepted kernel source on December 10 are listed as the 32-row baseline and then the 64-row selection: **4.686 s → 4.888 s** over a 63,906-token scheduler prefill and **44.462 s → 40.261 s** over a 489,921-token one. The long prefill gains **4.2 s** and the short one gives up **0.2 s**, so the tile is scoped to that dispatch rather than made a general policy. The 64-row output matched the qualified 32-row bytes bit for bit on balanced and skewed frozen routing with actual scales.
 - **Comparison to 3.2.1.** The December 8 packed-scale run at `97cfa361d02` reported 210.05 / 381.27 at one request and 660.46 / 771.26 across six at a 32 GB host cache. The two launches differ in host cache size, source and start path, so that pairing is an observation and not a matched before-and-after.
 - **Container startup.** The local and GitHub Actions images built from `d8828e6a9a9` both generated `READY` on cold and warm starts. With NIXL off and the same writable `/cache` across each pair of starts, each image reused its bulk plan and all 48 packed-scale files. Both passed the two-step tool check. [Image details](release-3.2.2.json)
-- **Topology.** We tested 3.2.2 on one GPU and checked the two-GPU launch settings on CPU. The community tested `3.2.0-tp2-test` and the 3.2.1 release image on two GPUs. [Community field reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) · [Discussion #215](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+- **Topology.** We tested 3.2.2 on one GPU and checked the two-GPU launch settings on CPU. The community tested `3.2.0-tp2-test` and the 3.2.1 release image on two GPUs. [Community field reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) · [Discussion #215](https://github.com/jpezzulli/pennyroyal/discussions/215)
 
 [Release record](release-3.2.2.json) · [Release notes](RELEASE_NOTES_3.2.2.md)
 
@@ -57,7 +57,7 @@ Long-context retrieval recovered all needles. HiCache reused **63,872 host token
 - **Reasoning.** Sequential scored **96.31/100**. Three-user reasoning scored **95.90/100** before the fatal-error cap and **35/100** officially. In case C5 the model proposed an SQL update without restricting which rows it would modify.
 - **Tools.** All 30 calls parsed. In the full run, 29/30 matched tool selection and arguments, and 28/30 passed the automatic scorer. One correct invalid-date answer used different wording. The schedule case misclassified an exclusion clause and passed on rerun.
 - **Decode control and CPU coverage.** The control completed its 3,072-token window. Its direct streamed token IDs were missing, so the token-ID check failed. The final focused CPU run passed 226 tests and skipped three Compose CLI checks.
-- **Topology.** We tested 3.2.1 on one GPU and checked two-GPU settings on CPU. Two community members later ran the release image on two GPUs. [Community field reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) · [Discussion #215](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+- **Topology.** We tested 3.2.1 on one GPU and checked two-GPU settings on CPU. Two community members later ran the release image on two GPUs. [Community field reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) · [Discussion #215](https://github.com/jpezzulli/pennyroyal/discussions/215)
 
 ### Packed expert scales
 
@@ -521,7 +521,7 @@ tests with pinned lint and an independent review.
 
 [Machine-readable release record](release-3.1.json) includes the exact source
 identities, settings, validation scope, and published image digest for
-[Penny Royal 3.1.0](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.1.0).
+[Penny Royal 3.1.0](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.1.0).
 The 3.0 and earlier entries below remain dated history with their original
 labels and timing methods.
 

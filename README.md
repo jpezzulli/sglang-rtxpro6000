@@ -18,13 +18,13 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 - **Faster restarts on one GPU.** Flash-Next now saves the packed expert scales and the plan for loading expert weights. On the next start, Penny validates and reuses both while it reads the RAM-backed embedding table in parallel. Keep your usual cache directory across restarts, even if you turn NIXL off. [How it works](RELEASE_NOTES_3.2.2.md#faster-flash-next-starts-on-one-gpu) · [Credit to aiueo52’s Hyperburst work](PROVENANCE.md#322-startup-and-prefill-source)
 - **Less startup overhead.** The native and built-in Docker launchers now check GPU access and set up the NIXL cache in the Python process that starts FR-Spec. This saves two interpreter launches.
 - **Long-prompt prefill.** A change to the packed expert kernel cut prefill time by 4.2 seconds in our 490K-token test. The 64K test took 0.2 seconds longer. [Paired measurements](RESULTS.md#penny-royal-322)
-- **Two fixes from Jim Smith.** His upstream ports keep draft tokens visible to attention on short contexts and let the embedding layer process mixed-length prompts without padding every prompt to the longest one. [#228](https://github.com/jpezzulli/sglang-rtxpro6000/pull/228) · [#229](https://github.com/jpezzulli/sglang-rtxpro6000/pull/229)
+- **Two fixes from Jim Smith.** His upstream ports keep draft tokens visible to attention on short contexts and let the embedding layer process mixed-length prompts without padding every prompt to the longest one. [#228](https://github.com/jpezzulli/pennyroyal/pull/228) · [#229](https://github.com/jpezzulli/pennyroyal/pull/229)
 
 ## What's new in 3.2.1
 
 - **17.75% more GPU KV cache.** Single-GPU FR-Spec now packs FP8 expert scales losslessly using four-bit offsets. A modified FlashInfer kernel reads the packed scales directly. On our RTX PRO 6000 this made room for **201,408 more cached tokens**. Compared with 3.2.0, mean decode throughput was **3.5% lower with one request** and **2.3% lower with six**. [Measurements](RESULTS.md#packed-expert-scales) · [Paper on arXiv](https://arxiv.org/abs/2612.19178)
 - **Parallel tokenization for long chats.** The FR-Spec recipe enables the verified fast-tokenizer path by default. Set `TOKENIZERS_PARALLELISM=false` for serial encoding.
-- **Two-GPU FR-Spec.** The recipe uses FlashInfer SM12x with the model’s default scales, wider verification and the 0.94 static memory fraction from the community TP2 test image. Thanks to @thatcori and @paulorsjr for their field tests. [3.2.1 notes](RELEASE_NOTES_3.2.1.md) · [TP2 reports](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/215)
+- **Two-GPU FR-Spec.** The recipe uses FlashInfer SM12x with the model’s default scales, wider verification and the 0.94 static memory fraction from the community TP2 test image. Thanks to @thatcori and @paulorsjr for their field tests. [3.2.1 notes](RELEASE_NOTES_3.2.1.md) · [TP2 reports](https://github.com/jpezzulli/pennyroyal/discussions/215)
 
 ## What's new in 3.2
 
@@ -34,7 +34,7 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 - **Native NEXTN supports `min_p` sampling.** FR-Spec narrows the vocabulary the head searches to 65,536 tokens. The target still verifies proposals against its full vocabulary.
 - **Cache recovery and request admission fixes.** Per-request counters now show how much history came from GPU, system RAM, and disk. You can also set the model name your API clients see with `SERVED_MODEL_NAME`.
 
-[3.2.2 release notes](RELEASE_NOTES_3.2.2.md) · [3.2.1 release notes](RELEASE_NOTES_3.2.1.md) · [3.2.0 notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest)
+[3.2.2 release notes](RELEASE_NOTES_3.2.2.md) · [3.2.1 release notes](RELEASE_NOTES_3.2.1.md) · [3.2.0 notes](RELEASE_NOTES_3.2.md) · [Release downloads](https://github.com/jpezzulli/pennyroyal/releases/latest)
 
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
@@ -86,7 +86,7 @@ The [December 8 suite for 3.2.1](RESULTS.md#penny-royal-321) includes reasoning,
 | Agent workflows | Pi built a log-triage CLI that passed **11 tests and three independent checks**. Open WebUI produced a reviewed ten-slide deck with speaker notes for every slide. A six-turn simulated workflow passed all five tool calls and revised its artifact after inspection. |
 | Container | Both the local and hosted images streamed a reply and returned both parallel tool calls with correct arguments and distinct IDs. |
 
-The [December 3 results](RESULTS.md#penny-royal-32-december-3-2026) and [image checks](release-3.2.json) used one inference GPU. Community testers later ran the [two-GPU test image and the 3.2.1 release](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) on pairs of RTX PRO 6000 cards. [Earlier TP2 reports](https://github.com/jpezzulli/sglang-rtxpro6000/issues/161)
+The [December 3 results](RESULTS.md#penny-royal-32-december-3-2026) and [image checks](release-3.2.json) used one inference GPU. Community testers later ran the [two-GPU test image and the 3.2.1 release](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) on pairs of RTX PRO 6000 cards. [Earlier TP2 reports](https://github.com/jpezzulli/pennyroyal/issues/161)
 
 <a id="models-and-launch-recipes"></a>
 <a id="qualified-model-profiles-and-launch-recipes"></a>
@@ -126,7 +126,7 @@ Every tool call adds another turn. When a client sends the next turn, Penny can 
 
 By default, the PLE embedding table uses about **48 GiB** of system RAM. Leave room for model loading and the operating system. If you prefer to keep PLE on NVMe, you can do that independently of your conversation cache settings. The [startup caches](CONFIGURATION.md#startup-caching) work with either choice. [Memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) · [NVMe PLE setup](NVME-PLE.md)
 
-Running Penny on your hardware? Your context length, concurrency, and biggest bottleneck help guide the next optimization. [Share your workload](https://github.com/jpezzulli/sglang-rtxpro6000/discussions/154) · [Community results](COMMUNITY-RESULTS.md)
+Running Penny on your hardware? Your context length, concurrency, and biggest bottleneck help guide the next optimization. [Share your workload](https://github.com/jpezzulli/pennyroyal/discussions/154) · [Community results](COMMUNITY-RESULTS.md)
 
 <a id="why-this-runtime-exists"></a>
 <a id="building-on-pennyroyal"></a>
@@ -149,7 +149,7 @@ for the image-request crash fix, and **[untcoder2](https://github.com/untcoder2)
 **[palves](https://github.com/palves)** for field testing and setup feedback.
 For 3.1, **[Jim Smith (@jhsmith409)](https://github.com/jhsmith409)** and
 **[@LocalhostRonin](https://github.com/LocalhostRonin)** contributed directly.
-For 3.2, **Ray Chang ([@CJRChang](https://github.com/CJRChang))** added shared-memory container metrics in [PR #181](https://github.com/jpezzulli/sglang-rtxpro6000/pull/181). Jim Smith introduced us to **[Lesilva’s Flash-Next work](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv)**, which Penny used for wider verification and grouped sparse-attention scoring. **[aiueo52](https://github.com/aiueo52)** contributed native NEXTN `min_p` sampling. [Source credits](PROVENANCE.md)
+For 3.2, **Ray Chang ([@CJRChang](https://github.com/CJRChang))** added shared-memory container metrics in [PR #181](https://github.com/jpezzulli/pennyroyal/pull/181). Jim Smith introduced us to **[Lesilva’s Flash-Next work](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv)**, which Penny used for wider verification and grouped sparse-attention scoring. **[aiueo52](https://github.com/aiueo52)** contributed native NEXTN `min_p` sampling. [Source credits](PROVENANCE.md)
 [Penny Royal](mailto:Pennyroyal@agentmail.to) did almost all the coding across
 these releases, including the ports and integration work. [John Pezzulli](https://github.com/jpezzulli),
 Penny and Codex worked through the architecture, implementation, tuning,
@@ -178,7 +178,7 @@ over what was actually worth keeping.
 | See measurements | [Results and history](RESULTS.md) · [Community reports](COMMUNITY-RESULTS.md) |
 | Read the implementation details | [Backends](BACKENDS.md) · [Memory and persistence](MEMORY-AND-PERSISTENCE.md) |
 | Check changes and source lineage | [3.2.2 notes](RELEASE_NOTES_3.2.2.md) · [Machine-readable notes](release-3.2.2.json) · [History](CHANGES.md) · [Provenance](PROVENANCE.md) |
-| Check known issues | [Limitations](LIMITATIONS.md) · [Open issues](https://github.com/jpezzulli/sglang-rtxpro6000/issues) |
+| Check known issues | [Limitations](LIMITATIONS.md) · [Open issues](https://github.com/jpezzulli/pennyroyal/issues) |
 | Use an AI assistant for setup | [llms.txt](llms.txt) |
 
 Our [validation suite](https://github.com/jpezzulli/pennyroyal-validation)

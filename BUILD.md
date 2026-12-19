@@ -46,7 +46,7 @@ installs the build tools, then installs SGLang and its dependencies once:
 
 ```bash
 RELEASE_REF='pennyroyal-v3.2.2'
-git clone https://github.com/jpezzulli/sglang-rtxpro6000.git pennyroyal
+git clone https://github.com/jpezzulli/pennyroyal.git pennyroyal
 cd pennyroyal
 git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
@@ -249,7 +249,7 @@ The recipes also support the [RadixArk reference checkpoint](https://huggingface
 hf download RadixArk/Qwen3.8-Flash-Next-NVFP4 --revision 7b719225242aacd3dbd3f9407468c2ee9a9d2594 --local-dir /path/to/flash-next
 ```
 
-Check the model card and license for your chosen weights. The [3.1.7 checkpoint list](https://github.com/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-v3.1.7/BUILD.md#reference-and-measured-checkpoints) retains download details for legacy recipes.
+Check the model card and license for your chosen weights. The [3.1.7 checkpoint list](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.1.7/BUILD.md#reference-and-measured-checkpoints) retains download details for legacy recipes.
 
 ## Optional NVMe PLE reader
 

@@ -73,7 +73,7 @@ device with NIXL introduces possible I/O contention.
 `ssd_stream/` is an attributed adaptation of Garner McCloud's
 [SSD Stream v0.2.0](https://github.com/garnermccloud/sglang-ssd-stream/tree/176a522ef9d6dbb5056ae1f467fe49af0f1258a5),
 Apache-2.0, retaining its license. AntigravityAI's
-[Pennyroyal field report](https://github.com/jpezzulli/sglang-rtxpro6000/issues/2)
+[Pennyroyal field report](https://github.com/jpezzulli/pennyroyal/issues/2)
 established prior integration against Penny v2.3.0. Its later NVFP4-pinned PLE
 branch is not this FP8 streaming path.
 
