@@ -340,6 +340,45 @@ struct HcCombineSplitKernel {
   static constexpr auto gate_kernel = hc_combine_gate_kernel<kHcCount, kHiddenSize, kUsePDL, DType>;
   static constexpr auto apply_kernel = hc_combine_apply_kernel<kHcCount, kHiddenSize, kUsePDL, DType>;
 
+  /// Gate stage only: the eight split partial dots, for a caller that folds the
+  /// apply into the next HC mix's K0 (see
+  /// `sglang.srt.layers.hc_mix2_triton.hc_norm_mix2`'s `apply_inputs`). The
+  /// partials are bit-identical to what `run`'s first launch writes, because
+  /// this *is* that launch: same kernel, same grid, same PDL pair.
+  ///
+  /// Unlike `run`, which accepts a grow-only scratch slice, `partials` has to
+  /// carry exactly the rows of `normed_residual`: every CTA writes its own slot,
+  /// so a shorter buffer is written past its end. Provenance:
+  /// aiueo52/sglang-rtxpro6000@5105985116eb00dea8e6138aabeb5363387cb9de,
+  /// `HcCombineSplitKernel::run_gate`.
+  static void run_gate(
+      const tvm::ffi::TensorView normed_residual,
+      const tvm::ffi::TensorView inject_weight,
+      const tvm::ffi::TensorView partials) {
+    using namespace host;
+    using namespace hc_combine_split_detail;
+    auto M = SymbolicSize{"num_tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({M, kHcCount * kHiddenSize}).with_dtype<DType>().with_device(device).verify(normed_residual);
+    TensorMatcher({kHcCount, kHcCount * kHiddenSize}).with_dtype<DType>().with_device(device).verify(inject_weight);
+    TensorMatcher({M, kSplit, kHcCount}).with_dtype<fp32_t>().with_device(device).verify(partials);
+
+    const auto params = HcCombineSplitParams{
+        .block_output = nullptr,
+        .residual = nullptr,
+        .normed_residual = normed_residual.data_ptr(),
+        .inject_weight = inject_weight.data_ptr(),
+        .output = nullptr,
+        .partials = static_cast<float*>(partials.data_ptr()),
+    };
+
+    const auto num_tokens = static_cast<uint32_t>(M.unwrap());
+    LaunchKernel(dim3(num_tokens, kSplit * kHcCount, 1), kGateThreads, device.unwrap())
+        .enable_pdl(kUsePDL)(gate_kernel, params);
+  }
+
   static void
   run(const tvm::ffi::TensorView block_output,
       const tvm::ffi::TensorView residual,
