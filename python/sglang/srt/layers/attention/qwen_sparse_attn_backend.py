@@ -206,6 +206,118 @@ def _resolve_trtllm_sparse_decode():
     return trtllm_batch_decode_with_kv_cache
 
 
+# The private direct-slot XQA serves one window: the fixed-W4 target verify, at 4
+# query rows per request.
+_PENNY_DIRECT_SLOT_ROWS = 4
+
+
+@lru_cache(maxsize=1)
+def _load_penny_direct_slot_xqa():
+    """The direct-slot module, imported but NOT built.
+
+    ``None`` off the screened device (the path is the SM120 FP8 XQA build). The
+    import is the only work done here: an unrelated run that merely has the
+    switch set -- draft-only, TP2, a C1/C2 concurrency -- hashes no pinned CUDA
+    source and builds no kernel. The build belongs to the first qualified
+    forward, where it can be checked against capture state.
+    """
+    from sglang.srt.utils import is_sm120
+
+    if not is_sm120():
+        return None
+    from sglang.srt.layers.attention.qsa import slot_xqa
+
+    return slot_xqa
+
+
+def _penny_direct_slot_xqa():
+    """The direct-slot module when the private switch is on, else ``None``.
+
+    Read per forward, so a run that never turns the switch on never even imports
+    the module.
+    """
+    if not envs.SGLANG_PENNY_QSA_DIRECT.get():
+        return None
+    return _load_penny_direct_slot_xqa()
+
+
+def _penny_direct_slot_module(slot_xqa, device):
+    """The loaded module, built on the first qualified forward.
+
+    Building is nvcc plus a dlopen, so it may not happen while this thread is
+    capturing. The guard is the stream's own capture state, not
+    ``metadata.is_cuda_graph``: the capture path runs this forward eagerly (twice,
+    in ``capture_one``) before it captures, with that flag already set, so the
+    first build lands there. A first build that does find itself capturing is that
+    ordering broken, and it raises rather than recording a half-built launch into
+    the graph.
+    """
+    if not slot_xqa.is_built() and _trtllm_scratch_is_capturing(device):
+        raise RuntimeError(
+            "QSA direct-slot XQA reached its first qualified launch inside a "
+            "CUDA-graph capture; the build (nvcc + dlopen) needs an eager warmup "
+            "forward first"
+        )
+    return slot_xqa.build()
+
+
+def _penny_direct_slot_qualified(
+    slot_xqa, forward_batch, metadata, q, k_buffer, v_buffer, topk_indices
+) -> bool:
+    """Whether this call is the recipe the direct-slot path was screened on.
+
+    Host-side mode and shape arithmetic only -- no device read, so it costs no
+    synchronisation per forward. Qualified is:
+
+    * a real TARGET_VERIFY batch (not draft-extend, not ordinary decode, not a DP
+      pseudo-extend rewrite of either) at the fixed-W4 launch width:
+      ``speculative_eagle_topk=1``, 4 draft tokens, exactly 4 query rows per
+      request. An adaptive selection running W8 has 8 rows per request and stays
+      on the stock launch, and nothing here looks at ``speculative_adaptive``
+      itself -- fixed-W4 runs through that machinery and is told apart by width;
+    * more than 2 requests, with no upper bound, so C3 through C16 and beyond all
+      go direct while C1/C2 keep the paged-decode launch they are qualified on;
+    * the TP1 Flash-Next geometry the pinned kernel was built for: 24 Q heads = 2
+      KV heads x 12, head dim 256, FP8 E4M3 pool, BF16 query. TP2 splits that to
+      1 KV head and 12 Q heads and stays stock;
+    * resolve-consumable per-row metadata: an expanded request id and a visible
+      length for every query row, and an index row that fits a slot row.
+    """
+    batch_size = int(getattr(forward_batch, "batch_size", 0) or 0)
+    rows, width = topk_indices.shape
+    if batch_size <= 2 or int(rows) != _PENNY_DIRECT_SLOT_ROWS * batch_size:
+        return False
+    forward_mode = getattr(forward_batch, "forward_mode", None)
+    spec_info = getattr(forward_batch, "spec_info", None)
+    if (
+        forward_mode is None
+        or not forward_mode.is_target_verify()
+        or spec_info is None
+        or int(getattr(spec_info, "topk", 1) or 1) != 1
+        or int(getattr(spec_info, "draft_token_num", 0) or 0) != _PENNY_DIRECT_SLOT_ROWS
+    ):
+        return False
+    req_rows = metadata.row_req_pool_indices
+    if (
+        req_rows is None
+        or int(req_rows.shape[0]) != rows
+        or int(metadata.sequence_lengths.shape[0]) != rows
+        or int(width) > slot_xqa.MAX_SEQ_LEN
+    ):
+        return False
+    return bool(
+        q.dtype is torch.bfloat16
+        and k_buffer.dtype is torch.float8_e4m3fn
+        and v_buffer.dtype is k_buffer.dtype
+        and q.shape[1:] == (slot_xqa.NUM_Q_HEADS, slot_xqa.HEAD_DIM)
+        and k_buffer.shape[1:] == (slot_xqa.NUM_KV_HEADS, slot_xqa.HEAD_DIM)
+        and v_buffer.shape == k_buffer.shape
+        and q.is_contiguous()
+        and k_buffer.is_contiguous()
+        and v_buffer.is_contiguous()
+    )
+
+
 @lru_cache(maxsize=1)
 def _resolve_flash_attn_varlen_func():
     """The dense varlen kernel behind the packed sparse-decode fallback.
@@ -427,6 +539,19 @@ class QwenSparseAttnBackend(AttentionBackend):
         # graphs keep raw pointers to it after a larger eager batch replaces the
         # live pair in _fa2_scratch, so the backend must hold it alive.
         self._fa2_graph_scratch: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        # Direct-slot (SGLANG_PENNY_QSA_DIRECT) slot tables + valid counts, and
+        # the same capture-retention rule as the packed-K pair above: a graph
+        # keeps the raw address of the tables it baked, so the pair a capture was
+        # handed outlives the live pair a later, larger eager call replaces it
+        # with. Only the direct path ever touches either dict.
+        self._direct_slot_scratch: Dict[
+            Tuple[torch.device, int], Tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        self._direct_slot_graph_scratch: Dict[
+            int, Tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        # Shapes the direct path has already reported dispatching for.
+        self._direct_slot_logged: set = set()
         self._qsa_prefill_compressed_scratch: Dict[
             Tuple[int, int, torch.dtype, torch.device], torch.Tensor
         ] = {}
@@ -460,7 +585,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             QSAStallDiagnostics() if envs.SGLANG_QSA_STALL_DIAGNOSTICS.get() else None
         )
         if self.qsa_stall_diagnostics is not None:
-            logger.info("QSA stall diagnostics enabled (30s stall threshold)")
+            logger.info(
+                "QSA stall diagnostics enabled (30s stall threshold, cross-layer prefill markers)"
+            )
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
@@ -2097,13 +2224,29 @@ class QwenSparseAttnBackend(AttentionBackend):
         """Selected KV packs into page-aligned row strides so a static
         arange block table can drive FlashInfer's paged decode API;
         per-row valid counts double as its seq_lens, so the varlen
-        fallback's cu_seqlens prefix sum is not needed."""
+        fallback's cu_seqlens prefix sum is not needed. A qualified
+        fixed-W4 target verify leaves here for the direct-slot XQA
+        instead, before any of that prep runs."""
         batch, topk = topk_indices.shape
         page = _TRTLLM_SPARSE_PAGE_SIZE
         pages_per_row = (topk + page - 1) // page
         stride = pages_per_row * page
         device = q.device
         sequence_lens = metadata.sequence_lengths
+        slot_xqa = _penny_direct_slot_xqa()
+        if slot_xqa is not None and _penny_direct_slot_qualified(
+            slot_xqa, forward_batch, metadata, q, k_buffer, v_buffer, topk_indices
+        ):
+            return self._forward_direct_slot_xqa(
+                slot_xqa,
+                q,
+                k_buffer,
+                v_buffer,
+                layer,
+                forward_batch,
+                metadata,
+                topk_indices,
+            )
         if metadata.is_cuda_graph:
             valid_counts = metadata.fa2_valid_counts
             if valid_counts is None:
@@ -2163,6 +2306,98 @@ class QwenSparseAttnBackend(AttentionBackend):
             max_seq_len=stride,
             bmm1_scale=layer.scaling,
             bmm2_scale=1.0,
+        )
+        return output.reshape(q.shape[0], -1)
+
+    def _get_direct_slot_scratch(self, slot_xqa, rows: int, device, in_graph: bool):
+        """This backend's direct-slot tables: int32 ``[rows, MAX_SEQ_LEN]`` slot
+        rows plus the int32 ``[rows]`` valid counts the launch reads as seq_lens.
+
+        The backing pair is kept at the high-water row count exactly like the
+        packed-K scratch it replaces, and the pair handed back is a ``[:rows]``
+        view of it: resolve and the launch want the current call's row count
+        precisely, and a descending capture sequence (C6, then C5, then C4) must
+        not reallocate or resize what the bigger graph baked. Both are written in
+        full by the resolve pass before every launch (valid prefix, then -1
+        padding to the row end), so they may start out empty.
+        """
+        key = (device, slot_xqa.MAX_SEQ_LEN)
+        buffers = self._direct_slot_scratch.get(key)
+        if buffers is None or buffers[0].shape[0] < rows:
+            buffers = (
+                torch.empty(
+                    (rows, slot_xqa.MAX_SEQ_LEN),
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                torch.empty(rows, dtype=torch.int32, device=device),
+            )
+            self._direct_slot_scratch[key] = buffers
+        if in_graph:
+            # Retain the backing pair this capture bakes so a later eager growth
+            # that replaces the live pair cannot free the graph's addresses.
+            self._direct_slot_graph_scratch[buffers[0].data_ptr()] = buffers
+        return buffers[0][:rows], buffers[1][:rows]
+
+    def _forward_direct_slot_xqa(
+        self,
+        slot_xqa,
+        q: torch.Tensor,
+        k_buffer: torch.Tensor,
+        v_buffer: torch.Tensor,
+        layer,
+        forward_batch,
+        metadata,
+        topk_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Selected slots read straight out of the FP8 pool by the direct loaders.
+
+        One resolve pass replaces the valid-count kernel and the compact gather,
+        and the launch needs no packed K/V temporary -- neither to write nor to
+        allocate. The workspace, its sharing rules and the output allocation are
+        the paged-decode path's, unchanged: the kernel splits the first 8 MiB off
+        as semaphores and takes the softmax scale as a query scale.
+        """
+        rows = int(q.shape[0])
+        device = q.device
+        # First, and before anything is allocated: an unbuilt module may not be
+        # built here, and a refusal must not leave a capture-pool scratch behind.
+        module = _penny_direct_slot_module(slot_xqa, device)
+        logged = (rows, int(topk_indices.shape[1]), bool(metadata.is_cuda_graph))
+        if logged not in self._direct_slot_logged:
+            self._direct_slot_logged.add(logged)
+            # Only reached on eager calls and during capture -- a replayed graph
+            # runs no Python, so this cannot fire per decode step.
+            logger.info(
+                "QSA direct-slot XQA dispatched: rows=%d index_width=%d "
+                "in_graph=%s (fixed-W4 target verify, FP8 E4M3, TP1)",
+                logged[0],
+                logged[1],
+                logged[2],
+            )
+        slots, counts = self._get_direct_slot_scratch(
+            slot_xqa, rows, device, metadata.is_cuda_graph
+        )
+        slot_xqa.resolve(
+            self.req_to_token_pool.req_to_token,
+            metadata.row_req_pool_indices,
+            topk_indices,
+            metadata.sequence_lengths,
+            slots,
+            counts,
+            k_buffer.shape[0],
+        )
+        output = torch.empty_like(q)
+        slot_xqa.run(
+            module,
+            q,
+            k_buffer,
+            v_buffer,
+            slots,
+            counts,
+            output,
+            self._ensure_trtllm_workspace(device),
+            layer.scaling,
         )
         return output.reshape(q.shape[0], -1)
 

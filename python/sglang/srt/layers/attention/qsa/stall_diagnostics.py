@@ -11,7 +11,10 @@ import logging
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import wraps
+from types import SimpleNamespace
 from typing import Callable, Iterator, Optional
 
 import torch
@@ -20,6 +23,48 @@ logger = logging.getLogger(__name__)
 
 _STALL_TIMEOUT_S = 30.0
 _MAX_STAGE_EVENTS = 128
+
+# Only the current eager decoder layer can contribute to this forward's history.
+# Capture and replay must never depend on events owned by another batch.
+_decoder = ContextVar("qsa_decoder", default=None)
+
+
+def mark_decoder_stage(stage: str) -> None:
+    # ContextVar reads break torch.compile(fullgraph=True); stall diagnostics
+    # are eager-only by design.
+    if torch.compiler.is_compiling():
+        return
+    current = _decoder.get()
+    if current is None:
+        return
+    diagnostics, layer_id, history = current
+    marker = diagnostics.mark_stage(layer_id, f"L{layer_id}.{stage}")
+    if marker is not None:
+        history.append(marker)
+
+
+def _instrument_projection(module, name, stage):
+    launch = getattr(module, name)
+
+    @wraps(launch)
+    def observed(*args, **kwargs):
+        result = launch(*args, **kwargs)
+        mark_decoder_stage(stage)
+        return result
+
+    # Keep the installed FlashInfer module and other runner instances untouched.
+    local = SimpleNamespace(**vars(module))
+    setattr(local, name, observed)
+    return local
+
+
+def instrument_packed_prefill(runner) -> None:
+    runner._fc1_module = _instrument_projection(
+        runner._fc1_module, "cute_dsl_sm12x_route_fc1_act_q1_nvfp4", "gate_up"
+    )
+    runner._fc2_module = _instrument_projection(
+        runner._fc2_module, "cute_dsl_sm12x_fc2_finalize_nvfp4", "down"
+    )
 
 
 @dataclass(frozen=True)
@@ -49,6 +94,7 @@ class _ActiveSpan:
     transfer_consumer_slot: Optional[int] = None
     transfer_layer_index: Optional[int] = None
     # Immutable snapshots prevent the monitor from iterating a mutating list.
+    preceding_layers: tuple = ()
     stage_events: tuple = ()
     omitted_stage_events: int = 0
 
@@ -134,7 +180,7 @@ class QSAStallDiagnostics:
 
     @contextmanager
     def track(
-        self, *, layer_id: int, hidden_states: torch.Tensor, forward_batch
+        self, *, layer_id: int, hidden_states: torch.Tensor, forward_batch, history=None
     ) -> Iterator[bool]:
         metadata = snapshot_qsa_stall_metadata(
             layer_id=layer_id,
@@ -151,10 +197,16 @@ class QSAStallDiagnostics:
                 generation=generation,
                 metadata=metadata,
                 started_at=self._clock(),
+                preceding_layers=tuple(history) if history is not None else (),
             )
+        token = None
+        if history is not None:
+            token = _decoder.set((self, layer_id, history))
         try:
             yield True
         finally:
+            if token is not None:
+                _decoder.reset(token)
             self.finish(layer_id, generation=generation)
 
     def set_phase(self, layer_id: int, phase: str) -> None:
@@ -167,7 +219,7 @@ class QSAStallDiagnostics:
         with self._lock:
             return self._matching_span(layer_id) is not None
 
-    def mark_stage(self, layer_id: int, stage: str) -> None:
+    def mark_stage(self, layer_id: int, stage: str) -> Optional[tuple]:
         """Record progress on the caller's stream, never synchronize it.
 
         A pending marker bounds unfinished stream work, not a faulty kernel:
@@ -195,8 +247,10 @@ class QSAStallDiagnostics:
         with self._lock:
             span = self._matching_span(layer_id, generation)
             if span is not None:
-                span.stage_events += ((stage, event, error),)
+                marker = (stage, event, error)
+                span.stage_events += (marker,)
                 span.phase = stage
+                return marker
 
     def mark_indexer_enqueued(self, layer_id: int) -> None:
         # Set the phase before any CUDA API call: event creation/record can
@@ -334,7 +388,7 @@ class QSAStallDiagnostics:
 
         stage_statuses = [
             (stage, self._query_event(event, error))
-            for stage, event, error in report.stage_events
+            for stage, event, error in report.preceding_layers + report.stage_events
         ]
         indexer_status = self._query_event(
             report.indexer_event, report.indexer_event_error

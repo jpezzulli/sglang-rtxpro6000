@@ -42,6 +42,7 @@ def _jit_hc_combine_module(
         cuda_wrappers=[
             ("hc_combine", f"HcCombineKernel<{args}>::run"),
             ("hc_combine_split", f"HcCombineSplitKernel<{args}>::run"),
+            ("hc_combine_gate", f"HcCombineSplitKernel<{args}>::run_gate"),
         ],
     )
 
@@ -134,3 +135,32 @@ def hc_combine_split(
     module = _jit_hc_combine_module(hc_count, hidden_size, residual.dtype)
     module.hc_combine_split(y, r, n, inject_weight, out, partials)
     return out.reshape(residual.shape)
+
+
+def hc_combine_gate(
+    normed_residual: torch.Tensor,
+    inject_weight: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+) -> torch.Tensor:
+    """Gate stage only: the split partial dots, without touching block output.
+
+    Launches just the gate half of the split combine pair and returns a fresh
+    fp32 ``[rows, 8, hc_count]`` buffer of the same partials
+    ``hc_combine_split`` reduces internally -- summing them and applying
+    ``2 * sigmoid(total / hc_count)`` reproduces that call's ``a[m, c]``.
+
+    The buffer carries exactly the rows it was given and stays owned by the
+    caller, which is what lets a gate that has not been consumed yet sit beside
+    the next boundary's. The donor's ``hc_combine_gate``
+    (aiueo52/sglang-rtxpro6000@5105985116eb00dea8e6138aabeb5363387cb9de) hands
+    back a slice of process-wide scratch instead, and that is busy until its
+    consumer runs.
+    """
+    n = normed_residual.reshape(-1, hc_count * hidden_size)
+    partials = torch.empty(
+        (n.shape[0], _SPLIT, hc_count), dtype=torch.float32, device=n.device
+    )
+    module = _jit_hc_combine_module(hc_count, hidden_size, normed_residual.dtype)
+    module.hc_combine_gate(n, inject_weight, partials)
+    return partials

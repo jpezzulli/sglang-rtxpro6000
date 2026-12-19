@@ -1017,6 +1017,44 @@ class Envs:
     SGLANG_TRTLLM_MOE_PDL_MAX_TOKENS = EnvInt(8192)
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(True)
+    # Private dispatch: drive the fixed-W4 target verifications of the Flash-Next
+    # packed NVFP4 TP1 layer -- C1 through C8 (4, 8, 12, 16, 20, 24, 28, 32 logical
+    # rows, each launched at the bucket the pinned FlashInfer rounds it up to: 4, 8,
+    # 16, 16, 32, 32, 32, 32) -- with the tested kernel module
+    # ``pennyroyal_m16_both`` (the verified fused M8 FC1 gate/up copy at the four
+    # qualified launch buckets 4/8/16/32 under the fully packed, verified mask 28,
+    # the combined M16 copy -- 16-row gate/up *and* 16-row down tiles, four-byte
+    # scale decoding -- at every other shape) instead of the pinned FlashInfer
+    # monolithic launch. Both kernel copies ship as packaged siblings of that
+    # reader, so nothing here needs a PYTHONPATH entry. Unset/off keeps that launch
+    # and its imports exactly as they are; on, a qualified layer whose module is
+    # missing fails at its build rather than serving the stock kernel quietly. See
+    # ``sglang.srt.layers.moe.moe_runner.flashinfer_sm12x_nvfp4``.
+    SGLANG_PENNY_M16_BOTH = EnvBool(False)
+    # Private dev trial: during the Flash-Next TP1 single-request (C1) fixed-W4
+    # target verification, route the Gated DeltaNet B/A projection (dense
+    # bias-free 96x2560 BF16, 4x2560 BF16 CUDA input) through the qualified
+    # skinny BF16 GEMV ``w8a16_gemv.bf16_gemv`` in place of its ordinary
+    # dispatch, inside the existing alt-stream overlap; everything else keeps
+    # the ordinary path. Depends on ``SGLANG_PENNY_M16_BOTH=1`` (the private
+    # launcher sets both): its forward-scoped logical row count is the C1 proof.
+    SGLANG_PENNY_GDN_BA_C1 = EnvBool(False)
+    # Private dev trial: the same GDN B/A GEMV route for the C2 (8 logical row)
+    # fixed-W4 target verification only -- 8x2560 BF16 CUDA input proved by
+    # ``penny_m16_both == 8``; C1 stays testable alone under the switch above.
+    # The private launcher enables both plus ``SGLANG_PENNY_M16_BOTH=1``.
+    # 12/16-row proofs measured changed outputs and slower, so they stay
+    # ordinary.
+    SGLANG_PENNY_GDN_BA_C2 = EnvBool(False)
+    # Private dev trial: run the fixed-W4 target verifications of the Flash-Next
+    # TP1 FP8 E4M3 sparse-attention layer (C3 and wider, no upper bound) through
+    # the direct-slot XQA path -- a stable int32 table of selected physical pool
+    # slots feeding a privately built copy of the pinned FlashInfer mha.cu --
+    # instead of packing those slots into a page-aligned K/V scratch and paging
+    # over it. Unset/off keeps the count + gather + paged-decode launch, and its
+    # imports, exactly as they are. See
+    # ``sglang.srt.layers.attention.qsa.slot_xqa``.
+    SGLANG_PENNY_QSA_DIRECT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
     # fine-grained opt switch reads False, keeping non-experimental paths byte-identical.
     SGLANG_EXPERIMENTAL_LORA_OPTI = EnvBool(False)
