@@ -153,7 +153,8 @@ struct DetokState {
     fsm: RequestState,
     /// The request's own fold for `/metrics`, `None` when metrics are off (this
     /// shard was built without an [`Accountant`]) or when the request is a health
-    /// probe. Written only by this shard, per chunk; booked once on a delivered
+    /// probe. Written only by this shard, per chunk, at a clock read after the
+    /// frame reached the sink (see [`handle_chunk`]); booked once on a delivered
     /// final frame and otherwise dropped — an abort, an error or a client that
     /// stopped reading is not a completed request.
     metrics: Option<Tracker>,
@@ -346,23 +347,11 @@ fn handle_chunk(
         .cloned();
     // Count generated tokens (incl. a matched stop token) *before* trimming.
     let n_tok = ev.token_ids.len() as u64;
+    // The frame is moved into the sink below; save its totals for the tracker
+    // fold that happens right after the send.
+    let (prompt_tok, cached_tok) = (u64::from(ev.prompt_tokens), u64::from(ev.cached_tokens));
     // Stop TOKEN: drop it before decode, so it reaches neither `text` nor `output_ids`.
     trim_stop_token(&mut ev.token_ids, &matched, no_stop_trim);
-
-    // Request-level `/metrics`: every delivered chunk folds into the request's own
-    // tracker, off any lock, and the terminal one books it below — only if that
-    // frame reached the client, and only if the request was not aborted.
-    let mut booked = None;
-    if let Some(tracker) = st.metrics.as_mut() {
-        let at = Instant::now();
-        tracker.observe(
-            at,
-            n_tok,
-            u64::from(ev.prompt_tokens),
-            u64::from(ev.cached_tokens),
-        );
-        booked = Some(at);
-    }
 
     // Fully incremental: decode just this chunk's delta. `token_ids` stays in the
     // event — it's ALSO surfaced as the `/generate` response's `output_ids` (the
@@ -421,10 +410,20 @@ fn handle_chunk(
         } else {
             Event::Disconnect
         });
-        if sent && !aborted {
-            if let (Some(tracker), Some(at), Some(accountant)) =
-                (st.metrics.take(), booked, accountant)
-            {
+        // Request-level `/metrics` sees a frame only once it has *reached* the
+        // client's sink: the clock below is read immediately after the send, so
+        // the decoder step and the logprob texts land inside the measured
+        // TTFT/E2E rather than outside it — one clock for the observation and
+        // the terminal record alike. An aborted request answers with an error
+        // instead of a completion and books nothing, so it observes nothing; an
+        // undelivered frame is not a completion either. `metrics` is taken here
+        // rather than folded in place only because the terminal bookkeeping
+        // outlives the Done send — the entry itself is this shard's until
+        // `table.remove` below.
+        if let Some(mut tracker) = st.metrics.take().filter(|_| sent && !aborted) {
+            let at = Instant::now();
+            tracker.observe(at, n_tok, prompt_tok, cached_tok);
+            if let Some(accountant) = accountant {
                 tracker.record(accountant, at);
             }
         }
@@ -436,30 +435,41 @@ fn handle_chunk(
         // silently dropping the frame would truncate the response and still look
         // like success at EOS. So treat both as terminal: drop the request AND
         // abort scheduler work for it.
-        if let Err(e) = st.sink.try_send(ResponseItem::Frame(ev)) {
-            match e {
-                SinkError::Full => {
-                    tracing::warn!(
-                        rid = %rid,
-                        "detok: sink full; aborting (client backpressure)"
-                    )
-                }
-                SinkError::Closed => {
-                    tracing::debug!(rid = %rid, "detok: sink closed; aborting (client gone)")
+        match st.sink.try_send(ResponseItem::Frame(ev)) {
+            Ok(()) => {
+                // Same rule as the terminal frame: a delivered chunk folds into
+                // the tracker at the clock read right after its send — never a
+                // clock read before the step, and no second clock per frame.
+                if let Some(tracker) = st.metrics.as_mut() {
+                    let at = Instant::now();
+                    tracker.observe(at, n_tok, prompt_tok, cached_tok);
                 }
             }
-            let _ = st.fsm.apply(Event::Disconnect);
-            // Abort ONLY when the sink is full. `Closed` means the handler future is
-            // already gone, so its `AbortGuard` has run: it aborted and released the
-            // rid. A second abort from here is unordered with respect to that
-            // release, so it lands after a resubmit of the same rid has registered
-            // and deregisters the NEW request — the cross-wiring the rid registry
-            // exists to prevent, reached through the one abort producer that
-            // bypasses the guard's ordering.
-            if matches!(e, SinkError::Full) {
-                let _ = abort.send(AbortSource::Detok(rid.clone()));
+            Err(e) => {
+                match e {
+                    SinkError::Full => {
+                        tracing::warn!(
+                            rid = %rid,
+                            "detok: sink full; aborting (client backpressure)"
+                        )
+                    }
+                    SinkError::Closed => {
+                        tracing::debug!(rid = %rid, "detok: sink closed; aborting (client gone)")
+                    }
+                }
+                let _ = st.fsm.apply(Event::Disconnect);
+                // Abort ONLY when the sink is full. `Closed` means the handler future is
+                // already gone, so its `AbortGuard` has run: it aborted and released the
+                // rid. A second abort from here is unordered with respect to that
+                // release, so it lands after a resubmit of the same rid has registered
+                // and deregisters the NEW request — the cross-wiring the rid registry
+                // exists to prevent, reached through the one abort producer that
+                // bypasses the guard's ordering.
+                if matches!(e, SinkError::Full) {
+                    let _ = abort.send(AbortSource::Detok(rid.clone()));
+                }
+                table.remove(&rid);
             }
-            table.remove(&rid);
         }
     }
 }
@@ -516,6 +526,8 @@ fn trim_stop_str(text: &mut String, stop: &str, no_stop_trim: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
     use tokio::sync::mpsc;
 
     /// A non-terminal chunk that can't be delivered (sink full → client
@@ -780,6 +792,15 @@ mod tests {
         acc.exposition().lines().map(str::to_string).collect()
     }
 
+    /// An accountant for a unified server serving `m`, the shape every
+    /// delivery-path test here needs.
+    fn accountant_m() -> Accountant {
+        Accountant::new(&ServerArgs {
+            served_model_name: "m".into(),
+            ..Default::default()
+        })
+    }
+
     fn has(lines: &[String], line: &str) -> bool {
         lines.iter().any(|l| l == line)
     }
@@ -833,10 +854,7 @@ mod tests {
     /// `is_streaming="true"` from the request's own flag.
     #[test]
     fn a_generation_is_booked_once_on_its_delivered_final_frame() {
-        let acc = Accountant::new(&ServerArgs {
-            served_model_name: "m".into(),
-            ..Default::default()
-        });
+        let acc = accountant_m();
         let mut table = HashMap::new();
         let mut rx = tracked(&mut table, &acc, "1");
         let (tm_tx, _tm_rx) = flume::unbounded::<AbortSource>();
@@ -893,16 +911,185 @@ mod tests {
         );
     }
 
+    /// The delivery-path clock: a frame is observed at a clock read AFTER it
+    /// reached the sink, so the shard's own work — the decoder step and the
+    /// logprob texts — is inside the measured TTFT/E2E rather than outside it.
+    /// Deterministic, no sleeps: the fake decoder stamps a lower-bound `Instant`
+    /// while it steps, and the earned TTFT and E2E of the delivered frame must
+    /// both be at least that span. A tracker clocked before the step (the bug)
+    /// reads below it.
+    #[test]
+    fn a_delivered_frame_is_clocked_after_the_shards_own_work() {
+        struct Stamping {
+            seen: Arc<Mutex<Vec<Instant>>>,
+        }
+        impl StreamDecoder for Stamping {
+            fn step(&mut self, _ids: &[i32]) -> Result<String, Error> {
+                self.seen.lock().unwrap().push(Instant::now());
+                // A bounded busy span, so the lower bound sits a REAL distance
+                // behind the delivery clock on any machine: an earlier clock
+                // read (the bug) then measures below it for sure, and the
+                // correct one above it for sure. No sleeping, no wall-clock
+                // threshold — the comparison is against this span only.
+                let until = Instant::now() + Duration::from_millis(20);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                Ok("x".into())
+            }
+        }
+
+        let acc = accountant_m();
+        let seen: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+        let (tx, mut rx) = mpsc::channel::<ResponseItem>(8);
+        let (tm_tx, _tm_rx) = flume::unbounded::<AbortSource>();
+        let start = Instant::now();
+        let mut table = HashMap::new();
+        table.insert(
+            Rid::from("1"),
+            DetokState {
+                sink: ResponseSink::Local(tx),
+                decode_logprob_text: false,
+                no_stop_trim: false,
+                decoder: Some(Box::new(Stamping {
+                    seen: Arc::clone(&seen),
+                })),
+                fsm: RequestState::Queued,
+                metrics: Some(Tracker::new(start, true)),
+            },
+        );
+        handle_chunk(
+            &mut table,
+            chunk(
+                "1",
+                vec![7],
+                3,
+                1,
+                Some(serde_json::json!({"type": "length", "length": 1})),
+            ),
+            &DetokenizerBackend::Skip,
+            &tm_tx,
+            Some(&acc),
+        );
+
+        assert!(
+            matches!(rx.try_recv(), Ok(ResponseItem::Done(_))),
+            "the terminal frame was delivered"
+        );
+        let lower_bound = {
+            let stamps = seen.lock().unwrap();
+            assert_eq!(stamps.len(), 1, "the decoder ran exactly once");
+            stamps[0]
+        };
+
+        // The sum IS the earned TTFT (one request booked it), rehydrated and
+        // compared to the lower bound the decoder stamped mid-step.
+        let lines = exposition(&acc);
+        let sum = |family: &str| {
+            lines
+                .iter()
+                .find(|l| {
+                    l.starts_with(&format!("{family}_sum{{"))
+                        && l.contains(r##"is_streaming="true""##)
+                })
+                .and_then(|l| l.rsplit(' ').next())
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or_else(|| panic!("no streamed {family}_sum line in {lines:#?}"))
+        };
+        let min_span = |clock: Instant| clock.duration_since(start).as_secs_f64();
+        assert!(
+            sum("sglang:time_to_first_token_seconds") >= min_span(lower_bound),
+            "TTFT was clocked before the shard finished its work: lower_bound={} earned={}",
+            min_span(lower_bound),
+            sum("sglang:time_to_first_token_seconds"),
+        );
+        assert!(
+            sum("sglang:e2e_request_latency_seconds") >= min_span(lower_bound),
+            "E2E was clocked before the shard finished its work"
+        );
+    }
+
+    /// A logprob/hidden frame must survive the shard WHOLE even when
+    /// `return_text_in_logprobs` is off: the shard only ever fills the text
+    /// columns in place, it must not take the `extras` box out of the event —
+    /// a `None` there drops the client's numeric logprobs and hidden states
+    /// on the floor (both on the wire and in the final frame).
+    #[test]
+    fn logprob_and_hidden_extras_ride_every_frame_with_text_off() {
+        use crate::message::response::ChunkExtras;
+
+        let extras = || {
+            Some(Box::new(ChunkExtras {
+                out_lp_val: vec![-0.5],
+                out_lp_idx: vec![1000],
+                hidden_val: vec![0.25],
+                hidden_lens: vec![1],
+                ..Default::default()
+            }))
+        };
+
+        let acc = accountant_m();
+        let mut table = HashMap::new();
+        let (tx, mut rx) = mpsc::channel::<ResponseItem>(8);
+        let (tm_tx, _tm_rx) = flume::unbounded::<AbortSource>();
+        table.insert(
+            Rid::from("1"),
+            DetokState {
+                sink: ResponseSink::Local(tx),
+                decode_logprob_text: false, // return_text_in_logprobs=false
+                no_stop_trim: false,
+                decoder: None,
+                fsm: RequestState::Queued,
+                metrics: Some(Tracker::new(Instant::now(), true)),
+            },
+        );
+        let mut ev = chunk("1", vec![7], 3, 1, None);
+        ev.extras = extras();
+        handle_chunk(
+            &mut table,
+            ev,
+            &DetokenizerBackend::Skip,
+            &tm_tx,
+            Some(&acc),
+        );
+        let mut ev = chunk(
+            "1",
+            vec![8],
+            3,
+            1,
+            Some(serde_json::json!({"type": "length", "length": 2})),
+        );
+        ev.extras = extras();
+        handle_chunk(&mut table, ev, &DetokenizerBackend::Skip, &tm_tx, None);
+
+        let got: Vec<ChunkEvent> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|item| match item {
+                ResponseItem::Frame(ev) | ResponseItem::Done(ev) => ev,
+                other => panic!("expected a frame, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(got.len(), 2, "the intermediate and the final frame");
+        for ev in got {
+            assert!(ev.extras.is_some(), "extras dropped: {ev:?}");
+            let ex = ev.extras.unwrap();
+            assert_eq!(ex.out_lp_val, [-0.5], "numeric logprob lost");
+            assert_eq!(ex.out_lp_idx, [1000]);
+            assert_eq!(ex.hidden_val, [0.25], "hidden states lost");
+            assert_eq!(ex.hidden_lens, [1]);
+            assert!(
+                ex.out_lp_txt.is_empty(),
+                "text was not requested and must not appear"
+            );
+        }
+    }
+
     /// Nothing that is not a completion may book a request: a final frame the
     /// client never received (it is not delivered), a scheduler abort (the handler
     /// answers it as an error), a health probe (server-internal), and a server
     /// running without metrics at all.
     #[test]
     fn only_delivered_non_abort_generations_are_booked() {
-        let acc = Accountant::new(&ServerArgs {
-            served_model_name: "m".into(),
-            ..Default::default()
-        });
+        let acc = accountant_m();
         let (tm_tx, _tm_rx) = flume::unbounded::<AbortSource>();
         let (gone_tx, gone_rx) = mpsc::channel::<ResponseItem>(1);
         drop(gone_rx); // the client went away mid-stream
