@@ -39,6 +39,7 @@ from sglang.srt.configs.qwen3_5 import (
 
 # Distributed
 from sglang.srt.distributed import get_pp_group
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_loader
@@ -137,6 +138,10 @@ _hip_use_alt_stream = get_bool_env_var("SGLANG_ALT_STREAM") and _is_hip
 _gdn_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_GDN_QKVZ_BA_ALT_STREAM", "False") and _hip_use_alt_stream
 )
+# Once-per-process, once-per-size report markers for the private C1/C2 B/A
+# GEMV trial below.
+_gdn_ba_c1_logged = False
+_gdn_ba_c2_logged = False
 _qknorm_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_QK_NORM_ALT_STREAM", "False") and _hip_use_alt_stream
 )
@@ -634,6 +639,67 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         ba.weight.data = fused[self._fused_in_proj_qkvz_width :]
         self._fused_in_proj_weight = fused
 
+    def _gdn_ba_c1_project(self, hidden_states: torch.Tensor):
+        """Private trial (``SGLANG_PENNY_GDN_BA_C1``/``_C2``): the B/A projection by GEMV.
+
+        Returns the ``in_proj_ba`` result from the qualified skinny BF16 GEMV,
+        or ``None`` and the caller keeps the ordinary dispatch. The logical W4
+        C1/C2 target-verification proof is the forward-scoped M16 flag (exactly
+        4 or 8: one request's draft rows, set by ``qwen4_exp`` only on a real
+        unpadded target verification; its launcher also sets
+        ``SGLANG_PENNY_M16_BOTH=1``), checked against the real capture-time
+        tensors, so a padded or wider batch cannot ride in on the flag alone.
+        Proof 4 qualifies only with C1 on and 4 physical rows, proof 8 only
+        with C2 on and 8 physical rows -- proofs never mix and shape alone
+        never infers one. The flag is a mutable forward slot, so a compile
+        trace never reads it. The qualified build preallocates the GEMV's
+        scratch; the weight goes by reference.
+        """
+        if torch.compiler.is_compiling():
+            return None
+        c1_on = envs.SGLANG_PENNY_GDN_BA_C1.get()
+        c2_on = envs.SGLANG_PENNY_GDN_BA_C2.get()
+        if not (c1_on or c2_on):
+            return None
+        switch, rows, on = None, 0, False
+        proof = get_forward().penny_m16_both
+        if proof == 4 and c1_on:
+            switch, rows, on = "SGLANG_PENNY_GDN_BA_C1", 4, True
+        elif proof == 8 and c2_on:
+            switch, rows, on = "SGLANG_PENNY_GDN_BA_C2", 8, True
+        if not on or get_parallel().tp_size != 1:
+            return None
+        ba = self.in_proj_ba
+        if (
+            hidden_states.shape != (rows, 2560)
+            or hidden_states.dtype is not torch.bfloat16
+            or not hidden_states.is_cuda
+            or ba.bias is not None
+            or not isinstance(ba.quant_method, UnquantizedLinearMethod)
+            or ba.weight.shape != (96, 2560)
+            or ba.weight.dtype is not torch.bfloat16
+        ):
+            return None
+        from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv
+
+        out = bf16_gemv(hidden_states, ba.weight)
+        global _gdn_ba_c1_logged, _gdn_ba_c2_logged
+        spent = _gdn_ba_c1_logged if rows == 4 else _gdn_ba_c2_logged
+        if not spent and torch.cuda.is_current_stream_capturing():
+            # Host-side marker, spent once per size and only during real graph
+            # capture (warmup calls, which ``model_capture_mode`` also covers,
+            # leave both armed). No completion or replay claimed; no device
+            # read, no sync.
+            if rows == 4:
+                _gdn_ba_c1_logged = True
+            else:
+                _gdn_ba_c2_logged = True
+            logger.info(
+                f"{switch}: in_proj_ba bf16_gemv ({rows}x2560) issued "
+                "during graph capture"
+            )
+        return out
+
     def _forward_input_proj(self, hidden_states: torch.Tensor):
         # AMD/aiter fused AR+RMSNorm+per-group-quant path ships a
         # ``(bf16, fp8, scale)`` 3-tuple so the FP8 ``in_proj_qkvz`` can
@@ -679,7 +745,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.alt_stream.wait_stream(current_stream)
             projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
             with torch.cuda.stream(self.alt_stream):
-                projected_states_ba, _ = self.in_proj_ba(hidden_states)
+                projected_states_ba = self._gdn_ba_c1_project(hidden_states)
+                if projected_states_ba is None:
+                    projected_states_ba, _ = self.in_proj_ba(hidden_states)
             current_stream.wait_stream(self.alt_stream)
         elif self._fused_input_proj_cpu_enabled.value:
             projected_states_qkvz, projected_states_ba = (

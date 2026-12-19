@@ -50,11 +50,20 @@ pool would have nothing to compare.  What this file reproduces from
 CUDA-graph lifetime: kernel compilation and workspace allocation both refuse to
 happen inside stream capture, and the decode graph runner drives the layer for
 every captured batch size before capturing it, which is what warms them.
+
+One further memory rule is private to Penny and opt-in
+(:data:`SHARE_4096_ENV`): the packed prefill dispatches at the pooled buckets
+(4096 and the smaller modular ones) hand their Q1 intermediate and their block
+scales to one full-size pair shared by the model's layers instead of holding a
+pair per layer and bucket, because a 48-layer target forward is serial and
+those bytes are written from the inputs on every launch.  See
+:class:`Shared4096Intermediate`.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -261,6 +270,430 @@ def _install_m16_both(
     runner._run = run_m16_or_incumbent
 
 
+# ---------------------------------------------------------------------------
+# Private 4096 packed-target intermediate pool (SGLANG_PENNY_SHARE_MOE_4096)
+#
+# The modular chain a packed prefill reaches keeps three things per bucket: the
+# route metadata (counters, offsets, token map -- self-resetting, but the
+# kernel's own, and the pair of PDL arms reads it; per stream too once the pool
+# is on, because two streams must not write one set of counters), and the Q1
+# output pair the gate/up producer writes for the down producer to read: ``q`` (FP4 rows) and
+# ``sf`` (their E4M3 block scales, zero-initialised once because the padded
+# scale slots of a grouped launch are never written).  At the maintained
+# geometry that pair is 13,107,200 B + 4,239,360 B for one 4096-row bucket, and
+# every layer of the target holds its own copy for the life of the layer -- 794
+# MiB of it at 48 layers, for a forward that runs those layers one after another
+# on one stream.  The switch shares the pair; the route metadata (about 640 KiB
+# of counters and maps per layer here) stays layer-private.  The smaller modular
+# packed buckets pay the same per-layer copy at their own size -- the two prefill
+# OOMs at 0.9682 came from a packed turn holding its bucket's pair at each of 48
+# layers until the next MoE reached it -- and are served from the leading rows
+# of that one pair rather than from a pair per bucket.
+# ---------------------------------------------------------------------------
+
+#: (hidden, intermediate, experts, top_k) of the one qualified TP1 Flash-Next
+#: layer.  The pool's shapes are computed from this geometry below, so these
+#: constants say both which dispatch may be pooled and what its bytes look like.
+SHARE_4096_GEOMETRY = (2560, 640, 512, 10)
+SHARE_4096_ROWS = 4096
+#: The smaller physical packed buckets whose modular dispatch is pooled too --
+#: the real modular buckets on 188 SMs at this geometry.  A launch at one of
+#: these shows an FC1 tile of M32 (4096 alone shows M64) and shares its
+#: scratch-cache key with the bucket's raw dispatch, which is not pooled (see
+#: :func:`_install_shared_4096`).
+SHARE_4096_SMALL_ROWS = (1792, 2048, 2560, 3072, 3584)
+#: Every pooled bucket's physical row count.
+SHARE_4096_BUCKETS = SHARE_4096_SMALL_ROWS + (SHARE_4096_ROWS,)
+#: Third element of a pooled entry's cache key.  The modular scratch cache is
+#: the donor's, and at every smaller bucket its own ``(rows, hidden, packed and
+#: _packed_fc1_m64(x))`` key is the raw dispatch's too, so a pooled tuple is
+#: cached one slot longer and keyed by the stream that warmed it -- ``(rows,
+#: hidden, SHARE_4096_POOLED, stream)``.  No stream can then retire another's
+#: entry (and the route metadata a captured graph references), and the marker
+#: lets ``_bound_scratch`` tell the pinned 4096 pooled entries from donor
+#: scratch by a tuple guard.
+SHARE_4096_POOLED = "penny_packed_pool"
+#: Third element of the key of a packed route's retained fallback: the donor tuple
+#: an out-of-spec tactic or an out-of-spec donor pair left the pooled branch with,
+#: kept for the stream that made it (see :func:`_install_shared_4096`).  Not the
+#: pooled marker, so ``_bound_scratch`` pins it no more than the donor's own slot.
+SHARE_4096_DECLINED = "penny_packed_declined"
+
+
+def _shared_q_shape(rows):
+    """The donor's Q1 output for a ``rows``-row dispatch: FP4-packed rows."""
+    return (rows * SHARE_4096_GEOMETRY[3], SHARE_4096_GEOMETRY[1] // 2)
+
+
+def _shared_sf_shape(rows):
+    """The donor's block-scale buffer for a ``rows``-row dispatch.
+
+    ``compute_padded_offset(rows * top_k, experts, 128)`` rounded rows -- the
+    grouped launch pads each expert's run to 128 -- by one E4M3 byte per
+    16-column group rounded up to the donor's 4-column scale tile.
+    """
+    _, intermediate, experts, top_k = SHARE_4096_GEOMETRY
+    return (
+        (rows * top_k + experts * (128 - 1)) // 128 * 128,
+        (intermediate // 16 + 3) // 4 * 4,
+    )
+
+
+#: How many streams one model may hold packed-workspace bytes for, a shared pair
+#: and a retained fallback together counting once.  A pair is what the launch on
+#: one stream may overwrite, so streams that can be in flight at the same time
+#: must not share one, and a pair the pool does not hold still costs the layer its
+#: own bytes.  Past this cap the cache stops growing: a layer whose entry already
+#: carries a pair keeps launching on it, and one warming for the first time there
+#: keeps the donor's per-layer scratch and the donor's own reuse and capture rules.
+SHARE_4096_MAX_STREAMS = 4
+#: The private switch, read directly (no public flag): only ``=1`` turns it on.
+SHARE_4096_ENV = "SGLANG_PENNY_SHARE_MOE_4096"
+#: Attribute the target model's post-load hook leaves on each of its MoE layers'
+#: ``MoeRunnerConfig``, which is what reaches this file's ``build()``.
+SHARE_4096_STAMP = "penny_share_4096_scratch"
+
+
+class Shared4096Intermediate:
+    """One model's Q1 intermediate pair for the pooled packed buckets, per stream.
+
+    Owned by the model that stamped it (see :func:`stamp_shared_4096_scratch`) and
+    referenced by the closures of that model's bound runners, so its bytes are
+    alive exactly as long as the launches and graphs that read them: the pair is
+    sized for the full 4096 rows and allocated on the first pooled launch of a
+    stream -- eager, or the warmup that must precede a capture, at whatever
+    pooled bucket arrived first -- and is never freed while this model lives,
+    which is what keeps the pointers a captured graph recorded valid through
+    replay.  Nothing else allocates, zeroes or frees these bytes: the donor's own
+    launch writes them, exactly as it wrote the per-layer pair it replaced.
+
+    A pooled bucket under the full size is served as a contiguous leading-row
+    view of the pair, and a donor pair is checked against the shape the geometry
+    computes for its bucket before anything is swapped in (contiguous uint8,
+    exact shape, 16-byte aligned -- the caching allocator hands out 512 and a
+    row view of the backing inherits it), so the pool cannot disagree with the
+    contract the operator checks, and a launch whose pair looks different is
+    refused and keeps its own.
+
+    One pair serves the layers because a target forward is serial: layer L's
+    down-projection is stream-ordered before layer L+1's gate/up rewrites the
+    bytes, and the donor already relies on that same ordering for one layer's
+    next call rewriting the scratch it caches.  A launch on a second stream gets
+    its own pair rather than writing over what the first may still be reading --
+    and the reverse -- which is why ``--enable-pdmux`` remains a refusal of this
+    backend altogether rather than a case to share across.
+    """
+
+    def __init__(self) -> None:
+        # stream handle -> the one full-size (q, sf) backing.  Small and capped by
+        # SHARE_4096_MAX_STREAMS.
+        self._pairs: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        # (stream handle, bucket rows) -> that stream's leading-row views of its
+        # backing, so a pooled bucket hands out one view object per bucket per
+        # stream rather than a new one per launch.  Bounded by
+        # SHARE_4096_MAX_STREAMS * len(SHARE_4096_BUCKETS).
+        self._views: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self.bound = 0
+        self._reported = False
+        self._journalled: set = set()
+        # The stream handles this pool has taken bytes for -- a shared pair, a
+        # retained fallback, or both, one handle each.  One set because one model
+        # bounds the streams it holds bytes for, however it comes to hold them.
+        self._admitted: set = set()
+
+    def admits(self, stream: int) -> bool:
+        """Whether this pool may still take bytes for ``stream``: admitted, or room left.
+
+        The one cap, counted on admission rather than on allocations, because a
+        retained fallback is a pair the pool holds without allocating: two limits,
+        one for the shared pairs and one for the fallbacks, would let a model that
+        only ever declines reach twice the streams it is allowed to hold bytes for.
+        """
+        return stream in self._admitted or len(self._admitted) < SHARE_4096_MAX_STREAMS
+
+    def admit(self, stream: int) -> None:
+        """Note that this pool now holds bytes for ``stream``: a pair, a fallback, or both."""
+        self._admitted.add(stream)
+
+    def pair_for(
+        self, q: torch.Tensor, sf: torch.Tensor, bucket: int
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """This stream's shared (q, sf) for a ``bucket``-row packed dispatch, or None.
+
+        ``q``/``sf`` are the pair the donor just made for this dispatch, which
+        says the stream and device this launch is on.  A pair that does not match
+        the shape the geometry computes for the bucket is refused and keeps its
+        own; otherwise the pool's views of this stream's backing are handed back
+        in its place, and the backing is sized for the full bucket even when the
+        first eligible call arrived small, so one model never grows a pair per
+        pooled bucket and the pointers the views carry never move.
+
+        None is returned for a stream the cap will not admit and -- under
+        capture, where an allocation would land in the graph's private pool --
+        for a stream that has no backing yet, both as a defence-in-depth back
+        stop on the one :meth:`admits` cap (taking a pair here is taking bytes for
+        that stream, so this is where :meth:`admit` records it): the wrapper asks
+        :meth:`admits` first and refuses a cold capture outright, so a refused
+        launch runs on the donor's own scratch for this stream, never on another
+        stream's pooled pair.
+        """
+        if (
+            tuple(q.shape) != _shared_q_shape(bucket)
+            or tuple(sf.shape) != _shared_sf_shape(bucket)
+            or q.dtype is not torch.uint8
+            or sf.dtype is not torch.uint8
+            or not q.is_contiguous()
+            or not sf.is_contiguous()
+        ):
+            return None
+        stream = torch.cuda.current_stream(q.device).cuda_stream
+        views = self._views.get((stream, bucket))
+        if views is not None:
+            return views
+        pair = self._pairs.get(stream)
+        if pair is None:
+            if not self.admits(stream) or torch.cuda.is_current_stream_capturing():
+                return None
+            pair = (
+                torch.empty(
+                    _shared_q_shape(SHARE_4096_ROWS), dtype=q.dtype, device=q.device
+                ),
+                torch.zeros(
+                    _shared_sf_shape(SHARE_4096_ROWS), dtype=sf.dtype, device=sf.device
+                ),
+            )
+            self._pairs[stream] = pair
+            self.admit(stream)
+            self._report(pair)
+        if bucket == SHARE_4096_ROWS:
+            views = pair
+        else:
+            views = (
+                pair[0][: _shared_q_shape(bucket)[0]],
+                pair[1][: _shared_sf_shape(bucket)[0]],
+            )
+            self._journal(bucket)
+        self._views[(stream, bucket)] = views
+        return views
+
+    def _report(self, pair: tuple[torch.Tensor, torch.Tensor]) -> None:
+        """One marker for this model's pool: the shape, the bytes, who shares them."""
+        if self._reported:
+            return
+        self._reported = True
+        q, sf = pair
+        logger.info(
+            "SGLANG_PENNY_SHARE_MOE_4096: this model's packed MoE dispatches at buckets %s share "
+            "one %d-row intermediate pair across %d bound layers -- q %s uint8 (%d B) + sf %s "
+            "uint8 (%d B, zero-initialised once, as the donor's own is) = %d B per CUDA stream, "
+            "every smaller bucket a leading-row view of the same bytes; allocated on first use "
+            "and held for this model's life, so a captured launch replays onto the bytes it "
+            "warmed; route metadata, worklist and this call's output stay layer-private, and "
+            "every other bucket, dispatch kind and layer keeps the donor's scratch",
+            ", ".join(map(str, SHARE_4096_BUCKETS)),
+            SHARE_4096_ROWS,
+            self.bound,
+            tuple(q.shape),
+            q.numel(),
+            tuple(sf.shape),
+            sf.numel(),
+            q.numel() + sf.numel(),
+        )
+
+    def _journal(self, bucket: int) -> None:
+        """Once per smaller bucket, and only of what this pool proves: the bytes."""
+        if bucket in self._journalled:
+            return
+        self._journalled.add(bucket)
+        logger.info(
+            "SGLANG_PENNY_SHARE_MOE_4096: packed MoE %d rows reusing shared 4096-row "
+            "Q/SF storage",
+            bucket,
+        )
+
+
+def _install_shared_4096(
+    runner,
+    pool: Shared4096Intermediate,
+    *,
+    num_local_experts: int,
+    top_k: int,
+    hidden_size: int,
+    intermediate_size: int,
+) -> frozenset:
+    """Branch one layer's modular scratch to ``pool``, once, at build.
+
+    ``SM12xNvfp4Runner._native_workspace`` is the only place the modular chain
+    obtains its scratch and it hands back the tuple it caches, so wrapping that
+    one attribute at construction is the whole integration: the tiles, the
+    route-metadata workspace, the worklist, the operator calls and their order
+    stay the donor's, and no launch argument changes.  The branch is host shape
+    arithmetic on what the launch already carries -- the qualified geometry, a
+    pooled bucket, and the FC1 tile that bucket's packed default selects (M64 at
+    4096, M32 at the smaller modular buckets) -- so an unpooled bucket, the
+    uncompressed dispatch, a verify and the draft keep the per-layer pair they
+    have today.  A pooled tuple is cached under ``(rows, hidden,
+    SHARE_4096_POOLED, stream)``: the donor's own key at every smaller bucket is
+    the raw dispatch's key too, and one slot shared between streams lets one
+    stream's warmup retire another's entry -- the metadata a captured graph
+    references with it, and mutable counters must never serve two streams.  The
+    stream is in the key, so the hit is direct and replaces any ownership
+    test on the tuple: in steady state the only work for a pooled dispatch is
+    one dict lookup -- no donor call, no allocation, no zeroing -- and raw runs the
+    donor's path unchanged, same slot, same pair, same reuse, eviction and
+    captured references, in both directions.
+
+    Out-of-spec tactics and over-cap streams fall through to the donor's normal
+    caching before the pooled branch, so they get the same scratch they get
+    today; a capture of an eligible bucket this stream has not pooled yet
+    refuses with a warm-first failure rather than allocating or reading the raw
+    slot's pointers.  Building an entry pops the exact donor key, so the donor's
+    fresh tuple carries fresh route metadata for this (bucket, stream) even
+    where raw owns the slot, and the prior raw owner is restored in ``finally``:
+    the donor pair is taken for the pooled tuple's metadata and tiles and given
+    straight back, so packed-only traffic retains no active second pair per
+    layer and a raw owner's pointers are never replaced.  The marker is returned
+    so ``_bound_scratch`` pins the 4096 pooled entries of every admitted stream:
+    what is in them is this layer's own route metadata, and its addresses may be
+    recorded inside a graph.  Smaller pooled buckets need no such pin: their
+    entries hold only views of the pool and this layer's metadata, and
+    rebuilding one is host arithmetic, so they evict with the bucket ladder and
+    route metadata never accumulates per pooled bucket.
+
+    A packed route the pool turns down -- an out-of-spec FC1 tile, or a donor pair
+    the shape guard will not take -- is found only once the donor's slot has been
+    popped, so the tuple the donor built for it went back with the slot and every
+    call of the bucket rebuilt one, at a bucket that a capture then refused
+    because capture may not allocate.  Such a tuple is therefore retained, under
+    ``(rows, hidden, SHARE_4096_DECLINED, stream)``: this stream's own pair and
+    own route metadata, never the raw dispatch's or another stream's, found by the
+    exact key ahead of the cap and the capture refusal because returning it
+    allocates and pools nothing, and dropped by any other bucket because the
+    marker is not the pooled one.  Taking that tuple is taking bytes for its
+    stream, so it is admitted on the one :meth:`Shared4096Intermediate.admits`
+    cap the shared pairs use, a handle counting once however the pool came to hold
+    bytes for it, and a stream past the cap is sent to the donor's path before the
+    pop and the capture refusal -- the donor's own reuse of its key and the donor's
+    own warm capture, and no entry of its own.
+    """
+    if (hidden_size, intermediate_size, num_local_experts, top_k) != (
+        SHARE_4096_GEOMETRY
+    ):
+        return frozenset()
+    incumbent = runner._native_workspace
+
+    def native_workspace_or_shared(x, ids, packed=False):
+        bucket = x.shape[0]
+        if (
+            not packed
+            or bucket not in SHARE_4096_BUCKETS
+            or tuple(x.shape) != (bucket, hidden_size)
+        ):
+            return incumbent(x, ids, packed)
+        stream = torch.cuda.current_stream(x.device).cuda_stream
+        pooled_key = (bucket, hidden_size, SHARE_4096_POOLED, stream)
+        entry = runner._native_workspaces.get(pooled_key)
+        if entry is not None:
+            return entry
+        declined_key = (bucket, hidden_size, SHARE_4096_DECLINED, stream)
+        entry = runner._native_workspaces.get(declined_key)
+        if entry is not None:
+            # This stream's own donor pair for this bucket, kept by a packed route
+            # the pool declined: the donor's own answer to this call, ahead of the
+            # cap and of the capture refusal because it allocates and pools
+            # nothing, and pinned by nothing because it is not the pooled marker.
+            return entry
+        if not pool.admits(stream):
+            # Over the cap: the donor's normal cache, this stream's own pair,
+            # no foreign pooled entry in play.
+            return incumbent(x, ids, packed)
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "SGLANG_PENNY_SHARE_MOE_4096: this stream's workspace for the "
+                f"{bucket}-row packed dispatch must be warmed first (capture "
+                "cannot allocate a pooled pair)"
+            )
+        # Order matters: the tests above are host-side reads of what the caller
+        # already passed and touch no tensor, so no other launch pays.
+        # noqa: SLF001 (donor-owned): the exact key the incumbent uses, popped
+        # so the fresh tuple carries fresh metadata for this (bucket, stream)
+        # and restored so the raw slot's owner is never replaced.
+        native = runner._native_workspaces
+        donor_key = tuple(x.shape) + (bool(packed and runner._packed_fc1_m64(x)),)
+        raw_slot = native.pop(donor_key, None)
+        try:
+            scratch = incumbent(x, ids, packed)
+            pair = None
+            if scratch[3][0] == (64 if bucket == SHARE_4096_ROWS else 32):
+                pair = pool.pair_for(scratch[1], scratch[2], bucket)
+            if pair is None:
+                # Out of spec -- the FC1 tile or the donor's own pair -- so the
+                # donor's slot goes back below and this tuple is the only copy of
+                # the pair this launch has.  Keep it, and count the handle: the
+                # next launch of this bucket on this stream finds it at these
+                # pointers instead of building a fresh one per call, warm-capturable
+                # because capture may not allocate and this needs no allocation.
+                # The cap test above is what bounds these retentions -- nothing
+                # between it and here can admit another stream.
+                pool.admit(stream)
+                native[declined_key] = scratch
+                return scratch
+            shared = (scratch[0], pair[0], pair[1]) + tuple(scratch[3:])
+            native[pooled_key] = shared
+            return shared
+        finally:
+            if raw_slot is not None:
+                native[donor_key] = raw_slot
+            else:
+                native.pop(donor_key, None)
+
+    pool.bound += 1
+    runner._native_workspace = native_workspace_or_shared
+    return frozenset({SHARE_4096_POOLED})
+
+
+def stamp_shared_4096_scratch(model: torch.nn.Module) -> int:
+    """Point one model's SM12x MoE layers at one shared 4096 intermediate pair.
+
+    Call this from the *target* model's post-load hook, which the loader runs
+    before it post-processes the layers: the hook leaves the pool on each of the
+    model's own ``MoeRunnerConfig`` objects and ``Sm12xNvfp4Experts.build`` picks
+    it up where the layer is already qualified, so the binding is per model (the
+    draft worker's layers never see this stamp and keep their own scratch), needs
+    no public flag, and is in place before any graph is captured.  A layer of
+    another shape is stamped harmlessly and declines it in the install.  Returns
+    how many MoE layers were offered the pool, which is zero for a launch that
+    did not name the switch.
+    """
+    if os.environ.get(SHARE_4096_ENV) != "1":
+        return 0
+    pool = getattr(model, "_penny_moe_4096_scratch", None)
+    first_load = pool is None
+    if first_load:
+        # A weight reload re-enters here: reuse the pool the first load bound, so
+        # one model never holds two pairs and its graphs keep their pointers.
+        pool = Shared4096Intermediate()
+        model._penny_moe_4096_scratch = pool
+    stamped = 0
+    for module in model.modules():
+        config = getattr(module, "moe_runner_config", None)
+        if isinstance(config, MoeRunnerConfig):
+            setattr(config, SHARE_4096_STAMP, pool)
+            stamped += 1
+    if first_load:
+        # The startup half of the marker; the bytes themselves are reported by the
+        # first launch that allocates them, with the layers it shares them with.  A
+        # count here of zero says no layer of this model can be pooled at all.
+        logger.info(
+            "SGLANG_PENNY_SHARE_MOE_4096: offering one shared %d-row packed MoE "
+            "intermediate pair (buckets %s) to %d MoE layers of this model",
+            SHARE_4096_ROWS,
+            ", ".join(map(str, SHARE_4096_BUCKETS)),
+            stamped,
+        )
+    return stamped
+
+
 def _flashinfer_moe():
     if not is_flashinfer_available():
         raise RuntimeError(
@@ -459,7 +892,9 @@ class Sm12xNvfp4Experts:
     reinterpreted into the donor's swizzled shape), so the layer holds one
     expert weight copy and one scale copy and a weight reload rewrites them in
     place.  ``runner`` owns this layer's workspaces, which the kernel docstring
-    forbids two layers, or two concurrent launches, from sharing.
+    forbids two layers, or two concurrent launches, from sharing -- except the
+    pooled packed dispatches' intermediate pair under :data:`SHARE_4096_ENV`,
+    which one model's serial layers do share (see :class:`Shared4096Intermediate`).
 
     The runner keeps scratch per token bucket for the life of the layer -- one set
     for the monolithic kernel and one for the modular chain, in two dicts keyed by
@@ -488,6 +923,11 @@ class Sm12xNvfp4Experts:
     # Buckets a CUDA graph recorded: their scratch is referenced by replayed
     # launches and must outlive this process' eager traffic.
     _captured_buckets: set = field(default_factory=set, repr=False)
+    # The marker of the pooled entries this layer must not evict (see
+    # :func:`_install_shared_4096`): what is in such an entry is this layer's
+    # own route metadata, at addresses a graph may have recorded, so the bucket
+    # binding below never gives a pinned entry back.
+    _shared_4096_scratch: frozenset = field(default_factory=frozenset, repr=False)
 
     @classmethod
     def build(
@@ -536,6 +976,17 @@ class Sm12xNvfp4Experts:
         runner = api["SM12xNvfp4Runner"](config, device)
         runner.check_support()
         runner.build()
+        shared_4096 = frozenset()
+        pool = getattr(runner_config, SHARE_4096_STAMP, None)
+        if pool is not None:
+            shared_4096 = _install_shared_4096(
+                runner,
+                pool,
+                num_local_experts=num_local_experts,
+                top_k=top_k,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+            )
         if envs.SGLANG_PENNY_M16_BOTH.get():
             _install_m16_both(
                 runner,
@@ -551,7 +1002,9 @@ class Sm12xNvfp4Experts:
             )
 
             instrument_packed_prefill(runner)
-        return cls(runner=runner, max_num_tokens=ceiling)
+        return cls(
+            runner=runner, max_num_tokens=ceiling, _shared_4096_scratch=shared_4096
+        )
 
     def prepare(
         self,
@@ -877,8 +1330,13 @@ class Sm12xNvfp4Experts:
 
         ponytail: per-layer scratch is the donor's rule (its persistent kernels
         keep private completion counters per layer), so the upgrade is a
-        capacity-independent scratch pool handed in by the caller, not sharing
-        mutable scratch across layers or streams here.
+        capacity-independent scratch pool handed in by the caller -- which is what
+        :data:`SHARE_4096_ENV` does for the packed intermediate pair, while the
+        counters and route metadata stay layer-private here.  Only the 4096
+        pooled key is pinned against this bound; smaller pooled buckets evict
+        like any other (both their pooled and their raw entries) and rebuild as
+        host-side views of the pool on the next launch, so a wandering bucket
+        ladder accumulates no route metadata per pooled bucket.
         """
         from flashinfer.fused_moe.utils import map_to_hybrid_bucket
 
@@ -896,7 +1354,20 @@ class Sm12xNvfp4Experts:
                 del monolithic[held]
         for held in tuple(native):
             bucket = held[0] if isinstance(held, tuple) else held
-            if bucket != capacity and bucket not in self._captured_buckets:
+            pooled_4096 = (
+                isinstance(held, tuple)
+                and len(held) == 4
+                and held[2] in self._shared_4096_scratch
+                and bucket == SHARE_4096_ROWS
+            )
+            if (
+                bucket != capacity
+                and bucket not in self._captured_buckets
+                and not pooled_4096
+            ):
+                # A pinned pooled entry keeps this layer's route metadata and
+                # the shared pointers, and giving it back would only
+                # re-allocate both.
                 del native[held]
 
     def _forward_rows(
