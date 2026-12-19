@@ -7,6 +7,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.stall_diagnostics import (
     _MAX_STAGE_EVENTS,
     QSAStallDiagnostics,
+    mark_decoder_stage,
     snapshot_qsa_stall_metadata,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
@@ -32,6 +33,18 @@ def _forward_batch(*, seq_lens=(9, 4), extend_lens=(3, 4)):
         extend_seq_lens_cpu=list(extend_lens),
         req_pool_indices=torch.empty(len(seq_lens), dtype=torch.int32),
     )
+
+
+def test_mark_decoder_stage_is_compile_safe_with_fullgraph():
+    """Regression: the ContextVar read must not break fullgraph compilation."""
+
+    def decode_step(x):
+        mark_decoder_stage("before_linear_attention")
+        return x * 2 + 1
+
+    compiled = torch.compile(decode_step, backend="eager", fullgraph=True)
+    x = torch.ones(4)
+    assert torch.equal(compiled(x), x * 2 + 1)
 
 
 def test_qsa_stall_diagnostics_default_off_has_no_monitor():
@@ -361,3 +374,9 @@ def test_prefill_scoring_topk_and_expansion_stage_order(monkeypatch):
     without = qsa_indexer.QSAIndexer.select_prefill_tokens(indexer, *inputs)
     assert torch.equal(result, without)
     assert not calls
+
+
+if __name__ == "__main__":
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, "-v"]))

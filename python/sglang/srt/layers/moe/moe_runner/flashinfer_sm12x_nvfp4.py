@@ -313,6 +313,11 @@ SHARE_4096_BUCKETS = SHARE_4096_SMALL_ROWS + (SHARE_4096_ROWS,)
 #: lets ``_bound_scratch`` tell the pinned 4096 pooled entries from donor
 #: scratch by a tuple guard.
 SHARE_4096_POOLED = "penny_packed_pool"
+#: Third element of the key of a packed route's retained fallback: the donor tuple
+#: an out-of-spec tactic or an out-of-spec donor pair left the pooled branch with,
+#: kept for the stream that made it (see :func:`_install_shared_4096`).  Not the
+#: pooled marker, so ``_bound_scratch`` pins it no more than the donor's own slot.
+SHARE_4096_DECLINED = "penny_packed_declined"
 
 
 def _shared_q_shape(rows):
@@ -334,11 +339,13 @@ def _shared_sf_shape(rows):
     )
 
 
-#: How many streams one model may hold a pair for.  A pair is what the launch on
+#: How many streams one model may hold packed-workspace bytes for, a shared pair
+#: and a retained fallback together counting once.  A pair is what the launch on
 #: one stream may overwrite, so streams that can be in flight at the same time
-#: must not share one.  Past this cap the cache stops growing: a layer whose entry
-#: already carries a pair keeps launching on it, and one warming for the first
-#: time there keeps the donor's per-layer scratch it has today.
+#: must not share one, and a pair the pool does not hold still costs the layer its
+#: own bytes.  Past this cap the cache stops growing: a layer whose entry already
+#: carries a pair keeps launching on it, and one warming for the first time there
+#: keeps the donor's per-layer scratch and the donor's own reuse and capture rules.
 SHARE_4096_MAX_STREAMS = 4
 #: The private switch, read directly (no public flag): only ``=1`` turns it on.
 SHARE_4096_ENV = "SGLANG_PENNY_SHARE_MOE_4096"
@@ -389,10 +396,24 @@ class Shared4096Intermediate:
         self.bound = 0
         self._reported = False
         self._journalled: set = set()
+        # The stream handles this pool has taken bytes for -- a shared pair, a
+        # retained fallback, or both, one handle each.  One set because one model
+        # bounds the streams it holds bytes for, however it comes to hold them.
+        self._admitted: set = set()
 
     def admits(self, stream: int) -> bool:
-        """Whether ``stream`` may still be pooled: it holds a backing or the cap has room."""
-        return stream in self._pairs or len(self._pairs) < SHARE_4096_MAX_STREAMS
+        """Whether this pool may still take bytes for ``stream``: admitted, or room left.
+
+        The one cap, counted on admission rather than on allocations, because a
+        retained fallback is a pair the pool holds without allocating: two limits,
+        one for the shared pairs and one for the fallbacks, would let a model that
+        only ever declines reach twice the streams it is allowed to hold bytes for.
+        """
+        return stream in self._admitted or len(self._admitted) < SHARE_4096_MAX_STREAMS
+
+    def admit(self, stream: int) -> None:
+        """Note that this pool now holds bytes for ``stream``: a pair, a fallback, or both."""
+        self._admitted.add(stream)
 
     def pair_for(
         self, q: torch.Tensor, sf: torch.Tensor, bucket: int
@@ -410,9 +431,11 @@ class Shared4096Intermediate:
         None is returned for a stream the cap will not admit and -- under
         capture, where an allocation would land in the graph's private pool --
         for a stream that has no backing yet, both as a defence-in-depth back
-        stop: the wrapper asks :meth:`admits` first and refuses a cold capture
-        outright, so a refused launch runs on the donor's own scratch for this
-        stream, never on another stream's pooled pair.
+        stop on the one :meth:`admits` cap (taking a pair here is taking bytes for
+        that stream, so this is where :meth:`admit` records it): the wrapper asks
+        :meth:`admits` first and refuses a cold capture outright, so a refused
+        launch runs on the donor's own scratch for this stream, never on another
+        stream's pooled pair.
         """
         if (
             tuple(q.shape) != _shared_q_shape(bucket)
@@ -429,10 +452,7 @@ class Shared4096Intermediate:
             return views
         pair = self._pairs.get(stream)
         if pair is None:
-            if (
-                len(self._pairs) >= SHARE_4096_MAX_STREAMS
-                or torch.cuda.is_current_stream_capturing()
-            ):
+            if not self.admits(stream) or torch.cuda.is_current_stream_capturing():
                 return None
             pair = (
                 torch.empty(
@@ -443,6 +463,7 @@ class Shared4096Intermediate:
                 ),
             )
             self._pairs[stream] = pair
+            self.admit(stream)
             self._report(pair)
         if bucket == SHARE_4096_ROWS:
             views = pair
@@ -538,6 +559,22 @@ def _install_shared_4096(
     entries hold only views of the pool and this layer's metadata, and
     rebuilding one is host arithmetic, so they evict with the bucket ladder and
     route metadata never accumulates per pooled bucket.
+
+    A packed route the pool turns down -- an out-of-spec FC1 tile, or a donor pair
+    the shape guard will not take -- is found only once the donor's slot has been
+    popped, so the tuple the donor built for it went back with the slot and every
+    call of the bucket rebuilt one, at a bucket that a capture then refused
+    because capture may not allocate.  Such a tuple is therefore retained, under
+    ``(rows, hidden, SHARE_4096_DECLINED, stream)``: this stream's own pair and
+    own route metadata, never the raw dispatch's or another stream's, found by the
+    exact key ahead of the cap and the capture refusal because returning it
+    allocates and pools nothing, and dropped by any other bucket because the
+    marker is not the pooled one.  Taking that tuple is taking bytes for its
+    stream, so it is admitted on the one :meth:`Shared4096Intermediate.admits`
+    cap the shared pairs use, a handle counting once however the pool came to hold
+    bytes for it, and a stream past the cap is sent to the donor's path before the
+    pop and the capture refusal -- the donor's own reuse of its key and the donor's
+    own warm capture, and no entry of its own.
     """
     if (hidden_size, intermediate_size, num_local_experts, top_k) != (
         SHARE_4096_GEOMETRY
@@ -557,6 +594,14 @@ def _install_shared_4096(
         pooled_key = (bucket, hidden_size, SHARE_4096_POOLED, stream)
         entry = runner._native_workspaces.get(pooled_key)
         if entry is not None:
+            return entry
+        declined_key = (bucket, hidden_size, SHARE_4096_DECLINED, stream)
+        entry = runner._native_workspaces.get(declined_key)
+        if entry is not None:
+            # This stream's own donor pair for this bucket, kept by a packed route
+            # the pool declined: the donor's own answer to this call, ahead of the
+            # cap and of the capture refusal because it allocates and pools
+            # nothing, and pinned by nothing because it is not the pooled marker.
             return entry
         if not pool.admits(stream):
             # Over the cap: the donor's normal cache, this stream's own pair,
@@ -578,10 +623,20 @@ def _install_shared_4096(
         raw_slot = native.pop(donor_key, None)
         try:
             scratch = incumbent(x, ids, packed)
-            if scratch[3][0] != (64 if bucket == SHARE_4096_ROWS else 32):
-                return scratch  # tactic out of spec: the donor's own scratch
-            pair = pool.pair_for(scratch[1], scratch[2], bucket)
-            if pair is None:  # donor pair out of spec: the same fallback
+            pair = None
+            if scratch[3][0] == (64 if bucket == SHARE_4096_ROWS else 32):
+                pair = pool.pair_for(scratch[1], scratch[2], bucket)
+            if pair is None:
+                # Out of spec -- the FC1 tile or the donor's own pair -- so the
+                # donor's slot goes back below and this tuple is the only copy of
+                # the pair this launch has.  Keep it, and count the handle: the
+                # next launch of this bucket on this stream finds it at these
+                # pointers instead of building a fresh one per call, warm-capturable
+                # because capture may not allocate and this needs no allocation.
+                # The cap test above is what bounds these retentions -- nothing
+                # between it and here can admit another stream.
+                pool.admit(stream)
+                native[declined_key] = scratch
                 return scratch
             shared = (scratch[0], pair[0], pair[1]) + tuple(scratch[3:])
             native[pooled_key] = shared
