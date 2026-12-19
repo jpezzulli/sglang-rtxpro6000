@@ -1291,6 +1291,13 @@ class Envs:
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
     # capacity).
     SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH = EnvBool(False)
+    # Private dev experiment: run the draft's hot-vocabulary (FR-Spec)
+    # embed/lm_head ownership transfer at the end of draft construction
+    # instead of at draft pool setup, so the full tables the transfer passes
+    # through are freed before the KV pool is sized rather than charged
+    # against its capacity. Opt-in, and taken only on the one qualified shape
+    # (EagleDraftWorker._early_draft_share_eligible).
+    SGLANG_PENNY_EARLY_DRAFT_SHARE = EnvBool(False)
     # Use the split-KV (flash-decode) kernel for EAGLE target-verify on the
     # Triton backend (ROCm). Only active at speculative topk == 1; falls back to
     # extend_attention_fwd for unsupported cases or when set false (e.g. for
