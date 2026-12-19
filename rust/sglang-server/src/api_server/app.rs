@@ -8,7 +8,7 @@ use axum::Router;
 
 use super::anthropic;
 use super::disaggregation::bootstrap as pd_bootstrap;
-use super::{auth, common, log, metrics, native_api, openai};
+use super::{auth, common, grafana_live, log, metrics, native_api, openai};
 use crate::message::config::{ApiKey, ServerArgs};
 use crate::tokenizer_manager::from_scheduler::ActivityCounter;
 use crate::tokenizer_manager::tokenizer::TextTokenizer;
@@ -49,9 +49,10 @@ pub async fn serve(
     // which point `serve` stops accepting and its in-flight handlers are
     // aborted with the api runtime.
     shutdown: flume::Receiver<()>,
-    // The `/metrics` renderer, built from the Python callable the scheduler hands
-    // over when `--enable-metrics` is set (see `lib.rs`). `None` — metrics off, or
-    // a standalone boot with no Python to ask — mounts no route at all.
+    // The `/metrics` provider: the multiprocess dir the native reader renders,
+    // and the request series this process owns, named by the scheduler when
+    // `--enable-metrics` is set (see `lib.rs`). `None` — metrics off, or a
+    // standalone boot with no dir to read — mounts no route at all.
     scrape: Option<metrics::Provider>,
     // The launch `--api-key`, handed over privately by `RustServer.launch` (it is
     // not a `ServerArgs` field, so it cannot reach `/server_info`). Unset — the
@@ -59,6 +60,22 @@ pub async fn serve(
     // open, as it has always been.
     api_key: ApiKey,
 ) {
+    // Optional Grafana Live push (PENNY_GRAFANA_LIVE_URL): one publisher on this
+    // runtime, started here rather than in `build_app` so a router test that
+    // drives the assembled app cannot start a second one, and here at the top so
+    // it is up before the first request rather than somewhere behind the
+    // listener. `None` (metrics off, standalone boot) costs one log line and no
+    // task; a scheduler snapshot is handed over as a closure so this module does
+    // not depend on the metrics renderer beyond that one call.
+    grafana_live::start(
+        scrape.clone().map(|provider| {
+            Arc::new(move || provider.scheduler_snapshot()) as grafana_live::Snapshot
+        }),
+        // A second handle on the runtime's shutdown signal: the publisher stops
+        // with serving, and the runtime tearing down behind `serve` stops it too.
+        shutdown.clone(),
+    );
+
     let chat_formatter = openai::load_chat_support(&server_args);
     let state = Arc::new(AppState {
         senders,
