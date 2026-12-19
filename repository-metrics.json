@@ -1,6 +1,6 @@
 {
   "api_version": "2022-11-28",
-  "collected_at": "2026-12-18T05:21:39Z",
+  "collected_at": "2026-12-19T11:21:40Z",
   "days": {
     "2026-09-19": {
       "collected_at": "2026-09-19T12:56:39Z",
@@ -456,10 +456,15 @@
       "collected_at": "2026-12-18T05:21:39Z",
       "forks": 30,
       "stars": 221
+    },
+    "2026-12-19": {
+      "collected_at": "2026-12-19T11:21:40Z",
+      "forks": 30,
+      "stars": 221
     }
   },
   "first_collected_at": "2026-09-19T12:56:39Z",
   "launch_date": "2026-08-24",
-  "repository": "jpezzulli/sglang-rtxpro6000",
+  "repository": "jpezzulli/pennyroyal",
   "schema_version": 1
 }

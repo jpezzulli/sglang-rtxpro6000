@@ -1,0 +1,297 @@
+{
+  "api_version": "2022-11-28",
+  "authentication": "TRAFFIC_READ_TOKEN (operator-authorized credential); GITHUB_TOKEN (Contents: write)",
+  "collected_at": "2026-12-19T11:21:40Z",
+  "coverage": {
+    "complete_through_latest_exposed": true,
+    "first_date": "2026-08-24",
+    "missing_dates_through_latest_exposed": [],
+    "not_yet_exposed_dates": [
+      "2026-12-19"
+    ],
+    "through_date": "2026-12-18"
+  },
+  "endpoints": {
+    "clones": "clones?per=day",
+    "paths": "popular/paths?per=day",
+    "referrers": "popular/referrers?per=day",
+    "views": "views?per=day"
+  },
+  "launch_date": "2026-08-24",
+  "repository": "jpezzulli/pennyroyal",
+  "repository_metrics": {
+    "forks": 30,
+    "stars": 221
+  },
+  "run_attempt": "1",
+  "run_id": "50481184990",
+  "schema_version": 1,
+  "traffic": {
+    "clones": {
+      "clones": [
+        {
+          "count": 662,
+          "timestamp": "2026-12-05T00:00:00Z",
+          "uniques": 113
+        },
+        {
+          "count": 599,
+          "timestamp": "2026-12-06T00:00:00Z",
+          "uniques": 90
+        },
+        {
+          "count": 148,
+          "timestamp": "2026-12-07T00:00:00Z",
+          "uniques": 43
+        },
+        {
+          "count": 253,
+          "timestamp": "2026-12-08T00:00:00Z",
+          "uniques": 31
+        },
+        {
+          "count": 596,
+          "timestamp": "2026-12-09T00:00:00Z",
+          "uniques": 72
+        },
+        {
+          "count": 244,
+          "timestamp": "2026-12-10T00:00:00Z",
+          "uniques": 54
+        },
+        {
+          "count": 210,
+          "timestamp": "2026-12-11T00:00:00Z",
+          "uniques": 87
+        },
+        {
+          "count": 1353,
+          "timestamp": "2026-12-12T00:00:00Z",
+          "uniques": 154
+        },
+        {
+          "count": 461,
+          "timestamp": "2026-12-13T00:00:00Z",
+          "uniques": 47
+        },
+        {
+          "count": 81,
+          "timestamp": "2026-12-14T00:00:00Z",
+          "uniques": 38
+        },
+        {
+          "count": 149,
+          "timestamp": "2026-12-15T00:00:00Z",
+          "uniques": 60
+        },
+        {
+          "count": 304,
+          "timestamp": "2026-12-16T00:00:00Z",
+          "uniques": 30
+        },
+        {
+          "count": 132,
+          "timestamp": "2026-12-17T00:00:00Z",
+          "uniques": 41
+        },
+        {
+          "count": 12238,
+          "timestamp": "2026-12-18T00:00:00Z",
+          "uniques": 194
+        }
+      ],
+      "count": 17430,
+      "uniques": 923
+    },
+    "paths": [
+      {
+        "count": 565,
+        "path": "/jpezzulli/sglang-rtxpro6000",
+        "title": "Overview",
+        "uniques": 251
+      },
+      {
+        "count": 133,
+        "path": "/jpezzulli/sglang-rtxpro6000/issues",
+        "title": "/issues",
+        "uniques": 37
+      },
+      {
+        "count": 86,
+        "path": "/jpezzulli/sglang-rtxpro6000/tree/pennyroyal-main-sm120-final",
+        "title": "/tree/pennyroyal-main-sm120-final",
+        "uniques": 60
+      },
+      {
+        "count": 71,
+        "path": "/jpezzulli/sglang-rtxpro6000/pulls",
+        "title": "/pulls",
+        "uniques": 17
+      },
+      {
+        "count": 59,
+        "path": "/jpezzulli/sglang-rtxpro6000/discussions/215",
+        "title": "/discussions/215",
+        "uniques": 19
+      },
+      {
+        "count": 56,
+        "path": "/jpezzulli/sglang-rtxpro6000/releases",
+        "title": "/releases",
+        "uniques": 33
+      },
+      {
+        "count": 53,
+        "path": "/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.1",
+        "title": "/releases/tag/pennyroyal-v3.2.1",
+        "uniques": 44
+      },
+      {
+        "count": 51,
+        "path": "/jpezzulli/sglang-rtxpro6000/discussions",
+        "title": "/discussions",
+        "uniques": 13
+      },
+      {
+        "count": 45,
+        "path": "/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-main-sm120-final/README.md",
+        "title": "/blob/pennyroyal-main-sm120-final/README.md",
+        "uniques": 31
+      },
+      {
+        "count": 37,
+        "path": "/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.2",
+        "title": "/releases/tag/pennyroyal-v3.2.2",
+        "uniques": 24
+      }
+    ],
+    "referrers": [
+      {
+        "count": 141,
+        "referrer": "github.com",
+        "uniques": 59
+      },
+      {
+        "count": 77,
+        "referrer": "Google",
+        "uniques": 53
+      },
+      {
+        "count": 49,
+        "referrer": "reddit.com",
+        "uniques": 39
+      },
+      {
+        "count": 23,
+        "referrer": "news.ycombinator.com",
+        "uniques": 20
+      },
+      {
+        "count": 19,
+        "referrer": "chiphell.com",
+        "uniques": 8
+      },
+      {
+        "count": 15,
+        "referrer": "com.reddit.frontpage",
+        "uniques": 14
+      },
+      {
+        "count": 13,
+        "referrer": "huggingface.co",
+        "uniques": 5
+      },
+      {
+        "count": 10,
+        "referrer": "search.brave.com",
+        "uniques": 4
+      },
+      {
+        "count": 8,
+        "referrer": "Bing",
+        "uniques": 3
+      },
+      {
+        "count": 6,
+        "referrer": "forums.developer.nvidia.com",
+        "uniques": 5
+      }
+    ],
+    "views": {
+      "count": 1724,
+      "uniques": 436,
+      "views": [
+        {
+          "count": 154,
+          "timestamp": "2026-12-05T00:00:00Z",
+          "uniques": 75
+        },
+        {
+          "count": 143,
+          "timestamp": "2026-12-06T00:00:00Z",
+          "uniques": 52
+        },
+        {
+          "count": 149,
+          "timestamp": "2026-12-07T00:00:00Z",
+          "uniques": 49
+        },
+        {
+          "count": 112,
+          "timestamp": "2026-12-08T00:00:00Z",
+          "uniques": 44
+        },
+        {
+          "count": 176,
+          "timestamp": "2026-12-09T00:00:00Z",
+          "uniques": 75
+        },
+        {
+          "count": 115,
+          "timestamp": "2026-12-10T00:00:00Z",
+          "uniques": 61
+        },
+        {
+          "count": 117,
+          "timestamp": "2026-12-11T00:00:00Z",
+          "uniques": 53
+        },
+        {
+          "count": 146,
+          "timestamp": "2026-12-12T00:00:00Z",
+          "uniques": 56
+        },
+        {
+          "count": 108,
+          "timestamp": "2026-12-13T00:00:00Z",
+          "uniques": 39
+        },
+        {
+          "count": 91,
+          "timestamp": "2026-12-14T00:00:00Z",
+          "uniques": 44
+        },
+        {
+          "count": 114,
+          "timestamp": "2026-12-15T00:00:00Z",
+          "uniques": 42
+        },
+        {
+          "count": 75,
+          "timestamp": "2026-12-16T00:00:00Z",
+          "uniques": 33
+        },
+        {
+          "count": 111,
+          "timestamp": "2026-12-17T00:00:00Z",
+          "uniques": 42
+        },
+        {
+          "count": 113,
+          "timestamp": "2026-12-18T00:00:00Z",
+          "uniques": 42
+        }
+      ]
+    }
+  }
+}
