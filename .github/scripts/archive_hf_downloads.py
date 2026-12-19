@@ -11,8 +11,9 @@ import sys
 import urllib.error
 import urllib.request
 
-from archive_traffic import (BRANCH, REPOSITORY, API, ArchiveError, encode,
-                             publish, require)
+from archive_traffic import (AUTHORIZED_REPOSITORIES, BRANCH, API, ArchiveError,
+                             encode, publish, repository, require,
+                             resolve_repository)
 
 HF_MODEL_ID = 'jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4'
 HF_API_URL = (f'https://huggingface.co/api/models/{HF_MODEL_ID}'
@@ -99,7 +100,6 @@ def validate_hf_history(history):
     require(isinstance(history, dict), 'Malformed Hugging Face history')
     required = {
         'schema_version': HF_SCHEMA_VERSION,
-        'repository': REPOSITORY,
         'model_id': HF_MODEL_ID,
         'api_url': HF_API_URL,
         'html_url': HF_HTML_URL,
@@ -107,6 +107,8 @@ def validate_hf_history(history):
     for key, expected in required.items():
         require(history.get(key) == expected,
                 f'Hugging Face history metadata mismatch: {key}')
+    require(history.get('repository') in AUTHORIZED_REPOSITORIES,
+            'Hugging Face history metadata mismatch: repository')
     require(isinstance(history.get('created_at'), str) and
             re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z',
                          history['created_at']),
@@ -171,7 +173,7 @@ def merge(previous, current_counts, raw_body, stamp, created_at):
     days[stamp[:10]] = observation
     result = {
         'schema_version': HF_SCHEMA_VERSION,
-        'repository': REPOSITORY,
+        'repository': repository(),
         'model_id': HF_MODEL_ID,
         'api_url': HF_API_URL,
         'html_url': HF_HTML_URL,
@@ -320,7 +322,7 @@ def archive(api, stamp):
 
 
 def main():
-    require(os.environ.get('GITHUB_REPOSITORY') == REPOSITORY, 'Unexpected repository')
+    resolve_repository()
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     archive(API(os.environ.get('GITHUB_TOKEN')), stamp)
 

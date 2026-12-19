@@ -15,7 +15,9 @@ from urllib.parse import unquote
 import urllib.error
 import urllib.request
 
-from archive_traffic import API, APIError, ArchiveError, BRANCH, REPOSITORY, encode, publish, require
+from archive_traffic import (API, APIError, ArchiveError, AUTHORIZED_REPOSITORIES,
+                             BRANCH, encode, publish, repository, require,
+                             resolve_repository)
 
 PACKAGE_OWNER = 'jpezzulli'
 PACKAGE_NAME = 'sglang-rtxpro6000'
@@ -113,7 +115,7 @@ def parse_version(body, version_id, prior=None):
 def package_metadata(stamp, first_collected_at):
     return {
         'schema_version': PACKAGE_SCHEMA_VERSION,
-        'repository': REPOSITORY,
+        'repository': repository(),
         'package': f'ghcr.io/{PACKAGE_OWNER}/{PACKAGE_NAME}',
         'package_html_url': PACKAGE_URL,
         'package_published_date': PACKAGE_PUBLISHED_DATE,
@@ -126,13 +128,14 @@ def validate_history(history):
     require(isinstance(history, dict), 'Malformed package history')
     required = {
         'schema_version': PACKAGE_SCHEMA_VERSION,
-        'repository': REPOSITORY,
         'package': f'ghcr.io/{PACKAGE_OWNER}/{PACKAGE_NAME}',
         'package_html_url': PACKAGE_URL,
         'package_published_date': PACKAGE_PUBLISHED_DATE,
     }
     for key, expected in required.items():
         require(history.get(key) == expected, f'Package history metadata mismatch: {key}')
+    require(history.get('repository') in AUTHORIZED_REPOSITORIES,
+            'Package history metadata mismatch: repository')
     for field in ('first_collected_at', 'collected_at'):
         require(isinstance(history.get(field), str) and
                 re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', history[field]),
@@ -370,7 +373,7 @@ def main():
                                check=True).stdout.decode().strip()
         archive(API(token), args.seed_page.read_bytes(), stamp, seed=True)
         return
-    require(os.environ.get('GITHUB_REPOSITORY') == REPOSITORY, 'Unexpected repository')
+    resolve_repository()
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     archive(API(os.environ.get('GITHUB_TOKEN')), fetch_page(PACKAGE_URL), stamp)
 

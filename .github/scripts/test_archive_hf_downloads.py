@@ -2,8 +2,10 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 scripts = Path(__file__).parent
 spec = importlib.util.spec_from_file_location('hf_archive', scripts / 'archive_hf_downloads.py')
@@ -346,6 +348,30 @@ class HFArchiveTests(unittest.TestCase):
             self.assertEqual(json.loads(snap['raw_response'])['downloadsAllTime'], 1050)
         finally:
             h.read_hf_history, h.publish = original_read, original_publish
+
+    def test_pre_rename_history_appends_under_new_slug_and_unrelated_is_rejected(self):
+        raw = json.dumps(meta()).encode()
+        history, _ = h.merge(None, h.extract_counts(meta()), raw,
+                             '2026-09-17T12:00:00Z', '2026-09-17T03:42:44.000Z')
+        self.assertEqual(history['repository'], 'jpezzulli/sglang-rtxpro6000')
+        try:
+            with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'jpezzulli/pennyroyal'}):
+                self.assertEqual(h.resolve_repository(), 'jpezzulli/pennyroyal')
+            h.validate_hf_history(history)  # immutable old metadata stays readable
+            raw2 = json.dumps(meta(1050, 1000, 9)).encode()
+            history, _ = h.merge(history, h.extract_counts(meta(1050, 1000, 9)), raw2,
+                                 '2026-09-18T12:00:00Z', '2026-09-17T03:42:44.000Z')
+            self.assertEqual(history['repository'], 'jpezzulli/pennyroyal')
+            self.assertEqual(history['days']['2026-09-17']['downloads_all_time'], 1044)
+            self.assertEqual(history['first_collected_at'], '2026-09-17T12:00:00Z')
+            for bad in ('mallory/anything', 'jpezzulli/unrelated'):
+                unrelated = copy.deepcopy(history)
+                unrelated['repository'] = bad
+                with self.subTest(repository=bad), self.assertRaises(h.ArchiveError):
+                    h.validate_hf_history(unrelated)
+        finally:
+            os.environ['GITHUB_REPOSITORY'] = 'jpezzulli/sglang-rtxpro6000'
+            h.resolve_repository()
 
     def test_established_but_lost_canonical_fails_not_resets(self):
         """read_hf_history with existing artifacts but missing canonical raises before publish."""

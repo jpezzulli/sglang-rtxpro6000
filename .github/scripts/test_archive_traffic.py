@@ -2,8 +2,10 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('archive', Path(__file__).with_name('archive_traffic.py'))
 a = importlib.util.module_from_spec(spec)
@@ -25,7 +27,7 @@ class ArchiveTests(unittest.TestCase):
         class Response:
             def __enter__(self): return self
             def __exit__(self, *args): return False
-            def read(self): return b'{"stargazers_count":12,"forks_count":3}'
+            def read(self): return b'{"id":1345516815,"owner":{"login":"jpezzulli"},"stargazers_count":12,"forks_count":3}'
         original = a.urllib.request.urlopen
         a.urllib.request.urlopen = lambda request, timeout: seen.append(request.full_url) or Response()
         try:
@@ -145,6 +147,58 @@ class ArchiveTests(unittest.TestCase):
         finally:
             a.read_history, a.read_repository_metrics_history, a.publish = (
                 original_read, original_metrics_read, original_publish)
+
+    def test_metrics_request_rejects_unauthorized_repository_identity(self):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return b'{"id":42,"owner":{"login":"mallory"},"stargazers_count":12,"forks_count":3}'
+        original = a.urllib.request.urlopen
+        a.urllib.request.urlopen = lambda request, timeout: Response()
+        try:
+            with self.assertRaises(a.ArchiveError):
+                a.collect_repository_metrics(a.API('test'))
+        finally:
+            a.urllib.request.urlopen = original
+
+    def test_resolve_repository_accepts_both_slugs_and_rejects_unrelated(self):
+        original = a.REPOSITORY
+        try:
+            for slug in ('jpezzulli/sglang-rtxpro6000', 'jpezzulli/pennyroyal'):
+                with patch.dict(os.environ, {'GITHUB_REPOSITORY': slug}):
+                    self.assertEqual(a.resolve_repository(), slug)
+            for slug in ('mallory/pennyroyal', 'jpezzulli/unrelated', ''):
+                with patch.dict(os.environ, {'GITHUB_REPOSITORY': slug}), self.assertRaises(a.ArchiveError):
+                    a.resolve_repository()
+        finally:
+            a.REPOSITORY = original
+
+    def test_pre_rename_history_appends_under_new_slug_and_unrelated_is_rejected(self):
+        legacy = a.merge(None, sample(), '2026-08-27T01:00:00Z')  # written before the rename
+        self.assertEqual(legacy['repository'], 'jpezzulli/sglang-rtxpro6000')
+        legacy_metrics = a.merge_repository_metrics(None, {'stars': 1, 'forks': 1}, '2026-09-19T01:00:00Z')
+        original = a.REPOSITORY
+        a.REPOSITORY = 'jpezzulli/pennyroyal'
+        try:
+            a.validate_history(legacy)  # immutable old metadata stays readable
+            merged = a.merge(legacy, sample('2026-08-26', '2026-08-28', 2), '2026-08-28T01:00:00Z')
+            self.assertEqual(merged['repository'], 'jpezzulli/pennyroyal')
+            self.assertEqual(merged['days']['2026-08-24'], legacy['days']['2026-08-24'])
+            a.validate_repository_metrics_history(legacy_metrics)  # old slug readable
+            metrics = a.merge_repository_metrics(legacy_metrics, {'stars': 2, 'forks': 1}, '2026-09-20T01:00:00Z')
+            self.assertEqual(metrics['repository'], 'jpezzulli/pennyroyal')  # appended under new slug
+            self.assertEqual(metrics['days']['2026-09-19']['stars'], 1)
+            for bad in ('mallory/sglang-rtxpro6000', 'jpezzulli/unrelated', None):
+                unrelated = copy.deepcopy(legacy)
+                unrelated['repository'] = bad
+                with self.subTest(repository=bad), self.assertRaises(a.ArchiveError):
+                    a.validate_history(unrelated)
+                unrelated = copy.deepcopy(legacy_metrics)
+                unrelated['repository'] = bad
+                with self.subTest(repository=bad), self.assertRaises(a.ArchiveError):
+                    a.validate_repository_metrics_history(unrelated)
+        finally:
+            a.REPOSITORY = original
 
 
 if __name__ == '__main__':
