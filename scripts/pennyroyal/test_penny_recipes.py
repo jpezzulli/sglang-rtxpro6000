@@ -351,7 +351,11 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
     )
 
     def _execution_script(
-        self, tp: str, preset: dict[str, str], profile: str = "frspec"
+        self,
+        tp: str,
+        preset: dict[str, str],
+        profile: str = "frspec",
+        profile_fraction: str | None = None,
     ) -> str:
         helper = CONFIGS / "qfn-execution.sh"
         self.assertTrue(helper.is_file(), f"execution helper missing: {helper}")
@@ -370,11 +374,17 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         # caller's claim, and the empty form is the call the plain recipe and a
         # retained older FR-Spec copy make.
         claim = f" {profile}" if profile else ""
+        # The fraction argument is the caller's own claim: omitted is the single-arg
+        # call both FR-Spec entry points make, "" is a blank one that must fall back,
+        # and a number is an explicit profile fraction that must be honoured at TP1.
+        fraction_claim = ""
+        if profile_fraction is not None:
+            fraction_claim = f" {shlex.quote(profile_fraction)}"
         return (
             f'set -euo pipefail; {prelude}; source "{helper}"; '
             f"pennyroyal_select_wide_verify {tp}{claim}; "
             f"pennyroyal_frspec_moe_runner {tp}{claim}; "
-            f"pennyroyal_frspec_mem_fraction {tp}; "
+            f"pennyroyal_frspec_mem_fraction {tp}{fraction_claim}; "
             "for name in " + names + '; do printf "%s=%s " "$name" '
             '"${!name-__absent__}"; done; '
             'printf "runner=%s " "$PENNY_MOE_RUNNER_BACKEND"; '
@@ -406,13 +416,22 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         return result
 
     def _resolve_fraction(
-        self, tp: str, preset: dict[str, str] = {}, profile: str = "frspec"
+        self,
+        tp: str,
+        preset: dict[str, str] = {},
+        profile: str = "frspec",
+        profile_fraction: str | None = None,
     ) -> str:
         """The static memory fraction one topology selects, and nothing else."""
         import subprocess
 
         run = subprocess.run(
-            ["bash", "-c", self._execution_script(tp, preset, profile), "bash"],
+            [
+                "bash",
+                "-c",
+                self._execution_script(tp, preset, profile, profile_fraction),
+                "bash",
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -506,15 +525,23 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         )
 
     def test_the_frspec_static_fraction_follows_the_measured_topology(self):
-        # The retained-MTP recipe carries 0.97, and that is still the answer on the
-        # single qualified device and on every wider launch. The two-rank recipe is
+        # The FR-Spec launch defaults to 0.97, the candidate default for the
+        # single device, and
+        # keeps the 0.97 it has carried on every wider launch. The two-rank recipe is
         # the exception the field report named: the same image at 0.97 died on the
         # rank with less headroom during a second cold prefill and ran the whole
         # bench at 0.94, once the SM12x runner and the wide levers became resident
-        # on both. Only that topology moves, and only the FR-Spec launchers read the
-        # selection -- the plain native-MTP recipe keeps its own 0.981.
+        # on both. A blank argument falls back to that topology default exactly as an
+        # omitted one does, and a nonempty one is the caller's own -- honoured at TP1
+        # and the wider launches, but still overridden by the two-rank 0.94. Only
+        # those cases move, and only the FR-Spec launchers read the selection -- the
+        # plain native-MTP recipe keeps its own 0.981.
         self.assertEqual(self._resolve_fraction("1"), "0.97")
+        self.assertEqual(self._resolve_fraction("1", profile_fraction=""), "0.97")
         self.assertEqual(self._resolve_fraction("2"), "0.94")
+        self.assertEqual(self._resolve_fraction("2", profile_fraction="0.961"), "0.94")
+        self.assertEqual(self._resolve_fraction("1", profile_fraction="0.961"), "0.961")
+        self.assertEqual(self._resolve_fraction("3", profile_fraction="0.961"), "0.961")
         for tp in ("3", "4", "8"):
             with self.subTest(tp=tp):
                 self.assertEqual(self._resolve_fraction(tp), "0.97")
@@ -529,9 +556,210 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
                 # The two-rank promotion is claimed by name, at both entry points.
                 self.assertIn('pennyroyal_select_wide_verify "$TP_SIZE" frspec', text)
                 self.assertIn('pennyroyal_frspec_moe_runner "$TP_SIZE" frspec', text)
-        helper = self.text(CONFIGS / "qfn-execution.sh")
-        self.assertIn("profile_fraction=0.94", helper)
-        self.assertIn('="${2:-0.97}"', helper)
+
+    # The tested internal group of the qualified single-device FR-Spec launch:
+    # nine switches defaulting on, and the sampler directory defaulting to the
+    # shipped resolution, all selected by one helper for one eligible launch.
+    TESTED_NAMES = (
+        "SGLANG_PENNY_M16_BOTH",
+        "SGLANG_PENNY_GDN_BA_C1",
+        "SGLANG_PENNY_GDN_BA_C2",
+        "SGLANG_PENNY_QSA_DIRECT",
+        "SGLANG_QSA_META_PAGE_PARALLEL",
+        "SGLANG_PENNY_SHARE_MOE_4096",
+        "SGLANG_PENNY_EARLY_DRAFT_SHARE",
+        "SGLANG_TRITON_PDL",
+        "SGLANG_ADAPTIVE_TARGET_AUTOTUNE",
+        "SGLANG_PENNY_W4_SAMPLER_DIR",
+    )
+
+    def _tested_settings(
+        self, tp: str, preset: dict[str, str] = {}, policy: str | None = "fixed-w4"
+    ) -> tuple[dict[str, str], int]:
+        """The group and report-flag count one selection leaves behind.
+
+        The runner is resolved exactly as both FR-Spec entry points resolve it,
+        the policy is the caller's resolved value (None names nothing at all),
+        and the settings helper answers for the launch line. A name the helper
+        exported is reported as its value; one it left alone as __absent__.
+        """
+        import subprocess
+
+        helper = CONFIGS / "qfn-execution.sh"
+        controlled = self.TESTED_NAMES + (
+            "PENNY_MTP_POLICY",
+            "PENNY_MOE_RUNNER_BACKEND",
+        )
+        prelude = "; ".join(
+            [f"unset {name}" for name in controlled]
+            + [f"export {name}={shlex.quote(value)}" for name, value in preset.items()]
+            + (
+                []
+                if policy is None
+                else [f"export PENNY_MTP_POLICY={shlex.quote(policy)}"]
+            )
+        )
+        script = (
+            f'set -euo pipefail; {prelude}; source "{helper}"; '
+            f"pennyroyal_frspec_moe_runner {tp} frspec; "
+            f"pennyroyal_frspec_tested_settings {tp}; "
+            "for name in "
+            + " ".join(self.TESTED_NAMES)
+            + '; do printf "%s=%s " "$name" '
+            '"${!name-__absent__}"; done; '
+            'printf "flags=%s" "${#PENNY_FRSPEC_TESTED_ARGS[@]}"'
+        )
+        run = subprocess.run(
+            ["bash", "-c", script, "bash"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        resolved = dict(pair.split("=", 1) for pair in run.stdout.split())
+        group = {name: resolved[name] for name in self.TESTED_NAMES}
+        return group, int(resolved["flags"])
+
+    def _resolved_capacity(self, tp: str, preset: dict[str, str] = {}) -> str:
+        """Capacity and policy as a FR-Spec launch reads them after the defaults.
+
+        The shipped call order verbatim: the defaults first, then the real
+        request-capacity.sh and mtp-policy.sh, so this is the answer a launch
+        line and a cache namespace would be built from.
+        """
+        import subprocess
+
+        helper = CONFIGS / "qfn-execution.sh"
+        controlled = (
+            "MAX_RUNNING_REQUESTS",
+            "MAX_MAMBA_CACHE_SIZE",
+            "PENNY_MTP_POLICY",
+        )
+        prelude = "; ".join(
+            [f"unset {name}" for name in controlled]
+            + [f"export {name}={shlex.quote(value)}" for name, value in preset.items()]
+        )
+        script = (
+            f'set -euo pipefail; {prelude}; source "{helper}"; '
+            f"pennyroyal_frspec_tp1_defaults {tp}; "
+            f'source "{CONFIGS}/request-capacity.sh"; '
+            f'source "{CONFIGS}/mtp-policy.sh"; '
+            'printf "%s %s %s" "$MAX_RUNNING_REQUESTS" "$MAX_MAMBA_CACHE_SIZE" '
+            '"$PENNY_MTP_POLICY"'
+        )
+        run = subprocess.run(
+            ["bash", "-c", script, "bash"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
+    def test_the_single_device_capacity_and_width_default_once_per_topology(self):
+        # The pair and width this candidate qualified at on the single device,
+        # chosen before the capacity file and the policy selector so the launch
+        # line, the hashes and the NIXL identity are all derived from one
+        # decision. Every other topology keeps those files' own fallbacks -- TP2
+        # stays tiered 4/24 -- and an explicit value, blank or kept from a
+        # retained startup file, is never replaced by a default.
+        self.assertEqual(self._resolved_capacity("1"), "7 36 fixed-w4")
+        # The exported-blank form a Compose passthrough or a blank settings line
+        # produces: 'not chosen', exactly like an unset name.
+        self.assertEqual(
+            self._resolved_capacity(
+                "1",
+                {
+                    "MAX_RUNNING_REQUESTS": "",
+                    "MAX_MAMBA_CACHE_SIZE": "",
+                    "PENNY_MTP_POLICY": "",
+                },
+            ),
+            "7 36 fixed-w4",
+        )
+        self.assertEqual(
+            self._resolved_capacity(
+                "1",
+                {
+                    "MAX_RUNNING_REQUESTS": "4",
+                    "MAX_MAMBA_CACHE_SIZE": "24",
+                    "PENNY_MTP_POLICY": "adaptive",
+                },
+            ),
+            "4 24 adaptive",
+        )
+        for tp in ("2", "3", "8"):
+            with self.subTest(tp=tp):
+                self.assertEqual(self._resolved_capacity(tp), "4 24 tiered")
+        # And both FR-Spec entry points make that call ahead of both files.
+        for launcher in FRSPEC_LAUNCHERS:
+            text = self.text(launcher)
+            with self.subTest(launcher=str(launcher)):
+                self.assertLess(
+                    text.index("pennyroyal_frspec_tp1_defaults"),
+                    text.index("request-capacity.sh"),
+                )
+                self.assertLess(
+                    text.index("pennyroyal_frspec_tp1_defaults"),
+                    text.index("mtp-policy.sh"),
+                )
+
+    def test_the_tested_settings_follow_only_the_qualified_selection(self):
+        # One eligible launch: the single device, the packed runner and the
+        # fixed W4 width together. The nine names default on and the sampler
+        # directory defaults to the shipped resolution; every other selection --
+        # tiered or adaptive width, the default-scales runner, any wider TP --
+        # exports none of the group and adds neither report flag. An explicit
+        # developer value survives in either direction, and a blank is 'not
+        # chosen' like every other launch default here.
+        eligible = {name: "1" for name in self.TESTED_NAMES} | {
+            "SGLANG_PENNY_W4_SAMPLER_DIR": "package"
+        }
+        group, flags = self._tested_settings("1")
+        self.assertEqual(group, eligible)
+        self.assertEqual(flags, 2)
+        absent = {name: "__absent__" for name in self.TESTED_NAMES}
+        for label, args in {
+            "tiered": {"policy": "tiered"},
+            "adaptive": {"policy": "adaptive"},
+            "unset policy": {"policy": None},
+            "raw runner": {
+                "preset": {"PENNY_MOE_RUNNER_BACKEND": "flashinfer_sm12x_nvfp4"}
+            },
+            "cutlass runner": {
+                "preset": {"PENNY_MOE_RUNNER_BACKEND": "flashinfer_cutlass"}
+            },
+        }.items():
+            with self.subTest(opt_out=label):
+                group, flags = self._tested_settings("1", **args)
+                self.assertEqual(group, absent, label)
+                self.assertEqual(flags, 0, label)
+        for tp in ("2", "3"):
+            with self.subTest(tp=tp):
+                # Wider than the single device the group was measured on: no
+                # export, whatever else the launch selects.
+                group, flags = self._tested_settings(tp, policy="tiered")
+                self.assertEqual(group, absent)
+                self.assertEqual(flags, 0)
+        opted_group, opted_flags = self._tested_settings(
+            "1",
+            {
+                "SGLANG_TRITON_PDL": "0",
+                "SGLANG_PENNY_W4_SAMPLER_DIR": "/opt/w4-sampler",
+            },
+        )
+        self.assertEqual(opted_group["SGLANG_TRITON_PDL"], "0")
+        self.assertEqual(opted_group["SGLANG_PENNY_W4_SAMPLER_DIR"], "/opt/w4-sampler")
+        self.assertEqual(opted_group["SGLANG_PENNY_M16_BOTH"], "1")
+        self.assertEqual(opted_flags, 2)
+        blank, _ = self._tested_settings("1", {"SGLANG_TRITON_PDL": ""})
+        self.assertEqual(blank["SGLANG_TRITON_PDL"], "1")
+        # The report flags ride the two entry points' launch lines through the
+        # one array the helper fills, so no route can carry one flag alone.
+        for launcher in FRSPEC_LAUNCHERS:
+            text = self.text(launcher)
+            with self.subTest(launcher=str(launcher)):
+                self.assertIn('"${PENNY_FRSPEC_TESTED_ARGS[@]}"', text)
 
     def test_the_two_rank_promotion_is_the_frspec_call_site_not_the_helper(self):
         # The plain NEXTN wrappers share this helper and share the levers, but they
@@ -973,6 +1201,217 @@ class DFlash2RoutedWidthRecipeTest(unittest.TestCase):
             # native selector, so its launch line and policy file are unchanged.
             self.assertNotIn("mtp-policy.sh", self.text(launcher))
             self.assertIn('--speculative-num-steps "$SPEC_STEPS"', self.text(launcher))
+
+
+class QualifiedRustServingPathTest(unittest.TestCase):
+    """The required serving path reaches the process that serves the model.
+
+    The five values are the shared helper's, exported when it is read, so these
+    checks run the four real launch files against the same kind of stand-in
+    virtualenv the container checks use: a `python` and `sglang` that record the
+    environment they were exec'd with. What is pinned is what the server receives,
+    under ambient values that would otherwise fall back, on both recipes and on
+    both the native and the mounted path. CPU only, and the disk tier is off
+    because the namespace derivation is the one step a launch route may skip.
+    """
+
+    NAMES = (
+        "SGLANG_RUST_SERVER",
+        "SGLANG_RUST_BUILD_MODE",
+        "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND",
+        "SGLANG_PENNY_RUST_TOKEN_REUSE",
+        "SGLANG_EXPERIMENTAL_CPP_RADIX_TREE",
+    )
+    QUALIFIED = {
+        "SGLANG_RUST_SERVER": "1",
+        "SGLANG_RUST_BUILD_MODE": "never",
+        "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "rust",
+        "SGLANG_PENNY_RUST_TOKEN_REUSE": "1",
+        "SGLANG_EXPERIMENTAL_CPP_RADIX_TREE": "0",
+    }
+    # A value for every name that would take the old HTTP server, the Python tree
+    # or the C++ tree, if any of them were still read from the environment.
+    FALLBACK = {
+        "SGLANG_RUST_SERVER": "0",
+        "SGLANG_RUST_BUILD_MODE": "auto",
+        "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python",
+        "SGLANG_PENNY_RUST_TOKEN_REUSE": "0",
+        "SGLANG_EXPERIMENTAL_CPP_RADIX_TREE": "1",
+    }
+    RETIRED_RECIPES = (
+        CONFIGS / "serve-flash-next-dflash2.sh",
+        CONFIGS / "serve-qwen38-27b-dflash2.sh",
+        LAUNCH / "config" / "start-flash-next-dflash2.sh",
+        LAUNCH / "config" / "start-27b-dflash2.sh",
+    )
+    # The qualified FR-Spec tokenizer, which a synthetic checkpoint cannot be.
+    TOKENIZER_SHA256 = (
+        "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+    )
+
+    def _launch(
+        self, launcher: Path, tp: str, preset: dict[str, str] = {}
+    ) -> tuple[object, dict[str, str], list[str]]:
+        """Run one launch file, and report its exit with the served env and argv.
+
+        The environment is built rather than inherited, so nothing a developer's
+        shell happens to export can decide what a check sees.
+        """
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            bin_dir = temp / "bin"
+            bin_dir.mkdir()
+            capture = temp / "capture"
+            # The two -c probes a launch runs are answered (the visible device
+            # count, and the Torch version plus effective online-FP8 precision) so
+            # no route is short-circuited; every other call is the server, and it
+            # records the five names -- telling an unset one from an empty one --
+            # and the argv it was handed.
+            recorder = (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'if [[ "${1:-}" == -c ]]; then\n'
+                '  case "$2" in\n'
+                "    *device_count*) printf '2\\n' ;;\n"
+                '    *) printf "2.9.0\\nfalse\\n" ;;\n'
+                "  esac\n"
+                "  exit 0\n"
+                "fi\n"
+                "for name in " + " ".join(self.NAMES) + "; do\n"
+                '  printf "%s=%s\\n" "$name" "${!name-__absent__}"\n'
+                "done >> " + shlex.quote(str(capture)) + "\n"
+                'printf "argv=%s\\n" "$@" >> ' + shlex.quote(str(capture)) + "\n"
+            )
+            for tool in ("python", "sglang"):
+                (bin_dir / tool).write_text(recorder)
+                (bin_dir / tool).chmod(0o755)
+            (bin_dir / "sha256sum").write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'for argument in "$@"; do\n'
+                '  case "$argument" in\n'
+                "    */tokenizer.json)\n"
+                f"      printf '{self.TOKENIZER_SHA256}  %s\\n' \"$argument\"\n"
+                "      exit 0 ;;\n"
+                "  esac\n"
+                "done\n"
+                f'exec "{shutil.which("sha256sum")}" "$@"\n'
+            )
+            (bin_dir / "sha256sum").chmod(0o755)
+            model = temp / "checkpoint"
+            model.mkdir()
+            for name in ("config.json", "tokenizer.json"):
+                (model / name).write_text("{}")
+            (model / "model.safetensors.index.json").write_text('{"weight_map":{}}')
+            cache = temp / "cache"
+            cache.mkdir()
+            (temp / "home").mkdir()
+            script = launcher
+            if launcher.parent == LAUNCH / "config":
+                # A mounted startup file states its own checkpoint, topology and
+                # disk tier: those are the settings an operator edits, so they are
+                # what a check edits too.
+                text = launcher.read_text()
+                text = text.replace("TP_SIZE=1\n", f"TP_SIZE={tp}\n")
+                text = text.replace(
+                    'TARGET_MODEL="/models/RadixArk-Qwen3.8-Flash-Next-NVFP4"',
+                    f'TARGET_MODEL="{model}"',
+                )
+                script = temp / launcher.name
+                script.write_text(text.replace("NIXL=on\n", "NIXL=off\n"))
+            run = subprocess.run(
+                ["bash", str(script)],
+                env={
+                    "PATH": os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")),
+                    "HOME": str(temp / "home"),
+                    # The mounted startup files reach the image through REPO_ROOT,
+                    # so the tree these checks run from is the stand-in image.
+                    "REPO_ROOT": str(ROOT),
+                    "PYTHON": str(bin_dir / "python"),
+                    "SGLANG_EXE": str(bin_dir / "sglang"),
+                    "TARGET_MODEL": str(model),
+                    "CACHE_BASE": str(cache),
+                    "NIXL": "off",
+                    "CUDA_VISIBLE_DEVICES": "0,1",
+                    "TP_SIZE": tp,
+                    **preset,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            recorded = capture.read_text().splitlines() if capture.exists() else []
+        served: dict[str, str] = {}
+        argv: list[str] = []
+        for line in recorded:
+            if line.startswith("argv="):
+                argv.append(line[len("argv=") :])
+            else:
+                name, _, value = line.partition("=")
+                if name in self.NAMES:
+                    served[name] = value
+        return run, served, argv
+
+    @staticmethod
+    def _flag(argv: list[str], flag: str) -> str:
+        return argv[argv.index(flag) + 1]
+
+    def test_the_five_names_belong_to_the_shared_helper_and_nobody_else(self):
+        helper = (CONFIGS / "qfn-execution.sh").read_text()
+        for name, value in self.QUALIFIED.items():
+            # Assigned once, and never defaulted: a name the environment can still
+            # be read for is the fallback these launches do not offer.
+            self.assertEqual(helper.count(f"export {name}={value}\n"), 1, name)
+            self.assertNotIn(f"{name}:-", helper, name)
+        for launcher in (*NEXT_LAUNCHERS, *self.RETIRED_RECIPES):
+            text = launcher.read_text()
+            with self.subTest(launcher=str(launcher)):
+                for name in self.NAMES:
+                    # No launch path repeats the decision, so none can drift from
+                    # it, soften it, or carry it into a deprecated recipe.
+                    self.assertNotIn(name, text)
+
+    def test_every_maintained_launch_route_takes_the_five_values(self):
+        for launcher in NEXT_LAUNCHERS:
+            for tp in ("1", "2"):
+                with self.subTest(launcher=str(launcher), tp=tp):
+                    run, served, argv = self._launch(launcher, tp)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(served, self.QUALIFIED, launcher)
+                    # The TP selections this decision may not move, read off the
+                    # same argv the server was handed.
+                    self.assertEqual(self._flag(argv, "--tp"), tp)
+                    fraction = self._flag(argv, "--mem-fraction-static")
+                    if launcher in FRSPEC_LAUNCHERS:
+                        self.assertEqual(fraction, {"1": "0.97", "2": "0.94"}[tp])
+                        self.assertEqual(
+                            self._flag(argv, "--moe-runner-backend"),
+                            (
+                                "flashinfer_sm12x_nvfp4"
+                                if tp == "2"
+                                else "flashinfer_sm12x_nvfp4_penny"
+                            ),
+                        )
+                    else:
+                        self.assertEqual(fraction, "0.981")
+                        self.assertNotIn("--moe-runner-backend", argv)
+
+    def test_an_ambient_fallback_choice_does_not_survive_the_launch(self):
+        # A saved container environment or a stale -e pair naming the old HTTP
+        # server or the Python tree: the requirement wins on every route, at either
+        # topology, because nothing here is defaulted.
+        for launcher in NEXT_LAUNCHERS:
+            for tp in ("1", "2"):
+                with self.subTest(launcher=str(launcher), tp=tp):
+                    run, served, _ = self._launch(launcher, tp, self.FALLBACK)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(served, self.QUALIFIED)
 
 
 if __name__ == "__main__":

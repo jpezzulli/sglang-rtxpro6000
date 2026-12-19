@@ -55,12 +55,14 @@
 # the other knobs in the startup script, or add '-e NAME=value' to the docker
 # arguments below.
 # The native-MTP width policy is one of those settings: the startup script names
-# it as PENNY_MTP_POLICY, with 'tiered' (the qualified default: block 8 at one
-# running request, block 4 at two or more), 'adaptive' (the v3.0.2 policy: block
-# 4 or 8 at one request under the existing hold, block 4 at two or more) or
-# 'fixed-w4' (block 4 at every concurrency) to choose from, and the choice also
-# sets the launch width. ./configure-penny --container writes your answer into
-# that line.
+# it as PENNY_MTP_POLICY, with 'tiered' (block 8 at one running request, block 4
+# at two or more), 'adaptive' (the v3.0.2 policy: block 4 or 8 at one request
+# under the existing hold, block 4 at two or more) or 'fixed-w4' (block 4 at every
+# concurrency) to choose from, and the choice also sets the launch width. A blank
+# line leaves the choice to the image: fixed-w4 on the single-GPU FR-Spec startup,
+# tiered elsewhere and on an image predating that split. ./configure-penny
+# --container writes your answer into that line, and leaves it alone when you
+# named no policy.
 # The optional shared image preprocessing cache works the same way: the startup
 # script names PENNY_MM_PREPROCESS_CACHE_DIR and PENNY_MM_PREPROCESS_CACHE_SIZE_MB
 # in its settings block, both blank (no shared cache, and no change to the
