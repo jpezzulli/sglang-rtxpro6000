@@ -30,7 +30,7 @@ ENV CUDA_HOME=/usr/local/cuda-13.4 \
 
 FROM base AS build
 ARG SOURCE_REVISION
-ARG SOURCE_REPOSITORY=https://github.com/jpezzulli/sglang-rtxpro6000.git
+ARG SOURCE_REPOSITORY=https://github.com/jpezzulli/pennyroyal.git
 # The base above carries only what the serving image runs on: the compilers,
 # CUDA headers and Ninja that runtime JIT needs, and the NIXL/multimedia
 # runtime libraries. These build-only tools are installed after the stage
@@ -182,7 +182,7 @@ ARG SOURCE_REVISION
 RUN dnf install -y --setopt=install_weak_deps=False --nodocs openssl-devel \
     && dnf clean all
 LABEL org.opencontainers.image.title="Pennyroyal SGLang for RTX PRO 6000" \
-      org.opencontainers.image.source="https://github.com/jpezzulli/sglang-rtxpro6000" \
+      org.opencontainers.image.source="https://github.com/jpezzulli/pennyroyal" \
       org.opencontainers.image.revision="${SOURCE_REVISION}" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build /opt/pennyroyal /opt/pennyroyal
