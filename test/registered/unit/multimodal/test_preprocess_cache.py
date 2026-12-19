@@ -12,6 +12,7 @@ from PIL import Image
 
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 from sglang.srt.multimodal.cache import (
+    CacheLookup,
     CacheMiss,
     MultimodalPreprocessCache,
     build_artifact_key,
@@ -517,6 +518,182 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
         self.assertNotIn("key", cache)
         cache.complete_miss(new, b"new")
         self.assertEqual(cache.get("key"), b"new")
+
+
+class TestSharedStorageAccounting(unittest.TestCase):
+    """Per-image views of one preprocessed batch must be charged only once.
+
+    ``qwen_vl.py`` splits batched ``pixel_values`` into per-image ``.contiguous()``
+    slices. A contiguous slice keeps the batch storage, so six cached artifacts
+    pin one allocation rather than owning six copies of it.
+    """
+
+    SHARED_BYTES = 6 * 16 * 16 * 4
+
+    def _views(self) -> list[torch.Tensor]:
+        batch = torch.zeros(6, 16, 16)
+        views = [batch[index].contiguous() for index in range(6)]
+        # Precondition: the slices really do alias the batch allocation.
+        self.assertEqual(views[0].untyped_storage().nbytes(), self.SHARED_BYTES)
+        return views
+
+    def test_six_views_charge_one_allocation_while_six_tensors_charge_six(self):
+        self.assertEqual(estimate_cache_size_bytes(self._views()), self.SHARED_BYTES)
+        separate = [torch.zeros(16, 16) for _ in range(6)]
+        self.assertEqual(
+            estimate_cache_size_bytes(separate),
+            6 * separate[0].untyped_storage().nbytes(),
+        )
+
+    def test_aliasing_extents_of_one_buffer_are_charged_apart_in_either_order(self):
+        # Distinct storages can wrap one buffer at different lengths, so the extent
+        # is part of an allocation's identity. True views keep sharing one charge:
+        # they always report the whole storage extent.
+        buffer = bytearray(4096)
+        small = torch.frombuffer(buffer, dtype=torch.uint8, count=8)
+        whole = torch.frombuffer(buffer, dtype=torch.uint8, count=len(buffer))
+        self.assertEqual(
+            small.untyped_storage().data_ptr(), whole.untyped_storage().data_ptr()
+        )
+        for first, second in ((small, whole), (whole, small)):
+            with self.subTest(small_pinned_first=first is small):
+                # One nested value listing both aliasing extents.
+                self.assertEqual(
+                    estimate_cache_size_bytes([first, second]), len(buffer) + 8
+                )
+                cache = MultimodalPreprocessCache[str, torch.Tensor](
+                    max_size_bytes=2 * len(buffer)
+                )
+                self.assertTrue(cache.put("a", first))
+                self.assertTrue(cache.put("b", second))
+                self.assertEqual(cache.current_size_bytes, len(buffer) + 8)
+
+                # Evicting the oldest entry cannot credit the buffer its sibling
+                # still pins, so only the departing extent's bytes come back.
+                pad = torch.zeros(1024)
+                self.assertTrue(cache.put("pad", pad))
+                self.assertNotIn("a", cache)
+                self.assertIn("b", cache)
+                self.assertEqual(
+                    cache.current_size_bytes,
+                    second.untyped_storage().nbytes() + pad.nbytes,
+                )
+
+                # Each charge survives until the last entry pinning it is removed.
+                self.assertIsNotNone(cache.pop("b"))
+                self.assertEqual(cache.current_size_bytes, pad.nbytes)
+                self.assertIsNotNone(cache.pop("pad"))
+                self.assertEqual(cache.current_size_bytes, 0)
+
+    def test_artifacts_sharing_views_pin_each_allocation_once(self):
+        class Artifact:
+            def __init__(self, feature, grid):
+                self.feature = feature
+                self.grid = grid
+
+            def cache_size_items(self):
+                return (self.feature, {"image_grid_thw": self.grid})
+
+        grids = torch.zeros(6, 3)
+        cache = MultimodalPreprocessCache[str, Artifact](
+            max_size_bytes=2 * self.SHARED_BYTES
+        )
+        for index, view in enumerate(self._views()):
+            artifact = Artifact(view, grids[index].unsqueeze(0))
+            self.assertTrue(cache.put(f"image-{index}", artifact))
+        # One batch allocation plus one grid allocation, not twelve of each, and
+        # each artifact still pays for the metadata it reports per entry.
+        self.assertEqual(
+            cache.current_size_bytes,
+            self.SHARED_BYTES
+            + grids.untyped_storage().nbytes()
+            + 6 * len("image_grid_thw"),
+        )
+
+    def test_last_removal_is_what_frees_the_shared_allocation(self):
+        cache = MultimodalPreprocessCache[str, torch.Tensor](
+            max_size_bytes=4 * self.SHARED_BYTES
+        )
+        for index, view in enumerate(self._views()):
+            self.assertTrue(cache.put(f"image-{index}", view))
+
+        for index in range(5):
+            self.assertIsNotNone(cache.pop(f"image-{index}"))
+            self.assertEqual(cache.current_size_bytes, self.SHARED_BYTES)
+
+        self.assertIsNotNone(cache.pop("image-5"))
+        self.assertEqual(cache.current_size_bytes, 0)
+        # No claim outlives the entry that made it, so a reused address is charged
+        # as the new allocation it now is.
+        self.assertEqual(cache._alloc_refs, {})
+
+    def test_repeated_key_and_repeated_lookup_do_not_recharge_views(self):
+        cache = MultimodalPreprocessCache[str, torch.Tensor](
+            max_size_bytes=2 * self.SHARED_BYTES
+        )
+        views = self._views()
+        self.assertTrue(cache.put("a", views[0]))
+        self.assertTrue(cache.put("b", views[1]))
+        self.assertTrue(cache.put("a", views[2]))
+        self.assertTrue(cache.put("a", views[3]))
+        self.assertEqual(len(cache), 2)
+        self.assertEqual(cache.current_size_bytes, self.SHARED_BYTES)
+
+        lookups = cache.lookup_or_claim_many(["a", "b", "a"])
+        self.assertTrue(all(isinstance(lookup, CacheLookup) for lookup in lookups))
+        self.assertEqual(cache.current_size_bytes, self.SHARED_BYTES)
+
+    def test_clear_drops_shared_charges_and_reinsert_repays_them(self):
+        cache = MultimodalPreprocessCache[str, torch.Tensor](
+            max_size_bytes=4 * self.SHARED_BYTES
+        )
+        views = self._views()
+        for index in range(3):
+            self.assertTrue(cache.put(f"image-{index}", views[index]))
+        self.assertEqual(cache.current_size_bytes, self.SHARED_BYTES)
+
+        cache.clear()
+        self.assertEqual(cache.current_size_bytes, 0)
+        self.assertTrue(cache.put("a", views[0]))
+        self.assertEqual(cache.current_size_bytes, self.SHARED_BYTES)
+
+    def test_admission_stays_correct_when_the_victim_paid_for_the_new_sib(self):
+        cache = MultimodalPreprocessCache[str, torch.Tensor](
+            max_size_bytes=self.SHARED_BYTES + 1024
+        )
+        views = self._views()
+        self.assertTrue(cache.put("a", views[0]))
+        self.assertTrue(cache.put("c", torch.zeros(16, 16)))
+        self.assertEqual(cache.current_size_bytes, self.SHARED_BYTES + 1024)
+
+        # A sibling of the already-paid-for batch is free to cache.
+        self.assertTrue(cache.put("b", views[1]))
+        self.assertEqual(cache.stats()["evictions"], 0)
+        self.assertEqual(cache.current_size_bytes, self.SHARED_BYTES + 1024)
+
+        # The next separate tensor must evict the payer "a" without pretending the
+        # batch storage was freed, because sibling "b" still pins it.
+        self.assertTrue(cache.put("d", torch.zeros(16, 16)))
+        self.assertEqual(cache.stats()["evictions"], 2)
+        self.assertNotIn("a", cache)
+        self.assertIn("b", cache)
+        self.assertEqual(cache.current_size_bytes, self.SHARED_BYTES + 1024)
+
+        self.assertIsNotNone(cache.pop("b"))
+        self.assertEqual(cache.current_size_bytes, 1024)
+
+    def test_explicit_charges_stay_per_entry_as_the_caller_reports(self):
+        cache = MultimodalPreprocessCache[str, torch.Tensor](
+            max_size_bytes=2 * self.SHARED_BYTES
+        )
+        views = self._views()
+        self.assertTrue(cache.put("a", views[0], self.SHARED_BYTES))
+        self.assertTrue(cache.put("b", views[1], self.SHARED_BYTES))
+        self.assertEqual(cache.current_size_bytes, 2 * self.SHARED_BYTES)
+        self.assertFalse(cache.put("c", views[2], 3 * self.SHARED_BYTES))
+
+        self.assertIsNotNone(cache.pop("a"))
+        self.assertEqual(cache.current_size_bytes, self.SHARED_BYTES)
 
 
 if __name__ == "__main__":
