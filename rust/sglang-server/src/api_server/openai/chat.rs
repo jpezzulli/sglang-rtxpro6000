@@ -28,18 +28,19 @@ use futures::StreamExt;
 use minijinja::Value as JinjaValue;
 use serde_json::{Map, Value};
 use sglang_mm::driver::MAX_ITEMS_PER_REQUEST;
+use std::sync::OnceLock;
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::guard::AbortGuard;
 use super::completions::completion_usage;
-use super::reasoning::{ReasoningStreamSplitter, split_reasoning_unary};
+use super::reasoning::{QWEN3_PROMPT_OPENED, ReasoningStreamSplitter, split_reasoning_unary};
 use super::tools::{
     apply_tool_constraint, chat_delta, chat_finish_reason, dynamo_parser_name, dynamo_tool_choice,
     parse_chat_tool_calls,
 };
 use super::{
-    AppState, ChatFormatter, collect_output, contains_media, error_payload, indexed_decode_stream,
-    openai_error, submit_generation, unix_seconds_u32,
+    AppState, ChatFormatter, add_sglang_usage_reasoning, collect_output, contains_media,
+    error_payload, indexed_decode_stream, openai_error, submit_generation, unix_seconds_u32,
 };
 use crate::message::config::{DefaultSamplingParams, ServerArgs};
 use crate::message::ids::Rid;
@@ -50,6 +51,50 @@ use crate::message::types::OneOrMany;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().route("/v1/chat/completions", post(chat_completions))
+}
+
+/// Take one of the chat body's non-OpenAI boolean flags out of it
+/// (`return_token_ids`, `return_prompt_token_ids`): absent is false, as in Python's
+/// `protocol.py`, and anything Pydantic's lax bool coercion would reject — `null`,
+/// `2`, `"maybe"`, a padded string — is invalid, which the caller 400s, the same
+/// answer this route gives for a non-integer `top_k`. Taken, not just read, so the
+/// typed parse below never sees a field its request type does not have.
+fn take_body_flag(body: &mut Value, name: &str) -> Option<bool> {
+    let value = match body.as_object_mut().and_then(|fields| fields.remove(name)) {
+        None => return Some(false),
+        Some(value) => value,
+    };
+    match &value {
+        // Pydantic rejects `null` for a bool field.
+        Value::Null => None,
+        // `pydantic_bool` trims; Pydantic does not, so `" true"` stays invalid.
+        Value::String(text) if text.trim() != text.as_str() => None,
+        _ => pydantic_bool(&value),
+    }
+}
+
+/// Python `_convert_to_internal_request`: the token-id echo is unary-only, so a
+/// stream that asks for either flag is rejected — with Python's own message —
+/// before anything is submitted.
+fn token_ids_stream_rejection(
+    stream: bool,
+    return_token_ids: bool,
+    return_prompt_token_ids: bool,
+) -> Option<String> {
+    if !stream {
+        return None;
+    }
+    if return_prompt_token_ids {
+        let message = "return_prompt_token_ids is not supported with streaming. Please set \
+                       stream=false when using return_prompt_token_ids=true.";
+        return Some(message.to_string());
+    }
+    if return_token_ids {
+        let message = "return_token_ids is not supported with streaming on /v1/chat/completions. \
+                       Please set stream=false when using return_token_ids=true.";
+        return Some(message.to_string());
+    }
+    None
 }
 
 async fn chat_completions(
@@ -118,6 +163,23 @@ async fn chat_completions(
                 }
             }
         }
+    };
+    // The token-id echo flags come off the RAW body, for the same reason as
+    // `chat_template_kwargs` above: the Dynamo request type has no such field, so
+    // the typed parse below would drop it.
+    let Some(return_token_ids) = take_body_flag(&mut body, "return_token_ids") else {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "return_token_ids must be a boolean",
+            false,
+        );
+    };
+    let Some(return_prompt_token_ids) = take_body_flag(&mut body, "return_prompt_token_ids") else {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "return_prompt_token_ids must be a boolean",
+            false,
+        );
     };
     let request: CreateChatCompletionRequest = match serde_json::from_value(body) {
         Ok(request) => request,
@@ -228,21 +290,23 @@ async fn chat_completions(
     let tools = chat_tools(&request);
     let tools_slice = tools.as_deref().unwrap_or_default();
 
-    let (request, prompt) =
-        match prepare_chat_request_with_kwargs(&state, request, request_template_kwargs, raw_tools)
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(response) => return response,
-        };
+    let (request, prompt, image_slots) = match render_chat_request(
+        &state,
+        request,
+        request_template_kwargs,
+        raw_tools,
+        images.len(),
+    ) {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
+    };
 
     // Python gates the split on `request.separate_reasoning` (default true);
     // the Dynamo request type has no such field, so it is always on when the
     // server was launched with `--reasoning-parser`. The choice is made AFTER
-    // rendering, where the generation suffix is known (see
-    // `reasoning_parser_for_prompt`).
-    let reasoning_parser =
-        reasoning_parser_for_prompt(state.server_args.reasoning_parser.as_deref(), &prompt);
+    // rendering, where the generation suffix is known.
+    let (reasoning_parser, require_reasoning) =
+        reasoning_for_prompt(state.server_args.reasoning_parser.as_deref(), &prompt);
 
     let sampling = match chat_sampling(
         &request,
@@ -261,6 +325,11 @@ async fn chat_completions(
     };
 
     let stream = request.stream.unwrap_or(false);
+    if let Some(message) =
+        token_ids_stream_rejection(stream, return_token_ids, return_prompt_token_ids)
+    {
+        return openai_error(StatusCode::BAD_REQUEST, message, false);
+    }
     let n = request.n.unwrap_or(1) as usize;
     // Every choice carries its own copy of the media, so this is a broadcast and
     // pays the native path's clone budget — `n == 1` is not a broadcast and is
@@ -283,8 +352,17 @@ async fn chat_completions(
         .stream_options
         .is_some_and(|options| options.include_usage)
         || state.server_args.stream_response_default_include_usage;
+    // Python's `should_include_usage`: continuous snapshots are the request's own
+    // choice, never a consequence of `include_usage`.
+    let continuous_usage = request
+        .stream_options
+        .is_some_and(|options| options.continuous_usage_stats);
     let mut guard = AbortGuard::new_empty(state.senders.clone());
     let mut submitted = Vec::with_capacity(n);
+    // Prompt-id cells, one per choice, in `submitted` order: the flags are
+    // request-level, so a request either fills every slot or none does. Unrequested
+    // leaves this empty and untouched — no allocation, no merge, no wire change.
+    let mut prompt_token_ids = Vec::new();
 
     let mut prompt = Some(prompt);
     for index in 0..n {
@@ -297,17 +375,25 @@ async fn chat_completions(
                 .expect("chat prompt exists until the last choice")
                 .clone()
         };
+        // The choice's prompt-id cell, filled by the intake stage with the ids it
+        // actually submits (see `to_scheduler::push_to_ring`). `None` when the
+        // client asked for no echo: no allocation, no write, no wire change.
+        let cell = (return_token_ids || return_prompt_token_ids).then(|| Arc::new(OnceLock::new()));
         let native = GenerateRequest {
             rid: rid.clone(),
             text: Some(choice_prompt),
+            prompt_token_ids: cell.clone(),
             // Rendered templates own their special tokens — the pool must not
             // add another BOS/EOS (Python's `add_special_tokens=False`).
             skip_special_tokens: true,
             // The same `image_data` a native `/generate` call would carry, so the
             // request enters the pipeline through the one door that exists.
-            mm: image_data.as_ref().map(chat_mm),
+            mm: image_data
+                .as_ref()
+                .map(|data| chat_mm(data, image_slots.as_deref())),
             sampling_params: sampling.clone(),
             stream,
+            require_reasoning,
             return_logprob: want_logprobs,
             logprob_start_len: -1,
             top_logprobs_num: request.top_logprobs.unwrap_or(0) as i64,
@@ -319,6 +405,9 @@ async fn chat_completions(
             Err(response) => return response,
         };
         submitted.push((index, rid, rx));
+        if let Some(cell) = cell {
+            prompt_token_ids.push(cell);
+        }
     }
 
     if stream {
@@ -330,6 +419,7 @@ async fn chat_completions(
             created,
             want_logprobs,
             include_usage,
+            continuous_usage,
             parser,
             reasoning_parser,
             tools,
@@ -338,6 +428,7 @@ async fn chat_completions(
             parallel_tool_calls,
             service_tier,
             None,
+            state.server_args.enable_cache_report,
         )
         .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
         Sse::new(event_stream).into_response()
@@ -354,6 +445,9 @@ async fn chat_completions(
             tools,
             parallel_tool_calls,
             service_tier,
+            state.server_args.enable_cache_report,
+            return_token_ids,
+            prompt_token_ids,
         )
         .await
     }
@@ -472,9 +566,10 @@ fn chat_image_payload(images: &[String]) -> Option<rmpv::Value> {
 
 /// One choice's copy of the packed sources — a text request's `mm` stays `None`,
 /// exactly as it was before images.
-fn chat_mm(image_data: &rmpv::Value) -> Box<MmData> {
+fn chat_mm(image_data: &rmpv::Value, image_slots: Option<&[bool]>) -> Box<MmData> {
     Box::new(MmData {
         image_data: Some(image_data.clone()),
+        image_slots: image_slots.map(<[bool]>::to_vec),
         ..Default::default()
     })
 }
@@ -503,12 +598,24 @@ pub(super) async fn prepare_chat_request(
 /// Python-shaped template declarations are rebuilt from it, per
 /// [`chat_template_tool_declarations`]); `None` falls back to the typed
 /// request value.
-pub(super) async fn prepare_chat_request_with_kwargs(
+pub(in crate::api_server) async fn prepare_chat_request_with_kwargs(
+    state: &AppState,
+    request: CreateChatCompletionRequest,
+    request_template_kwargs: Option<Map<String, Value>>,
+    raw_tools: Option<Value>,
+) -> Result<(CreateChatCompletionRequest, String), Response> {
+    let (request, prompt, _) =
+        render_chat_request(state, request, request_template_kwargs, raw_tools, 0)?;
+    Ok((request, prompt))
+}
+
+fn render_chat_request(
     state: &AppState,
     mut request: CreateChatCompletionRequest,
     request_template_kwargs: Option<Map<String, Value>>,
     raw_tools: Option<Value>,
-) -> Result<(CreateChatCompletionRequest, String), Response> {
+    image_count: usize,
+) -> Result<(CreateChatCompletionRequest, String, Option<Vec<bool>>), Response> {
     let Some(formatter) = state.chat_formatter.clone() else {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
@@ -536,28 +643,79 @@ pub(super) async fn prepare_chat_request_with_kwargs(
     // token-id stop cannot be merged into the string list (Python has no such
     // field), so it is kept alone.
     merge_template_stops(&mut request, &formatter);
-    let prompt = formatter
-        .render(&TemplatedChatRequest {
-            request: &request,
-            template_kwargs: template_kwargs.into_iter().collect(),
-            messages: history_messages,
-            tool_declarations: chat_template_tool_declarations(&request, raw_tools.as_ref()),
-        })
-        .map_err(|error| {
-            openai_error(
-                StatusCode::BAD_REQUEST,
-                format!("chat template render failed: {error}"),
-                false,
-            )
-        })?;
-    Ok((request, prompt))
+    let mut input = TemplatedChatRequest {
+        request: &request,
+        template_kwargs: template_kwargs.into_iter().collect(),
+        messages: history_messages,
+        tool_declarations: chat_template_tool_declarations(&request, raw_tools.as_ref()),
+    };
+    let prompt = formatter.render(&input).map_err(|error| {
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            format!("chat template render failed: {error}"),
+            false,
+        )
+    })?;
+    let slots = image_slot_mask(&formatter, &mut input, &prompt, image_count)
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    Ok((request, prompt, slots))
+}
+
+/// The template emits the same spelling that a code sample can quote. Only
+/// in that ambiguous case, render a second time with a tag after each typed
+/// image. The original, unmodified render is the only one ever tokenized.
+fn image_slot_mask(
+    formatter: &ChatFormatter,
+    input: &mut TemplatedChatRequest<'_>,
+    prompt: &str,
+    image_count: usize,
+) -> Result<Option<Vec<bool>>, String> {
+    const PAD: &str = "<|image_pad|>";
+    const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+    const AMBIGUOUS: &str = "cannot associate rendered image placeholders with image parts";
+    if image_count == 0 || prompt.matches(PAD).count() <= image_count {
+        return Ok(None);
+    }
+
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    for message in input.messages.as_array_mut().ok_or(AMBIGUOUS)? {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for i in (0..parts.len()).rev() {
+            let part = &parts[i];
+            if part.get("image_url").is_some() || part.get("image").is_some() {
+                parts.insert(i + 1, serde_json::json!({"type":"text", "text":tag}));
+            }
+        }
+    }
+    let probe = formatter.render(input).map_err(|_| AMBIGUOUS)?;
+    // Never guess from order if the template handles the added text differently.
+    if probe.replace(&tag, "") != prompt {
+        return Err(AMBIGUOUS.into());
+    }
+    let mut slots = Vec::new();
+    let mut rest = probe.as_str();
+    while let Some((before, after)) = rest.split_once(&tag) {
+        let text = before.strip_suffix(IMAGE).ok_or(AMBIGUOUS)?;
+        slots.extend(text.matches(PAD).map(|_| false));
+        slots.push(true);
+        rest = after;
+    }
+    slots.extend(rest.matches(PAD).map(|_| false));
+    if slots.iter().filter(|&&real| real).count() != image_count {
+        return Err(AMBIGUOUS.into());
+    }
+    Ok(Some(slots))
 }
 
 /// The request's function tools as Dynamo definitions — the shape the
 /// tool-choice constraint, the unary parser and the streaming jail all take.
 /// Shared with `/v1/responses`, which reaches the same parser through the
 /// chat request it is translated into.
-pub(super) fn chat_tools(request: &CreateChatCompletionRequest) -> Option<Vec<ToolDefinition>> {
+pub(in crate::api_server) fn chat_tools(
+    request: &CreateChatCompletionRequest,
+) -> Option<Vec<ToolDefinition>> {
     request.tools.as_ref().map(|tools| {
         tools
             .iter()
@@ -1080,7 +1238,7 @@ impl OAIChatLikeRequest for TemplatedChatRequest<'_> {
 /// handler: endpoint defaults → tool-choice validation + constraint → clamp.
 /// The tool-choice checks run regardless of whether a parser is configured
 /// (see `apply_tool_constraint`).
-pub(super) fn chat_sampling(
+pub(in crate::api_server) fn chat_sampling(
     request: &CreateChatCompletionRequest,
     defaults: SamplingDefaults,
     parser: Option<&str>,
@@ -1139,7 +1297,7 @@ fn merge_template_stops(request: &mut CreateChatCompletionRequest, formatter: &C
 /// generation_config (when `--sampling-defaults model`) > OpenAI terminal
 /// default (`_DEFAULT_SAMPLING_PARAMS`: chat uses 1.0/1.0, and `top_k` -1,
 /// which `SamplingParams::post_init` maps to the whole vocabulary).
-pub(super) struct SamplingDefaults {
+pub(in crate::api_server) struct SamplingDefaults {
     /// Model defaults; `None` when the model config doesn't set them or when
     /// `--sampling-defaults openai` (the Python dump is then empty).
     temperature: Option<f64>,
@@ -1156,7 +1314,7 @@ pub(super) struct SamplingDefaults {
 impl SamplingDefaults {
     /// `protocol.py` chat `_DEFAULT_SAMPLING_PARAMS`: temperature 1.0, top_p 1.0,
     /// `top_k` -1 (handled by `SamplingParams::post_init`).
-    pub(super) const CHAT: SamplingDefaults = SamplingDefaults {
+    pub(in crate::api_server) const CHAT: SamplingDefaults = SamplingDefaults {
         temperature: None,
         top_p: None,
         top_k: None,
@@ -1248,7 +1406,7 @@ pub(super) fn chat_sampling_params(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn unary_chat(
+pub(in crate::api_server) async fn unary_chat(
     submitted: Vec<(usize, Rid, mpsc::Receiver<ResponseItem>)>,
     mut guard: AbortGuard,
     response_id: String,
@@ -1260,12 +1418,32 @@ pub(super) async fn unary_chat(
     tools: Option<Vec<ToolDefinition>>,
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
+    // Whether `usage` may expose the prompt-cache hit: chat asks the operator
+    // (`--enable-cache-report`), `/v1/responses` always reports it (see the call
+    // site in `responses.rs` and `enable_prompt_tokens_details` in `http_server.py`).
+    report_prompt_cache: bool,
+    // Python's non-streaming token-id echo. `return_token_ids` additionally asks
+    // for the choice's own output ids; the prompt ids ride in the cells handed to
+    // the intake stage, one per choice, in `submitted` order (the flags are
+    // request-level, so a request either fills every slot or none does). A caller
+    // that asks for no echo (the Anthropic adapter) passes `false` and no cells,
+    // and pays nothing for the feature: `wants_echo` gates every step below.
+    return_token_ids: bool,
+    prompt_token_ids: Vec<Arc<OnceLock<Vec<i32>>>>,
 ) -> Response {
     let mut choices = Vec::with_capacity(submitted.len());
-    let mut prompt_tokens = 0;
+    // `ChatChoice` (Dynamo) has no token-id fields, so the requested arrays ride
+    // on the serialized choices — see the merge after `to_value`.
+    let mut choice_token_ids = Vec::new();
+    let wants_echo = return_token_ids || !prompt_token_ids.is_empty();
     let mut completion_tokens = 0u64;
+    // A prompt's cache hit is reported once, for the lowest-numbered choice of that
+    // prompt — Python folds every `n_choices`-th per-index snapshot. The reasoning
+    // split belongs to each choice, so it sums over all of them.
+    let mut canonical = (usize::MAX, 0u32, 0u32); // (choice, prompt_tokens, cached_tokens)
+    let mut reasoning_tokens = 0u32;
 
-    for (index, rid, rx) in submitted {
+    for (slot, (index, rid, rx)) in submitted.into_iter().enumerate() {
         let output = match collect_output(rx, &mut guard, &rid).await {
             Ok(output) => output,
             Err((status, message)) => {
@@ -1273,10 +1451,11 @@ pub(super) async fn unary_chat(
             }
         };
 
-        if prompt_tokens == 0 {
-            prompt_tokens = output.prompt_tokens;
+        if index < canonical.0 {
+            canonical = (index, output.prompt_tokens, output.cached_tokens);
         }
         completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
+        reasoning_tokens = reasoning_tokens.saturating_add(output.reasoning_tokens);
         let logprobs = want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
         let finish_reason = chat_finish_reason(&output);
         // Split reasoning markers out of the content first (Python splits
@@ -1307,6 +1486,43 @@ pub(super) async fn unary_chat(
             // Python: `reasoning_text if reasoning_text else None`.
             reasoning_content: (!reasoning_text.is_empty()).then_some(reasoning_text),
         };
+        if wants_echo {
+            // Nothing here re-tokenizes: the prompt ids were reported by the intake
+            // stage, the output ids are the detok frame already in hand.
+            let mut token_ids = Map::new();
+            if let Some(prompt_ids) = prompt_token_ids.get(slot).and_then(|cell| cell.get()) {
+                token_ids.insert(
+                    "prompt_token_ids".into(),
+                    serde_json::to_value(prompt_ids).expect("OpenAI response must serialize"),
+                );
+            }
+            if return_token_ids {
+                // Python's echo is the scheduler's `output_ids_through_stop`, which
+                // INCLUDES the terminal stop token, while this build's detok drops
+                // that token from `token_ids` yet still counts it in
+                // `completion_tokens`. Restore exactly that one id — into this array
+                // only: not the text, not the reasoning split.
+                let mut ids = output.token_ids.clone();
+                let matched = output
+                    .finish_reason
+                    .as_ref()
+                    .and_then(|reason| reason.matched());
+                // The one-off count is the proof the stop was trimmed: no last-id
+                // equality check (an id can repeat), and no extra for a string stop, a
+                // length finish, a metadata-only terminal or ids never trimmed at all.
+                if ids.len() as u64 + 1 == output.completion_tokens
+                    && let Some(&crate::message::finish_reason::Matched::Token(id)) = matched
+                    && id > 0
+                {
+                    ids.push(id as i32);
+                }
+                token_ids.insert(
+                    "response_token_ids".into(),
+                    serde_json::to_value(ids).expect("OpenAI response must serialize"),
+                );
+            }
+            choice_token_ids.push(token_ids);
+        }
         choices.push(ChatChoice {
             index: u32::try_from(index).unwrap_or(u32::MAX),
             message,
@@ -1315,7 +1531,8 @@ pub(super) async fn unary_chat(
         });
     }
 
-    Json(CreateChatCompletionResponse {
+    let (_, prompt_tokens, cached_tokens) = canonical;
+    let mut response = serde_json::to_value(CreateChatCompletionResponse {
         id: response_id,
         choices,
         created,
@@ -1326,13 +1543,30 @@ pub(super) async fn unary_chat(
         usage: Some(completion_usage(
             prompt_tokens,
             u32::try_from(completion_tokens).unwrap_or(u32::MAX),
+            cached_tokens,
+            reasoning_tokens,
+            report_prompt_cache,
         )),
     })
-    .into_response()
+    .expect("OpenAI response must serialize");
+    // The echo is not part of `ChatChoice`, so it is merged in here — position by
+    // position with the choices as they were pushed (i.e. `submitted` order). The
+    // ordinary request never gets this far.
+    if wants_echo
+        && let Some(serialized) = response.get_mut("choices").and_then(Value::as_array_mut)
+    {
+        for (choice, token_ids) in serialized.iter_mut().zip(choice_token_ids) {
+            if let Some(choice) = choice.as_object_mut() {
+                choice.extend(token_ids);
+            }
+        }
+    }
+    add_sglang_usage_reasoning(&mut response);
+    Json(response).into_response()
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn chat_event_stream(
+pub(in crate::api_server) fn chat_event_stream(
     submitted: Vec<(usize, Rid, mpsc::Receiver<ResponseItem>)>,
     mut guard: AbortGuard,
     response_id: String,
@@ -1340,6 +1574,10 @@ pub(super) fn chat_event_stream(
     created: u32,
     want_logprobs: bool,
     include_usage: bool,
+    // `stream_options.continuous_usage_stats`: a cumulative snapshot on every
+    // content frame, which Python sends whether or not the terminal usage frame was
+    // asked for (`_generate_stream_content`).
+    continuous_usage: bool,
     parser: Option<String>,
     reasoning_parser: Option<String>,
     tools: Option<Vec<ToolDefinition>>,
@@ -1352,14 +1590,34 @@ pub(super) fn chat_event_stream(
     // status vocabulary of its own (`/v1/responses`). Chat passes `None` and its
     // output is unchanged.
     mut termination: Option<oneshot::Sender<String>>,
+    // Whether `usage` may expose the prompt-cache hit; see `unary_chat`.
+    report_prompt_cache: bool,
 ) -> impl futures::Stream<Item = String> {
     let count = submitted.len();
     let raw = async_stream::stream! {
         let count = submitted.len();
         let mut rids = Vec::with_capacity(count);
         let mut streams = Vec::with_capacity(count);
-        let mut prompt_tokens = 0u32;
         let mut completion_tokens = 0u64;
+        // One LATEST snapshot per choice, exactly as Python's per-index usage dicts
+        // (`prompt_tokens[index]`, `cached_tokens[index]`, …) are folded when the
+        // stream ends: the last frame of a choice wins however the choices
+        // interleaved, and a count a request repeats across frames is never summed.
+        // `completion_*` is the exception — those really are per-step deltas.
+        let mut latest_by_choice = vec![(0u32, 0u32); count]; // (prompt, cached)
+        let mut completion_by_choice = vec![0u64; count];
+        let mut reasoning_by_choice = vec![0u32; count];
+        // Whether the producer ever received an OUTPUT (a Frame or a Done) — one that
+        // carries counters, whatever their values. A stream ended by a transport error
+        // or a closed channel before any output has no measurement at all, and an
+        // all-zero aggregate invented from initialized state would read as a bill of
+        // zero rather than as nothing said.
+        let mut observed_output = false;
+        // The choice that speaks for the prompt in the final usage: the lowest index
+        // submitted, i.e. choice 0 of this turn's single prompt (Python sums every
+        // `n_choices`-th choice). Decided up front, so a choice that merely streamed
+        // first cannot set the prompt's numbers.
+        let canonical = submitted.iter().map(|(index, ..)| *index).min().unwrap_or(0);
         // One stateful reasoning splitter per choice (Python keeps a
         // `reasoning_parser_dict` per index).
         let mut reasoning_splitters: Vec<ReasoningStreamSplitter> =
@@ -1401,6 +1659,10 @@ pub(super) fn chat_event_stream(
         let mut events = futures::stream::select_all(streams);
         while let Some((index, item)) = events.next().await {
             let Some(item) = item else {
+                // A channel that closed without a terminal output is terminal for the
+                // whole turn, like the status abort below: the error stands, nothing
+                // later is billed or emitted, and a sibling that has yet to speak is
+                // left to the guard rather than waited on.
                 yield Annotated {
                     data: None,
                     id: None,
@@ -1408,7 +1670,7 @@ pub(super) fn chat_event_stream(
                     comment: None,
                     error: Some(error_payload(StatusCode::INTERNAL_SERVER_ERROR, "response truncated before completion").to_string()),
                 };
-                continue;
+                break;
             };
             let output = match item {
                 ResponseItem::Frame(output) => output,
@@ -1427,6 +1689,9 @@ pub(super) fn chat_event_stream(
                     output
                 }
                 ResponseItem::Error(error) => {
+                    // Terminal for the turn, not for this choice alone: the first error
+                    // is unchanged and no sibling output follows it, whether the sibling
+                    // already queued one or is still generating (the guard aborts it).
                     guard.disarm(&rids[index]);
                     yield Annotated {
                         data: None,
@@ -1435,15 +1700,34 @@ pub(super) fn chat_event_stream(
                         comment: None,
                         error: Some(error_payload(StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), error.to_string()).to_string()),
                     };
-                    continue;
+                    break;
                 }
                 ResponseItem::Control(_) | ResponseItem::Data(_) => continue,
             };
+            // The counters fold BEFORE the abort is examined: an aborted step still
+            // billed what it produced, and Python updates its per-index usage dicts at
+            // the head of the loop, before the abort branch (`serving_chat.py`
+            // `_handle_streaming_response`, `serving_completions.py` likewise). The
+            // error frame below is unchanged — only the usage numbers see this chunk.
+            observed_output = true;
+            latest_by_choice[index] = (output.prompt_tokens, output.cached_tokens);
+            reasoning_by_choice[index] = output.reasoning_tokens;
+            completion_by_choice[index] = completion_by_choice[index]
+                .saturating_add(output.completion_tokens);
+            completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
+            // A scheduler abort that carries a status code is a system error, and it
+            // ENDS the turn: Python yields the error and breaks out of its loop
+            // (`serving_chat.py`), so no sibling output and no sibling billing follows
+            // and a sibling that never finishes is not waited on. Disarm this rid (it
+            // is terminal) and let the guard drop abort whatever is still generating.
+            // The requested terminal usage frame and `[DONE]` still follow below.
+            // A graceful abort (no status) is a normal finish and falls through.
             if let Some((code, message)) = output
                 .finish_reason
                 .as_ref()
                 .and_then(|reason| reason.abort_status())
             {
+                guard.disarm(&rids[index]);
                 yield Annotated {
                     data: None,
                     id: None,
@@ -1451,13 +1735,9 @@ pub(super) fn chat_event_stream(
                     comment: None,
                     error: Some(error_payload(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), message).to_string()),
                 };
-                continue;
+                break;
             }
 
-            if prompt_tokens == 0 {
-                prompt_tokens = output.prompt_tokens;
-            }
-            completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
             let finish_reason = chat_finish_reason(&output);
             // Split the step's text into (reasoning, normal) deltas when
             // `--reasoning-parser` is set. Mirrors Python's per-step emission:
@@ -1484,6 +1764,26 @@ pub(super) fn chat_event_stream(
                         finish_reason: None,
                         logprobs: remaining_logprobs,
                     });
+                } else {
+                    // Nothing took the logprobs this step — the parser still holds the
+                    // text (or the step had no text at all). The positions are real,
+                    // so they ride their own frame rather than being dropped; a step
+                    // with NO new positions keeps producing nothing at all, which is
+                    // what Python's end-of-step flush amounts to (`serving_chat.py`).
+                    let unattached = remaining_logprobs
+                        .filter(|logprobs| {
+                            logprobs
+                                .content
+                                .as_ref()
+                                .is_some_and(|tokens| !tokens.is_empty())
+                        })
+                        .map(|logprobs| ChatChoiceStream {
+                            index: u32::try_from(index).unwrap_or(u32::MAX),
+                            delta: chat_delta(None, None, None, None),
+                            finish_reason: None,
+                            logprobs: Some(logprobs),
+                        });
+                    emitted.extend(unattached);
                 }
             } else {
                 emitted.push(ChatChoiceStream {
@@ -1533,7 +1833,34 @@ pub(super) fn chat_event_stream(
                     logprobs: None,
                 }),
             }
+            // A `continuous_usage_stats` snapshot rides the frames carrying this
+            // step's payload — Python attaches it to the reasoning chunk, the content
+            // chunk, tool-argument fragments and any logprob flush, but NOT to a bare
+            // finish-reason frame (`_generate_stream_content` sends a chunk with no
+            // delta and no usage when the text had already been streamed).
+            let snapshot = continuous_usage.then(|| {
+                let (choice_prompt, choice_cached) = latest_by_choice[index];
+                completion_usage(
+                    choice_prompt,
+                    u32::try_from(completion_by_choice[index]).unwrap_or(u32::MAX),
+                    choice_cached,
+                    reasoning_by_choice[index],
+                    report_prompt_cache,
+                )
+            });
             for choice in emitted {
+                // A frame with nothing in it — no text, no trace, no call fragment,
+                // and a logprobs object with no new positions — is not content, and
+                // Python sends no snapshot on it.
+                let carries_payload = choice.delta.content.is_some()
+                    || choice.delta.reasoning_content.is_some()
+                    || choice.delta.tool_calls.is_some()
+                    || choice.logprobs.as_ref().is_some_and(|logprobs| {
+                        logprobs
+                            .content
+                            .as_ref()
+                            .is_some_and(|tokens| !tokens.is_empty())
+                    });
                 yield Annotated {
                     data: Some(CreateChatCompletionStreamResponse {
                         id: response_id.clone(),
@@ -1543,7 +1870,7 @@ pub(super) fn chat_event_stream(
                         service_tier: service_tier.clone(),
                         system_fingerprint: None,
                         object: "chat.completion.chunk".into(),
-                        usage: None,
+                        usage: snapshot.clone().filter(|_| carries_payload),
                     }),
                     id: None,
                     event: None,
@@ -1553,7 +1880,10 @@ pub(super) fn chat_event_stream(
             }
         }
 
-        if include_usage {
+        // Only report usage for a turn that produced output: an early error or a cut
+        // channel has no counters to state, and zeros here would be a claim, not a gap.
+        if include_usage && observed_output {
+            let (prompt_tokens, cached_tokens) = latest_by_choice[canonical];
             yield Annotated {
                 data: Some(CreateChatCompletionStreamResponse {
                     id: response_id,
@@ -1566,6 +1896,13 @@ pub(super) fn chat_event_stream(
                     usage: Some(completion_usage(
                         prompt_tokens,
                         u32::try_from(completion_tokens).unwrap_or(u32::MAX),
+                        cached_tokens,
+                        // Summed over the choices (each reported its own trace),
+                        // never over the frames each choice streamed.
+                        reasoning_by_choice
+                            .into_iter()
+                            .fold(0u32, u32::saturating_add),
+                        report_prompt_cache,
                     )),
                 }),
                 id: None,
@@ -1592,8 +1929,23 @@ pub(super) fn chat_event_stream(
 
     async_stream::stream! {
         let mut tool_calls_seen = vec![false; count];
+        // After the terminal error the turn's CLIENT CONTENT is over. The parser
+        // wrapper can still hand out a synthesised choice, or flush a buffered opener
+        // fragment at end of stream, and none of that may reach a client that was just
+        // told the request failed. Termination is owned by the real stream boundary, not
+        // by counting trailing frames: the producer has already left its event loop, so
+        // draining what it queued waits on nothing — and only the choice-less frame
+        // carrying the requested usage passes, once, after the single original error.
+        let mut failed = false;
         futures::pin_mut!(parsed);
         while let Some(mut item) = parsed.next().await {
+            let carries_usage = item
+                .data
+                .as_ref()
+                .is_some_and(|response| response.usage.is_some() && response.choices.is_empty());
+            if failed && !carries_usage {
+                continue;
+            }
             if let Some(response) = item.data.as_mut() {
                 if !parallel_tool_calls {
                     for choice in &mut response.choices {
@@ -1617,6 +1969,7 @@ pub(super) fn chat_event_stream(
                 }
                 yield serialize_chat_stream_response(response.clone());
             } else if let Some(error) = item.error {
+                failed = true;
                 yield error;
             }
         }
@@ -1624,6 +1977,8 @@ pub(super) fn chat_event_stream(
     }
 }
 
+/// The chat wire's own shaping of a streamed frame; the usage compatibility field is
+/// added by `add_sglang_usage_reasoning`.
 fn serialize_chat_stream_response(response: CreateChatCompletionStreamResponse) -> String {
     let mut response = serde_json::to_value(response).expect("OpenAI response must serialize");
     if let Some(delta) = response
@@ -1634,6 +1989,7 @@ fn serialize_chat_stream_response(response: CreateChatCompletionStreamResponse) 
             .entry("reasoning_content")
             .or_insert(serde_json::Value::Null);
     }
+    add_sglang_usage_reasoning(&mut response);
     response.to_string()
 }
 
@@ -1689,42 +2045,46 @@ pub(super) fn chat_logprobs(extras: Option<&ChunkExtras>) -> ChatChoiceLogprobs 
     }
 }
 
-/// The configured `--reasoning-parser` for one rendered prompt. Only
-/// `qwen3` can be rewritten: a generation suffix left open — the template
-/// already emitted the thinking opener — makes the plain qwen3 detector
-/// misclassify the leading reasoning, so the internal
-/// `QWEN3_PROMPT_OPENED` selector is chosen for that prompt (the forced
-/// `qwen3-thinking` R1 fallback would swallow a tool envelope that arrives
-/// without a reasoning close). Closed, off, and plain prompts keep `qwen3`;
-/// every other parser name, and no parser, pass through untouched.
-pub(super) fn reasoning_parser_for_prompt(name: Option<&str>, prompt: &str) -> Option<String> {
+/// The output parser and scheduler reasoning requirement for a rendered prompt.
+/// An open `qwen3` suffix means generation starts inside reasoning. The
+/// scheduler uses that disposition for token accounting and to defer any
+/// structured-output grammar until the reasoning close.
+pub(in crate::api_server) fn reasoning_for_prompt(
+    name: Option<&str>,
+    prompt: &str,
+) -> (Option<String>, bool) {
     match name {
         Some("qwen3") if prompt.trim_end().ends_with("\x3cthink\x3e") => {
             // Internal selector (see `reasoning::QWEN3_PROMPT_OPENED`): the
             // forced R1 fallback would swallow a genuine tool envelope that
             // arrives without a reasoning close.
-            Some("qwen3-prompt-opened".to_owned())
+            (Some(QWEN3_PROMPT_OPENED.to_owned()), true)
         }
-        _ => name.map(str::to_owned),
+        _ => (name.map(str::to_owned), false),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+
     use super::super::AppState;
     use super::super::template::ChatFormatter;
     use super::super::test_utils::{
-        body_json, chat_submitted, chunk, post_json, senders, server_args,
+        body_json, chat_submitted, chunk, chunk_counted, mock_scheduler, post_json, senders,
+        server_args, take_generate,
     };
     use super::{
         SamplingDefaults, apply_reasoning_overrides, chat_event_stream, chat_image_data,
         chat_image_payload, chat_logprobs, chat_sampling_params, chat_template_tool_declarations,
         merge_template_stops, normalized_chat_messages, resolve_chat_template_kwargs, routes,
-        unary_chat,
+        take_body_flag, token_ids_stream_rejection, unary_chat,
     };
     use crate::message::config::{ModelConfig, ServerArgs};
     use crate::message::request::RequestKind;
     use crate::message::request::{HeapBytes, MAX_BROADCAST_CLONE_BYTES, check_broadcast_budget};
+    use crate::message::response::{ChunkEvent, ResponseItem};
+    use crate::utils::error::Error;
 
     /// Exactly what the route does with the packed payload before submitting.
     fn chat_over_budget(per_choice: usize, choices: usize) -> Option<String> {
@@ -1736,7 +2096,7 @@ mod tests {
     use crate::api_server::guard::AbortGuard;
     use crate::message::config::DefaultSamplingParams;
     use crate::message::response::ChunkExtras;
-    use crate::tokenizer_manager::wiring::{Senders, TmEvent};
+    use crate::tokenizer_manager::wiring::{AbortSource, Senders, TmEvent};
     use axum::http::StatusCode;
     use dynamo_protocols::types::{CreateChatCompletionRequest, Stop};
     use futures::StreamExt;
@@ -2052,20 +2412,118 @@ mod tests {
     /// How long a route test waits for the submission before calling a hang.
     const RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-    /// The route lowering of a real typed Chat request: the rendered prompt
-    /// keeps the template's image placeholders — interleaved with the text
-    /// parts, in order, one per image — and the scheduler payload carries the
-    /// same sources in `image_data`, exactly as a native `/generate` body would
-    /// (not a text-only stand-in), with the earlier tool turn intact.
-    #[tokio::test]
-    async fn chat_route_submits_images_through_the_native_mm_path() {
-        let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
-        let jpeg = concat!(
-            "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQN",
-            "DAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEB",
-            "AREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAv/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
+    async fn assert_reasoning_header(
+        path: &'static str,
+        body: Value,
+        parser: Option<&str>,
+        generation_suffix: &str,
+        require_reasoning: bool,
+    ) {
+        let (senders, mock) = mock_scheduler();
+        let state = Arc::new(AppState {
+            senders,
+            response_buf: 8,
+            server_args: Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                chat_template: Some(FROGGERIC.into()),
+                reasoning_parser: parser.map(str::to_owned),
+                default_chat_template_kwargs: Some(
+                    crate::message::config::DefaultChatTemplateKwargs(penny_defaults()),
+                ),
+                ..Default::default()
+            }),
+            chat_formatter: Some(vision_formatter()),
+            tokenizer: None,
+            response_activity: Default::default(),
+        });
+        let task = tokio::spawn(async move {
+            post_json(super::super::routes().with_state(state), path, body).await
+        });
+        let (_, _, request) = tokio::time::timeout(RECV_TIMEOUT, take_generate(&mock))
+            .await
+            .expect("the route must submit a generation request");
+        task.abort();
+
+        let prompt = request.text.as_deref().expect("a rendered prompt");
+        assert!(prompt.ends_with(generation_suffix), "{prompt}");
+        assert_eq!(
+            request.sampling_params.json_schema.as_deref(),
+            Some(r#"{"type":"object"}"#),
         );
-        let png = PNG_1X1;
+        let bytes = request.encode_header().unwrap();
+        let header = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+        let fields = header.as_array().unwrap();
+        assert_eq!(fields[3].as_str(), Some(prompt));
+        assert_eq!(fields.len(), 34);
+        assert!(
+            fields[32].is_nil(),
+            "routing_key must precede require_reasoning"
+        );
+        assert_eq!(fields[33].as_bool(), Some(require_reasoning));
+    }
+
+    #[tokio::test]
+    async fn chat_reasoning_ingress_uses_the_rendered_generation_suffix() {
+        let opened = "<|im_start|>assistant\n<think>\n";
+        let closed = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        for (content, effort, parser, suffix, required) in [
+            ("hello", Value::Null, Some("qwen3"), opened, true),
+            (
+                "literal <think>",
+                "none".into(),
+                Some("qwen3"),
+                closed,
+                false,
+            ),
+            ("<|think_off|>", "high".into(), Some("qwen3"), closed, false),
+            ("<|think_on|>", "none".into(), Some("qwen3"), opened, true),
+            ("hello", Value::Null, Some("qwen3-thinking"), opened, false),
+            ("hello", Value::Null, None, opened, false),
+        ] {
+            assert_reasoning_header(
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "model",
+                    "messages": [{"role": "user", "content": content}],
+                    "reasoning_effort": effort,
+                    "response_format": {"type": "json_object"},
+                }),
+                parser,
+                suffix,
+                required,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_reasoning_ingress_uses_the_rendered_generation_suffix() {
+        let opened = "<|im_start|>assistant\n<think>\n";
+        let closed = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        for (content, effort, suffix, required) in [
+            ("hello", "high", opened, true),
+            ("literal <think>", "none", closed, false),
+            ("<|think_off|>", "high", closed, false),
+            ("<|think_on|>", "none", opened, true),
+        ] {
+            assert_reasoning_header(
+                "/v1/responses",
+                serde_json::json!({
+                    "model": "model",
+                    "input": content,
+                    "reasoning": {"effort": effort},
+                    "text": {"format": {"type": "json_object"}},
+                }),
+                Some("qwen3"),
+                suffix,
+                required,
+            )
+            .await;
+        }
+    }
+
+    async fn submit_image_chat(body: Value) -> Box<super::GenerateRequest> {
+        let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
         let state = Arc::new(AppState {
             senders: Senders {
                 tok_manager_tx: tm_tx,
@@ -2076,19 +2534,8 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            tokenizer: None,
             response_activity: Default::default(),
-        });
-        let body = serde_json::json!({
-            "model": "model",
-            "messages": [
-                {"role": "tool", "tool_call_id": "c1", "content": "weather-tool said sunny"},
-                {"role": "user", "content": [
-                    {"type": "text", "text": "first: "},
-                    {"type": "image_url", "image_url": {"url": jpeg}},
-                    {"type": "text", "text": " then: "},
-                    {"type": "image_url", "image_url": {"url": png, "detail": "high"}}
-                ]}
-            ]
         });
         let task = tokio::spawn(post_json(
             routes().with_state(state),
@@ -2109,7 +2556,35 @@ mod tests {
         // Nothing answers the choice, so stop the handler now that the payload
         // is in hand.
         task.abort();
+        generated
+    }
 
+    /// The route lowering of a real typed Chat request: the rendered prompt
+    /// keeps the template's image placeholders — interleaved with the text
+    /// parts, in order, one per image — and the scheduler payload carries the
+    /// same sources in `image_data`, exactly as a native `/generate` body would
+    /// (not a text-only stand-in), with the earlier tool turn intact.
+    #[tokio::test]
+    async fn chat_route_submits_images_through_the_native_mm_path() {
+        let jpeg = concat!(
+            "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQN",
+            "DAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEB",
+            "AREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAv/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
+        );
+        let png = PNG_1X1;
+        let body = serde_json::json!({
+            "model": "model",
+            "messages": [
+                {"role": "tool", "tool_call_id": "c1", "content": "weather-tool said sunny"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "first: "},
+                    {"type": "image_url", "image_url": {"url": jpeg}},
+                    {"type": "text", "text": " then: "},
+                    {"type": "image_url", "image_url": {"url": png, "detail": "high"}}
+                ]}
+            ]
+        });
+        let generated = submit_image_chat(body).await;
         let prompt = generated.text.expect("a rendered prompt");
         assert!(prompt.contains("weather-tool said sunny"), "{prompt}");
         let markers: Vec<usize> = prompt
@@ -2125,6 +2600,7 @@ mod tests {
         );
 
         let mm = generated.mm.expect("images ride the mm path");
+        assert!(mm.image_slots.is_none());
         assert!(mm.video_data.is_none() && mm.audio_data.is_none());
         let image_data = mm.image_data.expect("image_data");
         let urls: Vec<&str> = image_data
@@ -2135,6 +2611,41 @@ mod tests {
             .collect();
         assert_eq!(urls, vec![jpeg, png], "ordered, unmodified data URLs");
         assert!(generated.skip_special_tokens, "the template owns specials");
+    }
+
+    #[tokio::test]
+    async fn chat_image_slots_preserve_quoted_markers() {
+        let marker = vision_placeholder();
+        let image = serde_json::json!({"type": "image_url", "image_url": {"url": PNG_1X1}});
+        let code = format!("literal = \"{marker}\"");
+        let mut req = submit_image_chat(serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": code}, image,
+                {"type": "text", "text": marker}, image,
+                {"type": "text", "text": "trailing <|image_pad|>"}
+            ]}]
+        }))
+        .await;
+        let work = req.take_mm_work();
+        let prompt = work.text.unwrap();
+        assert!(prompt.contains(&code));
+        assert!(prompt.contains("trailing <|image_pad|>"));
+        assert_eq!(prompt.matches(&marker).count(), 4);
+        assert_eq!(work.image_slots.unwrap(), [false, true, false, true, false]);
+
+        let mut history = submit_image_chat(serde_json::json!({
+            "model": "model",
+            "messages": [
+                {"role": "user", "content": code},
+                {"role": "assistant", "content": "Understood."},
+                {"role": "user", "content": [image, {"type": "text", "text": "Read it."}]}
+            ]
+        }))
+        .await;
+        let work = history.take_mm_work();
+        assert!(work.text.unwrap().contains(&code));
+        assert_eq!(work.image_slots.unwrap(), [false, true]);
     }
 
     /// A text model gets a 400, not a silent downgrade: the scheduler ignores
@@ -2153,6 +2664,7 @@ mod tests {
             response_buf: 8,
             server_args: server_args(),
             chat_formatter: Some(vision_formatter()),
+            tokenizer: None,
             response_activity: Default::default(),
         });
         let response = post_json(
@@ -2189,6 +2701,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            tokenizer: None,
             response_activity: Default::default(),
         });
         let task = tokio::spawn(post_json(
@@ -2251,6 +2764,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            tokenizer: None,
             response_activity: Default::default(),
         });
         let images: Vec<serde_json::Value> = (0..=MAX_ITEMS_PER_REQUEST)
@@ -2308,12 +2822,103 @@ mod tests {
         assert_eq!(token.top_logprobs[1].token, "y");
     }
 
+    /// A non-streaming choice with `return_token_ids=true` carries BOTH arrays, as
+    /// Python's `ChatCompletionResponseChoice` does: the prompt ids the intake
+    /// stage reported and the detok output ids already in hand (stop-trimmed, so
+    /// the prompt is never tokenized a second time).
     #[tokio::test]
-    async fn unary_chat_fans_in_choices_and_usage() {
+    async fn unary_chat_returns_prompt_and_response_token_ids() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
+        let cell = Arc::new(OnceLock::new());
+        cell.set(vec![10, 11, 12]).unwrap();
+
+        let response = unary_chat(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            None,
+            None,
+            None,
+            true,
+            None,
+            false,
+            true,
+            vec![cell],
+        )
+        .await;
+        let value = body_json(response).await;
+        assert_eq!(
+            value["choices"][0]["prompt_token_ids"],
+            serde_json::json!([10, 11, 12])
+        );
+        assert_eq!(
+            value["choices"][0]["response_token_ids"],
+            serde_json::json!([1])
+        );
+    }
+
+    /// `return_prompt_token_ids=true` alone is the prompt array ONLY: no
+    /// `response_token_ids`, and no `token_ids` alias (which the original protocol
+    /// explicitly forbids).
+    #[tokio::test]
+    async fn unary_chat_returns_prompt_token_ids_alone() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
+        let cell = Arc::new(OnceLock::new());
+        cell.set(vec![10, 11]).unwrap();
+
+        let response = unary_chat(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            None,
+            None,
+            None,
+            true,
+            None,
+            false,
+            false,
+            vec![cell],
+        )
+        .await;
+        let value = body_json(response).await;
+        assert_eq!(
+            value["choices"][0]["prompt_token_ids"],
+            serde_json::json!([10, 11])
+        );
+        assert!(value["choices"][0].get("response_token_ids").is_none());
+        assert!(value["choices"][0].get("token_ids").is_none());
+    }
+
+    /// Each choice gets ITS OWN cell (the arrays are per-choice, in choice order),
+    /// and a choice that asked for nothing keeps the shape it had before: no empty
+    /// arrays, no `null`s — including when the caller passes no cells at all, the
+    /// way the Anthropic adapter does.
+    #[tokio::test]
+    async fn unary_chat_echoes_ids_choice_by_choice() {
         let (choice0, tx0) = chat_submitted(0, "r0");
         let (choice1, tx1) = chat_submitted(1, "r1");
-        tx0.send(chunk("r0", "Paris", true)).await.unwrap();
-        tx1.send(chunk("r1", "Paris", true)).await.unwrap();
+        tx0.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
+        tx1.send(chunk_counted("r1", "Rome", true, 3, 1))
+            .await
+            .unwrap();
+        let first = Arc::new(OnceLock::new());
+        first.set(vec![1, 2]).unwrap();
+        let second = Arc::new(OnceLock::new());
+        second.set(vec![3, 4, 5]).unwrap();
 
         let response = unary_chat(
             vec![choice0, choice1],
@@ -2327,6 +2932,208 @@ mod tests {
             None,
             true,
             None,
+            false,
+            true,
+            vec![first, second],
+        )
+        .await;
+        let value = body_json(response).await;
+        assert_eq!(
+            value["choices"][0]["prompt_token_ids"],
+            serde_json::json!([1, 2])
+        );
+        assert_eq!(
+            value["choices"][1]["prompt_token_ids"],
+            serde_json::json!([3, 4, 5])
+        );
+        assert_eq!(
+            value["choices"][1]["response_token_ids"],
+            serde_json::json!([1])
+        );
+
+        let (choice, tx) = chat_submitted(0, "r2");
+        tx.send(chunk_counted("r2", "Paris", true, 3, 2))
+            .await
+            .unwrap();
+        let response = unary_chat(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            None,
+            None,
+            None,
+            true,
+            None,
+            false,
+            false,
+            Vec::new(),
+        )
+        .await;
+        let value = body_json(response).await;
+        assert!(value["choices"][0].get("prompt_token_ids").is_none());
+        assert!(value["choices"][0].get("response_token_ids").is_none());
+    }
+
+    /// Either flag on a stream is a 400 before submission, with Python's own
+    /// message; neither flag (or no stream) is not an error.
+    #[test]
+    fn token_id_flags_reject_streaming_either_way() {
+        assert_eq!(
+            token_ids_stream_rejection(true, false, true).unwrap(),
+            "return_prompt_token_ids is not supported with streaming. Please set stream=false \
+             when using return_prompt_token_ids=true."
+        );
+        assert_eq!(
+            token_ids_stream_rejection(true, true, false).unwrap(),
+            "return_token_ids is not supported with streaming on /v1/chat/completions. Please \
+             set stream=false when using return_token_ids=true."
+        );
+        assert!(token_ids_stream_rejection(true, false, false).is_none());
+        assert!(token_ids_stream_rejection(false, true, true).is_none());
+    }
+
+    /// The flags are this route's own body fields, so they get this route's own
+    /// Pydantic-lax-bool reader: absent is false, and what the tagged Python
+    /// rejects (`null`, an out-of-set word, a padded string, any other type) is
+    /// invalid. Taken, not peeked: the typed parse never sees them.
+    #[test]
+    fn take_body_flag_follows_pydantic_lax_bools() {
+        let mut body = serde_json::json!({
+            "flag": true, "word": "yes", "caps": "OFF", "int": 1, "float": 0.0,
+            "padded": " true", "maybe": "maybe", "nothing": null, "number": 2,
+        });
+        assert_eq!(take_body_flag(&mut body, "flag"), Some(true));
+        assert_eq!(take_body_flag(&mut body, "word"), Some(true));
+        assert_eq!(take_body_flag(&mut body, "caps"), Some(false));
+        assert_eq!(take_body_flag(&mut body, "int"), Some(true));
+        assert_eq!(take_body_flag(&mut body, "float"), Some(false));
+        assert_eq!(take_body_flag(&mut body, "missing"), Some(false));
+        assert_eq!(take_body_flag(&mut body, "padded"), None);
+        assert_eq!(take_body_flag(&mut body, "maybe"), None);
+        assert_eq!(take_body_flag(&mut body, "nothing"), None);
+        assert_eq!(take_body_flag(&mut body, "number"), None);
+        // Removed, not read: a second look sees the field absent.
+        assert_eq!(take_body_flag(&mut body, "flag"), Some(false));
+    }
+
+    /// Python's echo is `output_ids_through_stop` — INCLUSIVE of the terminal stop
+    /// token — while this build's detok drops that token from `token_ids` and still
+    /// counts it. So exactly one id comes back, and only when the ACCUMULATED count
+    /// proves the trim and the finish names a token stop: the count is the proof, not
+    /// the last id (the same id can repeat), and a string stop has no id to restore.
+    #[tokio::test]
+    async fn response_token_ids_restore_only_a_trimmed_token_stop() {
+        // (frames of (text, ids shipped by detok, ids counted), meta_info `matched`,
+        // expected `response_token_ids`). The last frame is the terminal one.
+        for (frames, matched, echo) in [
+            // Trimmed: 3 ids counted, 2 arrived.
+            (
+                vec![("Hi", vec![1, 2], 2), ("!", vec![], 1)],
+                serde_json::json!(9),
+                serde_json::json!([1, 2, 9]),
+            ),
+            // Trimmed AND the stop repeats the id before it — no last-id dedup.
+            (
+                vec![("", vec![1, 9, 9], 3), ("!", vec![], 1)],
+                serde_json::json!(9),
+                serde_json::json!([1, 9, 9, 9]),
+            ),
+            // Never trimmed: the accumulated counts already agree, so nothing invented.
+            (
+                vec![("Hi!", vec![1, 2, 9], 3)],
+                serde_json::json!(9),
+                serde_json::json!([1, 2, 9]),
+            ),
+            // A string stop is not a token id.
+            (
+                vec![("Hi", vec![1, 2], 2), ("!", vec![], 1)],
+                serde_json::json!("</s>"),
+                serde_json::json!([1, 2]),
+            ),
+        ] {
+            let (choice, tx) = chat_submitted(0, "r0");
+            let text = frames.iter().map(|(text, _, _)| *text).collect::<String>();
+            let counted = frames.iter().map(|(_, _, count)| count).sum::<u64>();
+            let last = frames.len() - 1;
+            for (index, (text, token_ids, completion_tokens)) in frames.into_iter().enumerate() {
+                let reason = serde_json::json!({ "type": "stop", "matched": matched });
+                let event = ChunkEvent {
+                    rid: "r0".into(),
+                    text: text.to_string(),
+                    token_ids,
+                    completion_tokens,
+                    // Only the terminal frame carries one; the fold keeps it.
+                    finish_reason: (index == last).then(|| serde_json::from_value(reason).unwrap()),
+                    ..Default::default()
+                };
+                tx.send(if index == last {
+                    ResponseItem::Done(event)
+                } else {
+                    ResponseItem::Frame(event)
+                })
+                .await
+                .unwrap();
+            }
+
+            let response = unary_chat(
+                vec![choice],
+                AbortGuard::new_empty(senders()),
+                "chatcmpl-test".into(),
+                "model".into(),
+                1,
+                false,
+                None,
+                None,
+                None,
+                true,
+                None,
+                false,
+                true,
+                Vec::new(),
+            )
+            .await;
+            let value = body_json(response).await;
+            // The echo touches that one array and nothing else: the same text and
+            // usage the request would have had without either flag, and no prompt
+            // key when the caller handed out no cells.
+            assert_eq!(value["choices"][0]["message"]["content"], text);
+            assert_eq!(value["usage"]["completion_tokens"], counted);
+            assert!(value["choices"][0].get("prompt_token_ids").is_none());
+            assert_eq!(value["choices"][0]["response_token_ids"], echo);
+        }
+    }
+
+    #[tokio::test]
+    async fn unary_chat_fans_in_choices_and_usage() {
+        let (choice0, tx0) = chat_submitted(0, "r0");
+        let (choice1, tx1) = chat_submitted(1, "r1");
+        // Two choices of ONE prompt, each with its own reasoning trace: the cache
+        // hit is the prompt's (reported once), the trace is the choice's (summed).
+        tx0.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
+        tx1.send(chunk_counted("r1", "Paris", true, 3, 1))
+            .await
+            .unwrap();
+
+        let response = unary_chat(
+            vec![choice0, choice1],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            None,
+            None,
+            None,
+            true,
+            None,
+            true,
+            false,
+            Vec::new(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2339,6 +3146,63 @@ mod tests {
         assert_eq!(value["choices"][1]["index"], 1);
         assert_eq!(value["usage"]["prompt_tokens"], 5);
         assert_eq!(value["usage"]["completion_tokens"], 2);
+        assert_eq!(
+            value["usage"]["prompt_tokens_details"]["cached_tokens"], 3,
+            "one prompt's cache hit, not one per choice"
+        );
+        // SGLang's chat usage states the split twice: the OpenAI details object and
+        // the top-level field Python's `UsageInfo` always serializes.
+        assert_eq!(
+            value["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
+        assert_eq!(value["usage"]["reasoning_tokens"], 3);
+    }
+
+    /// Same request, launched without `--enable-cache-report`: the cache hit
+    /// disappears from `usage` while the reasoning split stays, which is Python's
+    /// split exactly (`_details_if_cached` is gated, `reasoning_tokens` is not).
+    #[tokio::test]
+    async fn unary_usage_without_cache_report_withholds_only_the_cache_hit() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk_counted("r0", "Paris", true, 3, 2))
+            .await
+            .unwrap();
+
+        let response = unary_chat(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            None,
+            None,
+            None,
+            true,
+            None,
+            false,
+            false,
+            Vec::new(),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["usage"]["prompt_tokens_details"].is_null());
+        assert_eq!(
+            value["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(
+            value["usage"]["reasoning_tokens"], 2,
+            "gated away is not unstated"
+        );
+        assert_eq!(
+            value["usage"]["total_tokens"], 6,
+            "the bill itself never changes"
+        );
     }
 
     #[tokio::test]
@@ -2364,6 +3228,9 @@ mod tests {
             None,
             true,
             None,
+            false,
+            false,
+            Vec::new(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2398,6 +3265,7 @@ mod tests {
             1,
             false,
             true,
+            false,
             None,
             Some("deepseek-r1".into()),
             None,
@@ -2406,6 +3274,7 @@ mod tests {
             true,
             None,
             None,
+            false,
         );
         futures::pin_mut!(stream);
         let frames: Vec<String> = stream.collect().await;
@@ -2434,8 +3303,16 @@ mod tests {
     #[tokio::test]
     async fn streaming_chat_emits_role_deltas_usage_and_done() {
         let (choice, tx) = chat_submitted(0, "r0");
-        tx.send(chunk("r0", "Par", false)).await.unwrap();
-        tx.send(chunk("r0", "is", true)).await.unwrap();
+        // The counters ride BOTH frames and are cumulative for the request, so a
+        // reader that added them per frame would report 3 cached / 4 reasoning here
+        // instead of 3 / 3. The hit only appears on the terminal frame, so a reader
+        // that latched the first value it saw reports no details at all.
+        tx.send(chunk_counted("r0", "Par", false, 0, 1))
+            .await
+            .unwrap();
+        tx.send(chunk_counted("r0", "is", true, 3, 3))
+            .await
+            .unwrap();
 
         let stream = chat_event_stream(
             vec![choice],
@@ -2445,6 +3322,7 @@ mod tests {
             1,
             false,
             true,
+            false,
             None,
             None,
             None,
@@ -2453,6 +3331,7 @@ mod tests {
             true,
             None,
             None,
+            true,
         );
         futures::pin_mut!(stream);
         let frames: Vec<String> = stream.collect().await;
@@ -2469,7 +3348,573 @@ mod tests {
         assert!(terminal["choices"][0]["delta"]["reasoning_content"].is_null());
         assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
         assert_eq!(usage["usage"]["completion_tokens"], 2);
+        // The usage chunk is terminal-only: no frame before it carried any usage.
+        assert!(role["usage"].is_null() && delta["usage"].is_null() && terminal["usage"].is_null());
+        assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"], 3,
+            "the terminal frame's cumulative count, not 1 + 3"
+        );
+        assert_eq!(usage["usage"]["reasoning_tokens"], 3);
         assert_eq!(frames[4], "[DONE]");
+    }
+
+    /// `n=2`, and the SECOND choice streams first with a different cache hit: the
+    /// prompt is still reported from choice 0 — the canonical choice is fixed before
+    /// the first frame arrives — while each choice's own trace counts once.
+    #[tokio::test]
+    async fn streaming_usage_reports_the_canonical_choice_whatever_the_arrival_order() {
+        let (choice0, tx0) = chat_submitted(0, "r0");
+        let (choice1, tx1) = chat_submitted(1, "r1");
+
+        let stream = chat_event_stream(
+            vec![choice0, choice1],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        // The two role frames, then choice 1's content is sent AND consumed while
+        // choice 0 has nothing queued at all: the reversal is real arrival order, not
+        // two messages sitting in a channel up front.
+        for _ in 0..2 {
+            assert!(stream.next().await.is_some(), "one role frame per choice");
+        }
+        tx1.send(chunk_counted("r1", "Berlin", true, 8, 2))
+            .await
+            .unwrap();
+        let early = stream.next().await.expect("choice 1 streams first");
+        assert!(early.contains("Berlin"), "{early}");
+        tx0.send(chunk_counted("r0", "Paris", true, 3, 1))
+            .await
+            .unwrap();
+        let frames: Vec<String> = stream.collect().await;
+
+        let usage: serde_json::Value = serde_json::from_str(&frames[frames.len() - 2]).unwrap();
+        assert_eq!(
+            usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3,
+            "choice 0 speaks for the prompt although choice 1 (hit 8) finished first"
+        );
+        assert_eq!(usage["usage"]["completion_tokens"], 2);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
+    }
+
+    /// An abort that carries a status code ends the turn with an error frame, but the
+    /// step it reported still billed what it produced: the counters fold before the
+    /// abort branch, so the requested final usage is the terminal one (2 deltas, cache
+    /// hit 3, trace 2), not the values of the last normal frame.
+    #[tokio::test]
+    async fn streaming_usage_counts_an_aborted_final_step() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk_counted("r0", "Par", false, 1, 1))
+            .await
+            .unwrap();
+        tx.send(ResponseItem::Done(ChunkEvent {
+            rid: "r0".into(),
+            text: "is".into(),
+            token_ids: vec![1],
+            prompt_tokens: 5,
+            completion_tokens: 1,
+            cached_tokens: 3,
+            reasoning_tokens: 2,
+            finish_reason: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "abort",
+                    "status_code": 504,
+                    "message": "timed out",
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+        let stream = chat_event_stream(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        let error: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
+        let usage: serde_json::Value = serde_json::from_str(&frames[3]).unwrap();
+        // The error frame stands, and it carries no content of its own.
+        assert_eq!(error["error"]["code"], 504, "{error}");
+        assert!(error.get("choices").is_none());
+        assert_eq!(usage["usage"]["completion_tokens"], 2, "both steps counted");
+        assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(usage["usage"]["reasoning_tokens"], 2);
+        assert_eq!(frames[4], "[DONE]");
+    }
+
+    /// `continuous_usage_stats` is the request's own choice and does not depend on a
+    /// terminal usage frame: the content deltas carry that choice's cumulative
+    /// snapshot, the role delta carries none — and neither does a bare finish frame,
+    /// whose delta holds no text, reasoning, call fragment or logprobs at all.
+    #[tokio::test]
+    async fn streaming_continuous_usage_snapshots_deltas_without_a_final_frame() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk_counted("r0", "Par", false, 3, 1))
+            .await
+            .unwrap();
+        tx.send(chunk_counted("r0", "is", false, 3, 3))
+            .await
+            .unwrap();
+        // Terminal, empty: the text is already out, so this step ships a finish only.
+        tx.send(chunk_counted("r0", "", true, 3, 3)).await.unwrap();
+
+        let stream = chat_event_stream(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            false, // no terminal usage frame
+            true,  // …but continuous snapshots were asked for
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        assert_eq!(frames.len(), 5, "{frames:?}"); // role, two deltas, finish, [DONE]
+        let role: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        let first: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
+        let finish: serde_json::Value = serde_json::from_str(&frames[3]).unwrap();
+        assert_eq!(role["choices"][0]["delta"]["role"], "assistant");
+        assert!(role["usage"].is_null(), "the role frame precedes any usage");
+        assert_eq!(first["usage"]["completion_tokens"], 1);
+        assert_eq!(first["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert_eq!(
+            first["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            1
+        );
+        assert_eq!(first["usage"]["reasoning_tokens"], 1);
+        // Cumulative per choice, not per frame: the trace grew to 3, it did not add up.
+        assert_eq!(second["usage"]["completion_tokens"], 2);
+        assert_eq!(
+            second["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
+        assert_eq!(second["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        // A finish-only frame has no payload, so Python sends no snapshot on it.
+        assert_eq!(finish["choices"][0]["finish_reason"], "stop");
+        assert!(finish["choices"][0]["delta"]["content"].is_null());
+        assert!(finish["usage"].is_null(), "no usage on a bare finish frame");
+        assert_eq!(frames[4], "[DONE]");
+    }
+
+    /// A 503 abort on choice 0 ends the whole turn: the sibling that starts
+    /// producing only AFTER the error is neither emitted nor billed, the stream does
+    /// not wait for it, the requested usage frame and `[DONE]` still arrive, and the
+    /// unfinished sibling is cancelled through the guard.
+    #[tokio::test]
+    async fn streaming_abort_ends_the_turn_without_billing_a_sibling() {
+        let (abort_tx, abort_rx) = flume::unbounded();
+        let senders = Senders {
+            tok_manager_tx: flume::unbounded().0,
+            abort_tx,
+            tokenizer_tx: flume::unbounded().0,
+            detokenizer_tx: vec![],
+        };
+        // As the handler does: every submitted rid is armed, and stays armed until it
+        // reaches a terminal frame.
+        let mut guard = AbortGuard::new(senders, "r0".into());
+        guard.arm("r1".into());
+        let (choice0, tx0) = chat_submitted(0, "r0");
+        let (choice1, tx1) = chat_submitted(1, "r1");
+        tx0.send(ResponseItem::Done(ChunkEvent {
+            rid: "r0".into(),
+            text: "Par".into(),
+            token_ids: vec![1],
+            prompt_tokens: 5,
+            completion_tokens: 1,
+            cached_tokens: 3,
+            reasoning_tokens: 2,
+            finish_reason: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "abort",
+                    "status_code": 503,
+                    "message": "timed out",
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+        let stream = chat_event_stream(
+            vec![choice0, choice1],
+            guard,
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        for _ in 0..2 {
+            assert!(stream.next().await.is_some(), "one role frame per choice");
+        }
+        let error: serde_json::Value =
+            serde_json::from_str(&stream.next().await.expect("the error frame")).unwrap();
+        assert_eq!(error["error"]["code"], 503, "{error}");
+        // The sibling starts only now, with the turn already over.
+        tx1.send(chunk_counted("r1", "Berlin", true, 8, 4))
+            .await
+            .unwrap();
+
+        let rest: Vec<String> = stream.collect().await;
+        assert_eq!(
+            rest.len(),
+            2,
+            "usage then DONE, never the sibling: {rest:?}"
+        );
+        let usage: serde_json::Value = serde_json::from_str(&rest[0]).unwrap();
+        assert_eq!(
+            usage["usage"]["completion_tokens"], 1,
+            "the sibling is not billed"
+        );
+        assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(rest[1], "[DONE]");
+        let abort = abort_rx.try_recv();
+        assert!(
+            matches!(&abort, Ok(AbortSource::Guard(rid)) if rid.as_str() == "r1"),
+            "the unfinished sibling must be cancelled, not left generating: {abort:?}"
+        );
+        assert!(
+            abort_rx.try_recv().is_err(),
+            "exactly one abort: the finished choice was disarmed"
+        );
+    }
+
+    /// A stream the producer aborts BEFORE any output reports no usage at all: the
+    /// aggregate would otherwise be an assertion of zeros built from state that never
+    /// saw a request, which `/v1/responses` would then fold in as measured counts. And
+    /// an error ENDS the turn: measured counts survive once, no sibling is waited on
+    /// or billed, and no content reaches a client that was just told it failed.
+    #[tokio::test]
+    async fn streaming_error_before_any_output_reports_no_usage() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        drop(tx);
+
+        let stream = chat_event_stream(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        // role, the closed-channel error, DONE — and no usage frame claiming anything.
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        let truncated: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
+        assert_eq!(
+            truncated["error"]["message"],
+            "response truncated before completion"
+        );
+
+        // The same for an error item, and a sibling that speaks up afterwards: its
+        // counters fold (what the turn really did is kept) while its text is not sent
+        // to a client that has already been told the request failed.
+        let (choice0, tx0) = chat_submitted(0, "r0");
+        let (choice1, tx1) = chat_submitted(1, "r1");
+        tx0.send(chunk_counted("r0", "Par", false, 3, 2))
+            .await
+            .unwrap();
+        tx0.send(ResponseItem::Error(Error::Internal("backend died".into())))
+            .await
+            .unwrap();
+        let stream = chat_event_stream(
+            vec![choice0, choice1],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        for _ in 0..2 {
+            assert!(stream.next().await.is_some(), "one role frame per choice");
+        }
+        // The failed choice's own content reached the client BEFORE the failure.
+        let before: serde_json::Value =
+            serde_json::from_str(&stream.next().await.expect("content frame")).unwrap();
+        assert!(
+            serde_json::to_string(&before).unwrap().contains("Par"),
+            "pre-failure content still streams: {before}"
+        );
+        let error: serde_json::Value =
+            serde_json::from_str(&stream.next().await.expect("the error frame")).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("backend died")),
+            "the reported error is passed through: {error}"
+        );
+        // The sibling reports only now, after the turn has already failed, and stays
+        // alive with a queued frame: the stream must still end at once, and that work
+        // must not be billed. (With the sibling silent instead of queued the same
+        // holds — the guidance stays at the ONE completion the failed choice produced.)
+        tx1.send(chunk_counted("r1", "late", true, 8, 9))
+            .await
+            .unwrap();
+        let rest = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.collect::<Vec<String>>(),
+        )
+        .await
+        .expect("the error ends the stream without waiting for the pending sibling");
+        assert_eq!(rest.len(), 2, "usage then DONE: {rest:?}");
+        assert!(
+            !rest[0].contains("late"),
+            "no content after the error: {}",
+            rest[0]
+        );
+        let usage: serde_json::Value = serde_json::from_str(&rest[0]).unwrap();
+        // The measured counts survive, once: the failed choice's own step, prompt and
+        // hit, exactly as it reported them before the error.
+        assert_eq!(usage["usage"]["completion_tokens"], 1, "one measured step");
+        assert_eq!(usage["usage"]["prompt_tokens"], 5);
+        assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(rest[1], "[DONE]");
+    }
+
+    /// A tokenless finish whose only payload is an EMPTY logprobs object is still not
+    /// content, so no snapshot rides it; the real logprob flush before it does carry
+    /// one.
+    #[tokio::test]
+    async fn streaming_continuous_usage_ignores_an_empty_logprobs_object() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(ResponseItem::Frame(ChunkEvent {
+            rid: "r0".into(),
+            text: "a".into(),
+            token_ids: vec![1],
+            prompt_tokens: 5,
+            completion_tokens: 1,
+            cached_tokens: 3,
+            reasoning_tokens: 1,
+            extras: Some(Box::new(ChunkExtras {
+                out_lp_val: vec![-0.5],
+                out_lp_idx: vec![7],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        // Terminal, tokenless, and no new logprob positions at all.
+        tx.send(chunk_counted("r0", "", true, 3, 1)).await.unwrap();
+
+        let stream = chat_event_stream(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            true, // logprobs requested, so every frame carries a logprobs object
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        let content: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
+        let finish: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
+        assert_eq!(
+            content["choices"][0]["logprobs"]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            content["usage"]["completion_tokens"], 1,
+            "a real flush snapshots"
+        );
+        assert_eq!(
+            finish["choices"][0]["logprobs"]["content"],
+            serde_json::json!([])
+        );
+        assert_eq!(finish["choices"][0]["finish_reason"], "stop");
+        assert!(
+            finish["usage"].is_null(),
+            "an empty logprobs object is not payload"
+        );
+    }
+
+    /// With a reasoning parser active, a step whose text the parser did not release
+    /// still has REAL logprob positions, and they must not be dropped: they ride their
+    /// own frame (here the terminal one, so it carries the finish reason too). Python
+    /// flushes unattached positions at the end of the step for the same reason.
+    #[tokio::test]
+    async fn streaming_reasoning_parser_keeps_unattached_logprob_positions() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        let step = |text: &str, token: i32, done: bool| {
+            let output = ChunkEvent {
+                rid: "r0".into(),
+                text: text.into(),
+                token_ids: vec![token],
+                prompt_tokens: 5,
+                completion_tokens: 1,
+                cached_tokens: 3,
+                reasoning_tokens: 2,
+                extras: Some(Box::new(ChunkExtras {
+                    out_lp_val: vec![-0.5],
+                    out_lp_idx: vec![token],
+                    ..Default::default()
+                })),
+                finish_reason: done.then(|| {
+                    serde_json::from_value(serde_json::json!({"type": "stop", "matched": "x"}))
+                        .unwrap()
+                }),
+                ..Default::default()
+            };
+            if done {
+                ResponseItem::Done(output)
+            } else {
+                ResponseItem::Frame(output)
+            }
+        };
+        tx.send(step("a", 7, false)).await.unwrap();
+        // Terminal step: one token, one logprob, and no text the parser would release.
+        tx.send(step("", 8, true)).await.unwrap();
+
+        let stream = chat_event_stream(
+            vec![choice],
+            AbortGuard::new_empty(senders()),
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            true, // logprobs requested
+            false,
+            false,
+            None,
+            Some("deepseek-r1".into()),
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        let positions: Vec<usize> = frames
+            .iter()
+            .filter_map(|frame| serde_json::from_str::<serde_json::Value>(frame).ok())
+            .filter_map(|frame| {
+                frame["choices"][0]["logprobs"]["content"]
+                    .as_array()
+                    .map(|tokens| tokens.len())
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            vec![1, 1],
+            "both steps reported, none swallowed: {frames:?}"
+        );
+        let terminal: serde_json::Value = serde_json::from_str(&frames[2]).unwrap();
+        assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            terminal["choices"][0]["logprobs"]["content"][0]["token_id"],
+            8
+        );
     }
 
     // ------------------------------------------------------------------

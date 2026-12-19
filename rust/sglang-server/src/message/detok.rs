@@ -20,6 +20,12 @@ pub enum DetokMsg {
         decode_logprob_text: bool,
         /// `SamplingParams.no_stop_trim`: keep the matched stop; default trims it.
         no_stop_trim: bool,
+        /// The request's submission clock, for the request series the shard
+        /// accounts (see `api_server::metrics`). `streaming` is the request's own
+        /// `stream` flag, not the error-formatting one the caller passed to
+        /// `submit` — the two differ for `/v1/responses` and `/v1/messages`.
+        start: std::time::Instant,
+        streaming: bool,
     },
     /// One decode step's chunks for *this shard*. Batched because `from-scheduler` blocks
     /// per send.

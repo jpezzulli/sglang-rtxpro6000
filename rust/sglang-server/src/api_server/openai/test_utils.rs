@@ -6,8 +6,9 @@
 //! channel fixtures (`senders`, `chunk`, `submitted`, `chat_submitted`) and the
 //! full-router harness (`server_args`, `app_state`,
 //! `oneshot`, `post_json`, `body_json`) — plus the handler-level tests that
-//! exercise [`routes`] end to end. The helpers are `pub(super)` so sibling
-//! test modules can import them via `super::super::test_utils::*`.
+//! exercise [`routes`] end to end. The helpers a sibling test module outside
+//! this tree needs (the fixtures the Anthropic adapter's tests share) are
+//! `pub(crate)`; the rest stay `pub(super)`.
 
 use std::sync::Arc;
 
@@ -34,13 +35,28 @@ pub(super) fn senders() -> Senders {
     }
 }
 
-pub(super) fn chunk(rid: &str, text: &str, done: bool) -> ResponseItem {
+pub(crate) fn chunk(rid: &str, text: &str, done: bool) -> ResponseItem {
+    chunk_counted(rid, text, done, 0, 0)
+}
+
+/// [`chunk`] with the scheduler's per-request counters set, so a `usage` test can
+/// tell a count the pipeline stated from one it never reported. Both are
+/// cumulative for the request — every frame of it repeats them.
+pub(crate) fn chunk_counted(
+    rid: &str,
+    text: &str,
+    done: bool,
+    cached_tokens: u32,
+    reasoning_tokens: u32,
+) -> ResponseItem {
     let output = ChunkEvent {
         rid: rid.into(),
         text: text.into(),
         token_ids: vec![1],
         prompt_tokens: 5,
         completion_tokens: 1,
+        cached_tokens,
+        reasoning_tokens,
         finish_reason: done.then(|| {
             serde_json::from_value(serde_json::json!({
                 "type": "stop",
@@ -104,6 +120,7 @@ pub(super) fn app_state(senders: Senders) -> Arc<super::AppState> {
         response_buf: 8,
         server_args: server_args(),
         chat_formatter: None,
+        tokenizer: None,
         response_activity: Default::default(),
     })
 }
@@ -118,12 +135,12 @@ pub(super) fn chatml_formatter() -> super::ChatFormatter {
 /// A router-side mock of the scheduler pipeline: the [`Senders`] an
 /// [`AppState`] submits through, plus the two lanes a fake tokenizer manager
 /// reads — intake (with each request's response sink) and aborts.
-pub(super) struct MockScheduler {
-    pub(super) intake: flume::Receiver<TmEvent>,
-    pub(super) aborts: flume::Receiver<AbortSource>,
+pub(crate) struct MockScheduler {
+    pub(crate) intake: flume::Receiver<TmEvent>,
+    pub(crate) aborts: flume::Receiver<AbortSource>,
 }
 
-pub(super) fn mock_scheduler() -> (Senders, MockScheduler) {
+pub(crate) fn mock_scheduler() -> (Senders, MockScheduler) {
     let (tok_manager_tx, intake) = flume::unbounded();
     let (abort_tx, aborts) = flume::unbounded();
     (
@@ -139,7 +156,7 @@ pub(super) fn mock_scheduler() -> (Senders, MockScheduler) {
 
 /// The next request the route handed to the scheduler, as the generate it must
 /// be: its rid, the sink to answer on, and the request as submitted.
-pub(super) async fn take_generate(mock: &MockScheduler) -> (Rid, ResponseSink, GenerateRequest) {
+pub(crate) async fn take_generate(mock: &MockScheduler) -> (Rid, ResponseSink, GenerateRequest) {
     let TmEvent::Intake(request) = mock.intake.recv_async().await.unwrap() else {
         unreachable!("intake carries only Intake events");
     };
@@ -150,7 +167,7 @@ pub(super) async fn take_generate(mock: &MockScheduler) -> (Rid, ResponseSink, G
 }
 
 /// A terminal frame with an explicit finish reason (`{"type":"length"}`, …).
-pub(super) fn chunk_finishing(
+pub(crate) fn chunk_finishing(
     rid: &str,
     text: &str,
     finish: Option<serde_json::Value>,
@@ -187,11 +204,11 @@ pub(super) fn senders_closed() -> Senders {
 /// Serve one request through the full router (extractors, auth, routing).
 /// `with_state` consumes the state into a `Router<()>`, which is what
 /// implements `tower::Service`.
-pub(super) async fn oneshot(app: Router<()>, req: Request<Body>) -> Response {
+pub(crate) async fn oneshot(app: Router<()>, req: Request<Body>) -> Response {
     app.oneshot(req).await.unwrap()
 }
 
-pub(super) async fn post_json(app: Router<()>, path: &str, body: serde_json::Value) -> Response {
+pub(crate) async fn post_json(app: Router<()>, path: &str, body: serde_json::Value) -> Response {
     let req = Request::builder()
         .method("POST")
         .uri(path)
@@ -201,7 +218,7 @@ pub(super) async fn post_json(app: Router<()>, path: &str, body: serde_json::Val
     oneshot(app, req).await
 }
 
-pub(super) async fn body_json(response: Response) -> serde_json::Value {
+pub(crate) async fn body_json(response: Response) -> serde_json::Value {
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .unwrap();
