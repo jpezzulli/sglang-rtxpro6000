@@ -79,7 +79,7 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{State, rejection::JsonRejection},
+    extract::{Extension, State, rejection::JsonRejection},
     http::StatusCode,
     response::{
         IntoResponse, Response,
@@ -99,7 +99,7 @@ use dynamo_protocols::types::anthropic::{
 };
 use futures::{Stream, StreamExt};
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use super::app::AppState;
 use super::guard::AbortGuard;
@@ -112,11 +112,23 @@ use crate::message::ids::Rid;
 use crate::message::request::GenerateRequest;
 use crate::message::response::ResponseItem;
 
+/// Concurrency bound on the count route's blocking tokenizer encode, shared by
+/// every request one mounted router serves. Two uses more than one core while
+/// keeping a flood of large counts from monopolising the blocking pool or the
+/// HTTP workers; it lives on the count route as an extension, not on `AppState`,
+/// so it costs the rest of the API nothing.
+const COUNT_TOKENS_CONCURRENCY: usize = 2;
+
 /// The routes this module owns, mounted by `api_server::serve`.
 pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/v1/messages", post(messages))
-        .route("/v1/messages/count_tokens", post(count_tokens))
+    // One shared bound per mounted router, handed to the count handler as a
+    // route-local extension so `count_tokens` can admission-control its encode
+    // without touching `AppState` or the messages route.
+    let counts = Arc::new(Semaphore::new(COUNT_TOKENS_CONCURRENCY));
+    Router::new().route("/v1/messages", post(messages)).route(
+        "/v1/messages/count_tokens",
+        post(count_tokens).layer(Extension(counts)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -233,6 +245,7 @@ async fn messages(
 }
 
 async fn count_tokens(
+    Extension(counts): Extension<Arc<Semaphore>>,
     State(state): State<Arc<AppState>>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
@@ -250,7 +263,7 @@ async fn count_tokens(
         Ok(request) => request,
         Err(failure) => return failure.respond(),
     };
-    match count(&state, &request).await {
+    match count(&state, &counts, &request).await {
         Ok(response) => Json(response).into_response(),
         Err(failure) => failure.respond(),
     }
@@ -1287,6 +1300,7 @@ fn tool_input(name: &str, arguments: &str) -> Value {
 /// the same render, and the same tokenizer the tokenizer pool would encode with.
 async fn count(
     state: &AppState,
+    counts: &Arc<Semaphore>,
     decoded: &Decoded,
 ) -> Result<AnthropicCountTokensResponse, Failure> {
     let Some(tokenizer) = state.tokenizer.as_ref() else {
@@ -1300,25 +1314,47 @@ async fn count(
         raw_tools,
         ..
     } = translate(state, &decoded.request, decoded)?;
+    // The encode is CPU-bound work, like the tokenizer pool's own, so it runs on
+    // the blocking pool rather than the async HTTP worker: a large prompt must
+    // not stall the runtime that answers the rest of the API. Take the shared
+    // slot BEFORE the render, so a crowd of counts queues on cheap translated
+    // requests rather than on prompts already rendered and resident, and move the
+    // owned permit into the blocking task so it is held to the encode's real
+    // completion — even if this handler is dropped on a client disconnect while
+    // that encode still runs.
+    let permit = counts
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("the count semaphore is never closed");
     let prepared = prepare_chat_request_with_kwargs(state, chat, kwargs, raw_tools).await;
     let (_chat, prompt) = match prepared {
         Ok(prepared) => prepared,
         Err(response) => return Err(Failure::from_openai(response).await),
     };
-    let ids = tokenizer.encode(&prompt).map_err(|error| {
-        let status = StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
-        Failure::from_status(status, error.to_string())
-    })?;
-    // What a generation of this same prompt is charged: the pool strips the
-    // post-processor's auto-added specials from a template-rendered prompt
-    // (`skip_special_tokens`), so the count has to strip them too.
-    // ponytail: probes `encode("")` per call; cache it on the state if this
-    // route ever earns a field for it.
-    let specials = tokenizer.auto_specials();
-    let stripped = usize::from(ids.starts_with(&specials)) * specials.len();
-    Ok(AnthropicCountTokensResponse {
-        input_tokens: u32::try_from(ids.len() - stripped).unwrap_or(u32::MAX),
+    let tokenizer = tokenizer.clone();
+    let counted = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let ids = tokenizer.encode(&prompt).map_err(|error| {
+            let status =
+                StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
+            Failure::from_status(status, error.to_string())
+        })?;
+        // What a generation of this same prompt is charged: the pool strips the
+        // post-processor's auto-added specials from a template-rendered prompt
+        // (`skip_special_tokens`), so the count has to strip them too.
+        // ponytail: probes `encode("")` per call; cache it on the state if this
+        // route ever earns a field for it.
+        let specials = tokenizer.auto_specials();
+        let stripped = usize::from(ids.starts_with(&specials)) * specials.len();
+        Ok::<_, Failure>(AnthropicCountTokensResponse {
+            input_tokens: u32::try_from(ids.len() - stripped).unwrap_or(u32::MAX),
+        })
     })
+    .await
+    // The blocking worker panicked: Anthropic's generic 500, never the detail.
+    .map_err(|_| Failure::from_status(StatusCode::INTERNAL_SERVER_ERROR, "count failed"))?;
+    counted
 }
 
 // ---------------------------------------------------------------------------
@@ -1494,13 +1530,18 @@ impl StreamState {
         if usage.is_some() {
             self.final_usage = Some(usage_from_chat(usage, false));
         }
-        let Some(choice) = chunk.get("choices").and_then(|choices| choices.get(0)) else {
-            return events;
-        };
-        if let Some(finish) = choice.get("finish_reason").and_then(Value::as_str) {
+        // A frame with no choice can still carry the turn's measured usage — the
+        // usage-only terminal frame of a stream that produced no content — and
+        // that reading, not the empty delta, is what must open the message.
+        let choice = chunk.get("choices").and_then(|choices| choices.get(0));
+        if let Some(finish) = choice
+            .as_ref()
+            .and_then(|choice| choice.get("finish_reason"))
+            .and_then(Value::as_str)
+        {
             self.finish_reason = Some(finish.to_owned());
         }
-        let delta = choice.get("delta");
+        let delta = choice.as_ref().and_then(|choice| choice.get("delta"));
         // Content can ride the same chunk as the finish reason: returning on the
         // finish reason alone would drop the last fragment.
         let text = delta
@@ -1518,14 +1559,17 @@ impl StreamState {
             || reasoning.is_some()
             || calls.as_ref().is_some_and(|calls| !calls.is_empty())
             || usage.is_some();
-        // `message_start` waits for the first chunk that says something (or for
-        // the terminal one), so a role-only opening frame never fixes
-        // `input_tokens` at zero for the whole reply.
-        if (has_payload || self.finish_reason.is_some()) && !self.started {
+        // `message_start` waits for the first chunk that says something — a
+        // payload or a measured usage — so neither a role-only opener nor a
+        // finish-only frame (which carries no usage) fixes `input_tokens` at
+        // zero for the whole reply. An immediate EOS's choice-less usage frame
+        // therefore still opens the message with the prompt it measured; the
+        // finish reason it arrived beside rides `message_delta`.
+        if (has_payload || usage.is_some()) && !self.started {
             events.push(self.message_start(usage));
             self.started = true;
         }
-        if !has_payload {
+        if !has_payload || choice.is_none() {
             return events;
         }
         if let Some(reasoning) = reasoning {
