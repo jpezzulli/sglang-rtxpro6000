@@ -7,6 +7,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+import archive_traffic
+
 scripts = Path(__file__).parent
 spec = importlib.util.spec_from_file_location('package_archive', scripts / 'archive_package_downloads.py')
 p = importlib.util.module_from_spec(spec)
@@ -168,9 +170,10 @@ class PackageArchiveTests(unittest.TestCase):
         collected = p.collect(index(), fetch=lambda url: version())
         history, _ = p.merge(None, collected, index(), '2026-09-16T12:21:06Z')
         self.assertEqual(history['repository'], 'jpezzulli/sglang-rtxpro6000')
-        try:
-            with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'jpezzulli/pennyroyal'}):
-                self.assertEqual(p.resolve_repository(), 'jpezzulli/pennyroyal')
+        env_before = os.environ.get('GITHUB_REPOSITORY')
+        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'jpezzulli/pennyroyal'}), \
+                patch.object(archive_traffic, 'REPOSITORY'):
+            self.assertEqual(p.resolve_repository(), 'jpezzulli/pennyroyal')
             p.validate_history(history)  # immutable old metadata stays readable
             revised = p.collect(index(200, 82), history, fetch=lambda url: version(82))
             history, _ = p.merge(history, revised, index(200, 82), '2026-09-17T00:17:00Z')
@@ -182,9 +185,11 @@ class PackageArchiveTests(unittest.TestCase):
                 unrelated['repository'] = bad
                 with self.subTest(repository=bad), self.assertRaises(p.ArchiveError):
                     p.validate_history(unrelated)
-        finally:
-            os.environ['GITHUB_REPOSITORY'] = 'jpezzulli/sglang-rtxpro6000'
-            p.resolve_repository()
+        # In-process proof: caller env (including an unset variable) and the
+        # shared archive_traffic.REPOSITORY are restored exactly.
+        self.assertEqual(os.environ.get('GITHUB_REPOSITORY'), env_before)
+        self.assertEqual(archive_traffic.REPOSITORY,
+                         'jpezzulli/sglang-rtxpro6000')
 
 
 if __name__ == '__main__':
