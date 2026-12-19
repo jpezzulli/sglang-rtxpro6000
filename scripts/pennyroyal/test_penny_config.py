@@ -287,6 +287,28 @@ class ParsingTests(unittest.TestCase):
         with self.assertRaises(pc.ConfigError):
             pc.parse_env_text("9BAD=1")
 
+    def test_a_malformed_line_is_refused_without_repeating_it(self):
+        # The line a settings file refuses may be a credential with its '=' left
+        # off, and a credential can sit left of the '=' too. The refusal keeps its
+        # source, its 1-based line number and its reason, and loses the text. A
+        # key the parser accepted is still named, because a name is not a secret.
+        secret = "SENTINELserviceaccounttoken"
+        for text, wanted in (
+            (f"REPO_ROOT=/r\n{secret}\n", "cfg:2: expected KEY=value"),
+            (f"REPO_ROOT=/r\n={secret}\n", "cfg:2: expected KEY=value"),
+            (f"REPO_ROOT=/r\n {secret} \n", "cfg:2: expected KEY=value"),
+            (f"REPO_ROOT=/r\n{secret}@=1\n", "cfg:2: invalid key"),
+            (f"REPO_ROOT=/r\n9BAD={secret}\n", "cfg:2: invalid key"),
+        ):
+            with self.subTest(wanted=wanted, text=text):
+                with self.assertRaises(pc.ConfigError) as caught:
+                    pc.parse_env_text(text, "cfg")
+                self.assertIn(wanted, str(caught.exception))
+                self.assertNotIn(secret, str(caught.exception))
+        with self.assertRaises(pc.ConfigError) as caught:
+            pc.parse_env_text(f"A={secret}\nA=1\n", "cfg")
+        self.assertIn("cfg:2: duplicate key: A", str(caught.exception))
+
     def test_quotes_and_dollars_survive_a_save_load_round_trip(self):
         values = {
             "SPACED_PATH": "/models/Flash Next [v1]",
@@ -635,8 +657,9 @@ class RecipeHiCacheSizeTests(unittest.TestCase):
         "TOKEN_MAP": "/maps/token map [FR Spec].pt",
         "ADAPTIVE_CONFIG": "/configs/adaptive policy [approved].json",
         # The launch width comes from configs/pennyroyal/mtp-policy.sh, which the
-        # extracted block cannot source; these are the qualified tiered default
-        # the selector resolves to, and the width-only policies are covered in
+        # extracted block cannot source; the fixture supplies one wider policy's
+        # values so the block expands, and which policy a no-choice launch picks
+        # (and the widths each one carries) is covered in
         # MTPPolicySelectionTests below.
         "PENNY_MTP_SPEC_STEPS": "7",
         "PENNY_MTP_DRAFT_TOKENS": "8",
@@ -881,6 +904,123 @@ class NativePlanTests(FixtureMixin):
             self.native_env(), environ={"SGLANG_SM120_ONLINE_MXFP8": "false"}
         )
         self.assertEqual(plan.env["SGLANG_SM120_ONLINE_MXFP8"], "false")
+
+    def test_the_optional_grafana_live_pair_is_carried_not_invented(self):
+        # Two settings nobody has to answer: absent exports neither, a saved pair
+        # travels whole to the recipe environment, and saved blanks are the way
+        # back to off even against a shell that still carries the pair. Neither
+        # half is ever opened here, so a destination with no credential file is
+        # refused by name instead of leaving the operator a 403 to interpret.
+        url = "wss://grafana.example.org/api/live/push/pennyroyal"
+        # A real file with a real-looking secret in it, so the check that the
+        # contents stay put has something to look for.
+        token = self.base / "grafana-live.token"
+        token.write_text("gglc_SENTINELcontents\n")
+        pair = {
+            pc.GRAFANA_LIVE_URL_KEY: url,
+            pc.GRAFANA_LIVE_TOKEN_FILE_KEY: str(token),
+        }
+
+        plain = self.native_plan(self.native_env())
+        self.assertEqual(plain.errors, [])
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertNotIn(name, plain.env)
+        self.assertIn("Grafana Live: off", "\n".join(plain.summary))
+
+        saved = self.native_plan({**self.native_env(), **pair})
+        self.assertEqual(saved.errors, [])
+        self.assertEqual(saved.env[pc.GRAFANA_LIVE_URL_KEY], url)
+        self.assertEqual(saved.env[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], str(token))
+        summary = "\n".join(saved.summary)
+        self.assertIn(f"Grafana Live: configured to push to {url}", summary)
+        self.assertIn("token itself stays out", summary)
+        # Carried, never read: the secret is nowhere in what this plan reports or
+        # exports, and a path with no file at all is still no error here (in a
+        # container the path is not even on this filesystem).
+        self.assertNotIn("SENTINELcontents", summary)
+        self.assertNotIn("SENTINELcontents", repr(saved.env))
+
+        # Round trip: the same bytes the save writes are what the launcher reads.
+        body = pc.serialize_env([("", sorted(pair.items()))])
+        self.assertIn(f"{pc.GRAFANA_LIVE_URL_KEY}={url}", body)
+        self.assertNotIn("SENTINELcontents", body)
+        self.assertEqual(pc.parse_env_text(body), pair)
+
+        inherited = self.native_plan(self.native_env(), environ=pair)
+        self.assertEqual(inherited.env[pc.GRAFANA_LIVE_URL_KEY], url)
+        self.assertEqual(inherited.env[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], str(token))
+        self.assertEqual(
+            inherited.origins[pc.GRAFANA_LIVE_URL_KEY], "inherited environment"
+        )
+
+        cleared = self.native_plan(
+            {
+                **self.native_env(),
+                pc.GRAFANA_LIVE_URL_KEY: "",
+                pc.GRAFANA_LIVE_TOKEN_FILE_KEY: "",
+            },
+            environ=pair,
+        )
+        self.assertEqual(cleared.errors, [])
+        self.assertEqual(cleared.env[pc.GRAFANA_LIVE_URL_KEY], "")
+        self.assertEqual(cleared.env[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], "")
+        self.assertIn("Grafana Live: off", "\n".join(cleared.summary))
+
+        half = self.native_plan({**self.native_env(), pc.GRAFANA_LIVE_URL_KEY: url})
+        self.assertIn(
+            f"{pc.GRAFANA_LIVE_URL_KEY} needs {pc.GRAFANA_LIVE_TOKEN_FILE_KEY}",
+            self.messages(half, "error"),
+        )
+        self.assertEqual(
+            [issue.key for issue in half.errors], [pc.GRAFANA_LIVE_TOKEN_FILE_KEY]
+        )
+        # Not something 'save anyway' can settle: the launch this describes fails
+        # at the first push, so the wizard has to repair it or write nothing.
+        self.assertEqual([issue.overridable for issue in half.errors], [False])
+        self.assertIn("refused, nothing forwarded", "\n".join(half.summary))
+        # The other half is dead weight rather than a broken launch: with no
+        # destination the publisher never starts, so it is a warning and a plan.
+        stray = self.native_plan({**self.native_env(), **pair})
+        self.assertEqual(stray.errors, [])
+        self.assertIn("Grafana Live: configured", "\n".join(stray.summary))
+        stray = self.native_plan(
+            {**self.native_env(), pc.GRAFANA_LIVE_TOKEN_FILE_KEY: str(token)}
+        )
+        self.assertEqual(stray.errors, [])
+        self.assertIn(
+            f"{pc.GRAFANA_LIVE_TOKEN_FILE_KEY} is set with no",
+            self.messages(stray, "warn"),
+        )
+        self.assertIn("Grafana Live: off", "\n".join(stray.summary))
+
+    def test_a_shell_value_that_was_never_validated_is_dropped_not_echoed(self):
+        # A saved value is refused when the file is read, but the caller's shell
+        # gets no such pass: the pair is checked again here, before the summary,
+        # before any generated file, and before anything is saved. And a value
+        # refused is never repeated, because the likely mistake is the secret.
+        secret = "SENTINELfromtheshell"
+        ambient = {
+            pc.GRAFANA_LIVE_URL_KEY: f"wss://user:{secret}@host/api/live/push/x",
+            pc.GRAFANA_LIVE_TOKEN_FILE_KEY: secret,
+        }
+        plan = self.native_plan(self.native_env(), environ=ambient)
+        self.assertEqual(
+            sorted(issue.key for issue in plan.errors), sorted(pc.GRAFANA_LIVE_KEYS)
+        )
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertEqual(plan.env[name], "")
+        text = self.messages(plan, "error") + "\n".join(plan.summary)
+        self.assertNotIn(secret, text)
+        self.assertIn("refused, nothing forwarded", "\n".join(plan.summary))
+        # And one good half with one refused half is a refusal, not a forward.
+        mixed = self.native_plan(
+            {**self.native_env(), pc.GRAFANA_LIVE_URL_KEY: "wss://h/api/live/push/x"},
+            environ={pc.GRAFANA_LIVE_TOKEN_FILE_KEY: secret},
+        )
+        self.assertEqual(
+            [issue.key for issue in mixed.errors], [pc.GRAFANA_LIVE_TOKEN_FILE_KEY]
+        )
+        self.assertNotIn(secret, self.messages(mixed, "error"))
 
     def test_saved_blank_quota_resets_to_the_documented_zero(self):
         # The runtime reads SGLANG_HICACHE_NIXL_MAX_CACHE_GB through an
@@ -1595,14 +1735,38 @@ class MTPPolicySelectionTests(FixtureMixin):
                 self.assertIn(f"PENNY_MTP_POLICY={name}", pc.launch_display(plan))
 
     def test_choosing_nothing_leaves_the_recipe_default_alone(self):
-        # Nothing saved and nothing exported: the qualified default is reported
-        # as the recipe's own, not as a choice the operator made.
-        plan = self.native_plan(self.native_env())
-        self.assertEqual(plan.env["PENNY_MTP_POLICY"], "tiered")
-        self.assertEqual(plan.origins["PENNY_MTP_POLICY"], "utility default")
-        line = [line for line in plan.summary if "MTP width policy" in line][0]
-        self.assertIn("MTP width policy: tiered", line)
-        self.assertIn("the recipe's qualified default", line)
+        # Nothing saved and nothing exported: no policy is invented for the launch
+        # (the recipe answers, so an older image keeps the policy it was qualified
+        # with), and the summary reports that answer for the ranks named. The
+        # qualified single-GPU FR-Spec launch -- TP_SIZE omitted, blank or 1 --
+        # routes fixed-w4 with its 7/36 capacity pair; TP2 up and next-plain stay
+        # tiered with 4/24, so no new default reaches a topology that did not
+        # qualify on it.
+        for values, profile, expected in (
+            ({}, "next", "fixed-w4"),
+            ({"TP_SIZE": ""}, "next", "fixed-w4"),
+            ({"TP_SIZE": "1"}, "next", "fixed-w4"),
+            ({"TP_SIZE": "2", "GPU": "0,1"}, "next", "tiered"),
+            ({}, "next-plain", "tiered"),
+            ({"TP_SIZE": "1"}, "next-plain", "tiered"),
+            ({"TP_SIZE": "2", "GPU": "0,1"}, "next-plain", "tiered"),
+        ):
+            with self.subTest(profile=profile, **values):
+                plan = self.native_plan(
+                    {**self.native_env(), **values}, profile=profile
+                )
+                self.assertEqual(plan.errors, [])
+                self.assertNotIn("PENNY_MTP_POLICY", plan.env)
+                self.assertEqual(plan.origins["PENNY_MTP_POLICY"], "not set")
+                self.assertNotIn("MAX_RUNNING_REQUESTS", plan.env)
+                self.assertNotIn("MAX_MAMBA_CACHE_SIZE", plan.env)
+                line = [line for line in plan.summary if "MTP width policy" in line][0]
+                self.assertIn("MTP width policy: recipe default", line)
+                self.assertIn(expected, line)
+                # An implicit answer is not this utility's to resolve, so the line
+                # carries no capacity pair, no policy file and no launch flag.
+                self.assertNotIn("--speculative", line)
+                self.assertNotIn("requests", line)
 
     def test_the_saved_policy_wins_over_the_environment_like_any_setting(self):
         # This key has no precedence of its own. A saved adaptive setup is not
@@ -1625,14 +1789,25 @@ class MTPPolicySelectionTests(FixtureMixin):
         line = [line for line in plan.summary if "MTP width policy" in line][0]
         self.assertIn("MTP width policy: fixed-w4", line)
         self.assertIn("(from inherited environment)", line)
-        # A saved blank is a decision, not an absence: it resets to the
-        # documented default instead of letting the shell through.
-        plan = self.native_plan(
-            {**self.native_env(), "PENNY_MTP_POLICY": ""},
-            environ={"PENNY_MTP_POLICY": "fixed-w4"},
-        )
-        self.assertEqual(plan.env["PENNY_MTP_POLICY"], "tiered")
-        self.assertIn("saved blank", plan.origins["PENNY_MTP_POLICY"])
+        # A saved blank is a decision, not an absence: it suppresses the shell
+        # value and asks the recipe, so the topology default launches. The
+        # inherited answer is adaptive, which is the default at neither topology,
+        # so a shell value leaking through could not be mistaken for this.
+        for values, expected in (
+            ({}, "fixed-w4"),
+            ({"TP_SIZE": "2", "GPU": "0,1"}, "tiered"),
+        ):
+            with self.subTest(values=values):
+                plan = self.native_plan(
+                    {**self.native_env(), "PENNY_MTP_POLICY": "", **values},
+                    environ={"PENNY_MTP_POLICY": "adaptive"},
+                )
+                self.assertEqual(plan.env["PENNY_MTP_POLICY"], "")
+                self.assertIn("blank", plan.origins["PENNY_MTP_POLICY"])
+                line = [line for line in plan.summary if "MTP width policy" in line][0]
+                self.assertIn("MTP width policy: recipe default", line)
+                self.assertIn(expected, line)
+                self.assertIn("saved blank", line)
         # Nothing here moved another key's precedence.
         plan = self.native_plan(
             {**self.native_env(), "MAX_RUNNING_REQUESTS": "4"},
@@ -2283,6 +2458,91 @@ class ContainerPlanTests(FixtureMixin):
         self.assertEqual(reloaded.origins["TP_SIZE"], "generated launch files")
         self.assertIn("but NVIDIA_GPU=0 names 1", self.messages(reloaded, "error"))
 
+    def test_a_frozen_policy_is_the_policy_this_folder_launches(self):
+        # The generated folder decides its own width policy the same way it decides
+        # its ranks: the settings file cannot be asked what a mounted startup
+        # script froze. A folder written with no choice kept the shipped line, so
+        # it stays on the policy that line names (whatever the current recipe's
+        # own answer would be), and one written with a choice keeps that choice.
+        values = {**self.base_values(), "PENNY_MTP_POLICY": "adaptive"}
+        self.regenerate(values)
+        reloaded = self.container_plan({**self.base_values(), "PENNY_MTP_POLICY": ""})
+        self.assertEqual(reloaded.env["PENNY_MTP_POLICY"], "adaptive")
+        self.assertEqual(reloaded.origins["PENNY_MTP_POLICY"], "generated launch files")
+        self.assertIn("(from generated launch files)", "\n".join(reloaded.summary))
+        # Blank that line, the shape the current recipe ships: the folder asks the
+        # recipe at its own single rank, and neither the settings file's blank nor
+        # a shell export talks it out of the policy the launch routes.
+        startup = Path(values["LAUNCH_DIR"]) / "config" / pc.STARTUP_BY_PROFILE["next"]
+        startup.write_text(
+            startup.read_text().replace(
+                "PENNY_MTP_POLICY=adaptive\n", "PENNY_MTP_POLICY=\n", 1
+            )
+        )
+        reloaded = self.container_plan(
+            {**self.base_values(), "PENNY_MTP_POLICY": ""},
+            environ={"PENNY_MTP_POLICY": "tiered"},
+        )
+        self.assertEqual(reloaded.env["PENNY_MTP_POLICY"], "")
+        self.assertEqual(reloaded.origins["PENNY_MTP_POLICY"], "generated launch files")
+        line = [line for line in reloaded.summary if "MTP width policy" in line][0]
+        self.assertIn("MTP width policy: recipe default", line)
+        self.assertIn("(unset: 3.3 single-GPU FR-Spec uses fixed-w4", line)
+        # The same literal typed with double quotes for the shell is that policy,
+        # not a value wrapped in punctuation: the quotes are quoting, the name is
+        # the name, and nothing was expanded or evaluated to find out.
+        startup.write_text(
+            startup.read_text().replace(
+                "PENNY_MTP_POLICY=\n", 'PENNY_MTP_POLICY="fixed-w4"\n', 1
+            )
+        )
+        reloaded = self.container_plan({**self.base_values(), "PENNY_MTP_POLICY": ""})
+        self.assertEqual(reloaded.env["PENNY_MTP_POLICY"], "fixed-w4")
+        self.assertIn("(from generated launch files)", "\n".join(reloaded.summary))
+        # A folder that froze TP_SIZE=2 is a two-rank launch and is judged as one,
+        # so the single-GPU answer never reaches it: the settings name no ranks and
+        # no policy, and a folder generated that way -- whatever its own line
+        # froze, the shipped policy today or a blank one tomorrow -- is a tiered
+        # launch at two ranks.
+        values = {
+            **self.base_values(),
+            "LAUNCH_DIR": str(self.base / "tp2 out"),
+            "TP_SIZE": "2",
+            "NVIDIA_GPU": "0,1",
+        }
+        self.regenerate(values)
+        reloaded = self.container_plan(
+            {**self.base_values(), "LAUNCH_DIR": str(self.base / "tp2 out")}
+        )
+        self.assertEqual(reloaded.origins["TP_SIZE"], "generated launch files")
+        line = [line for line in reloaded.summary if "MTP width policy" in line][0]
+        self.assertIn("tiered", line)
+        self.assertNotIn("fixed-w4", line)
+        # And a folder that froze a name the selector does not carry is refused
+        # now, not at the first ./run.sh: that line is the launch, nothing else
+        # validates it, and 'typo' has no fallback to land on.
+        tp2_startup = (
+            Path(values["LAUNCH_DIR"]) / "config" / pc.STARTUP_BY_PROFILE["next"]
+        )
+        tp2_startup.write_text(
+            tp2_startup.read_text().replace(
+                "PENNY_MTP_POLICY=\n", "PENNY_MTP_POLICY=typo\n", 1
+            )
+        )
+        reloaded = self.container_plan(
+            {**self.base_values(), "LAUNCH_DIR": str(self.base / "tp2 out")}
+        )
+        self.assertIn(
+            "is not one of tiered, adaptive, fixed-w4", self.messages(reloaded, "error")
+        )
+        self.assertTrue(
+            any(
+                issue.key == "PENNY_MTP_POLICY" and not issue.overridable
+                for issue in reloaded.errors
+            ),
+            reloaded.errors,
+        )
+
     def test_a_frozen_tp1_folder_stays_a_tp1_folder(self):
         # The same read in the other direction: a folder written at TP1 on one
         # card is a complete TP1 launch however the settings were edited
@@ -2390,8 +2650,9 @@ class ContainerPlanTests(FixtureMixin):
 
     def test_container_blank_override_keeps_the_scripts_qualified_value(self):
         # A saved blank is 'the recipe decides': the generated startup script
-        # keeps its shipped qualified value rather than an empty string, and a
-        # conflicting export never reaches it either.
+        # keeps the shipped line as it ships it -- blank, which the image answers
+        # for the topology -- rather than writing anything over it, and a
+        # conflicting export never reaches that file either.
         plan = self.container_plan(
             {**self.base_values(), "MAX_RUNNING_REQUESTS": ""},
             environ={"MAX_RUNNING_REQUESTS": "8"},
@@ -2400,8 +2661,19 @@ class ContainerPlanTests(FixtureMixin):
         startup = self.generated(plan)[
             self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
         ]
-        self.assertIn("\nMAX_RUNNING_REQUESTS=4\n", startup)
+        self.assertIn("\nMAX_RUNNING_REQUESTS=\n", startup)
         self.assertNotIn("MAX_RUNNING_REQUESTS=8", startup)
+        # The shipped file still states its own pair for the plain Next startup,
+        # and a blank setting there is left alone in the same way.
+        plain = self.generated(
+            self.container_plan(
+                {**self.base_values(), "MAX_RUNNING_REQUESTS": ""},
+                profile="next-plain",
+                environ={"MAX_RUNNING_REQUESTS": "8"},
+            )
+        )[self.base / "launch out" / "config" / "start-flash-next.sh"]
+        self.assertIn("\nMAX_RUNNING_REQUESTS=4\n", plain)
+        self.assertNotIn("MAX_RUNNING_REQUESTS=8", plain)
 
     def test_saved_values_win_and_ambient_values_pass_through(self):
         plan = self.container_plan(
@@ -3255,6 +3527,7 @@ class ContainerLaunchGenerationTests(FixtureMixin):
     container_plan = ContainerPlanTests.container_plan
     base_values = ContainerPlanTests.base_values
     generated = ContainerPlanTests.generated
+    regenerate = ContainerPlanTests.regenerate
     run_printed_command = ContainerPlanTests.run_printed_command
 
     def test_disk_tier_is_on_by_default_in_both_generated_files(self):
@@ -3451,9 +3724,11 @@ class ContainerLaunchGenerationTests(FixtureMixin):
 
     def test_a_generated_file_states_the_policy_it_was_given(self):
         # One settings line, resolved the ordinary way: the saved choice wins over
-        # an inherited one, a save that inherited a value records it (that is what
-        # makes a saved folder reproduce the launch it was saved from), and a save
-        # with no choice at all records the qualified default rather than nothing.
+        # an inherited one, and a save that inherited a value records it (that is
+        # what makes a saved folder reproduce the launch it was saved from). What
+        # was not chosen is not invented: a save with no policy at all writes no
+        # line, so the folder keeps the policy the shipped script itself carries
+        # and an older image answers for the launch it was qualified with.
         cases = (
             ("adaptive", {"PENNY_MTP_POLICY": "fixed-w4"}, "adaptive", "saved file"),
             (
@@ -3462,7 +3737,6 @@ class ContainerLaunchGenerationTests(FixtureMixin):
                 "adaptive",
                 "inherited environment",
             ),
-            (None, {}, "tiered", "utility default"),
         )
         for saved, environ, expected, origin in cases:
             with self.subTest(saved=saved, environ=environ):
@@ -3474,14 +3748,7 @@ class ContainerLaunchGenerationTests(FixtureMixin):
                 self.assertEqual(plan.origins["PENNY_MTP_POLICY"], origin)
                 summary = "\n".join(plan.summary)
                 self.assertIn(f"MTP width policy: {expected}", summary)
-                self.assertIn(
-                    (
-                        "(unset: the recipe's qualified default)"
-                        if origin == "utility default"
-                        else f"(from {origin})"
-                    ),
-                    summary,
-                )
+                self.assertIn(f"(from {origin})", summary)
                 startup = self.generated(plan)[
                     self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
                 ]
@@ -3495,6 +3762,80 @@ class ContainerLaunchGenerationTests(FixtureMixin):
             )
         )[self.base / "launch out" / "config" / "start-flash-next-dflash2.sh"]
         self.assertNotIn("PENNY_MTP_POLICY", startup)
+
+    def test_a_container_save_with_no_choice_freezes_no_policy(self):
+        # Nothing saved and nothing exported: the settings carry no policy, the
+        # generated startup keeps the line it shipped with (untouched, so an older
+        # template is not rewritten to a value nobody typed) and the summary says
+        # what the recipe answers at the ranks this launch names. The blank that
+        # suppresses an inherited value is the same no-choice launch, and TP2 is
+        # judged on the ranks the folder froze, not on what a later shell exports.
+        # The preview says only 'recipe default' and which way it points: an image
+        # predating the topology resolution (v3.2.2 and older) answers the same
+        # blank with the tiered and its own capacity pair, so no capacity numbers,
+        # policy file or launch flags are claimed here.
+        def shipped_text(profile: str) -> str:
+            return (
+                ROOT / pc.LAUNCH_RELPATH / "config" / pc.STARTUP_BY_PROFILE[profile]
+            ).read_text()
+
+        def shipped_line(text: str, lhs: str) -> str:
+            return next(
+                line for line in text.splitlines() if line.startswith(f"{lhs}=")
+            )
+
+        for values, environ, profile, expected, note in (
+            (
+                {},
+                {},
+                "next",
+                "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
+                "(unset:",
+            ),
+            (
+                {"PENNY_MTP_POLICY": ""},
+                {"PENNY_MTP_POLICY": "adaptive"},
+                "next",
+                "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
+                "(saved blank:",
+            ),
+            ({"TP_SIZE": "2", "NVIDIA_GPU": "0,1"}, {}, "next", "tiered", "(unset:"),
+            ({}, {}, "next-plain", "tiered", "(unset:"),
+        ):
+            with self.subTest(profile=profile, **values, environ=environ):
+                plan = self.container_plan(
+                    {**self.base_values(), **values}, profile=profile, environ=environ
+                )
+                self.assertEqual(plan.errors, [])
+                self.assertEqual(plan.env.get("PENNY_MTP_POLICY", ""), "")
+                startup = self.generated(plan)[
+                    self.base / "launch out" / "config" / pc.STARTUP_BY_PROFILE[profile]
+                ]
+                # Neither the policy nor the two capacities it travels with are
+                # written down: what the shipped file says is what launches.
+                text = shipped_text(profile)
+                for lhs in (
+                    "PENNY_MTP_POLICY",
+                    "MAX_RUNNING_REQUESTS",
+                    "MAX_MAMBA_CACHE_SIZE",
+                ):
+                    try:
+                        expected_line = shipped_line(text, lhs)
+                    except StopIteration:
+                        self.fail(f"shipped {profile} startup carries no {lhs} line")
+                    self.assertIn(f"{expected_line}\n", startup)
+                summary = "\n".join(plan.summary)
+                line = [line for line in plan.summary if "MTP width policy" in line][0]
+                self.assertIn(
+                    f"MTP width policy: recipe default {note} {expected})", line
+                )
+                # An implicit answer claims no capacity pair, no policy file and
+                # no launch flag: the reviewer's v3.2.2 case reads this line as
+                # 'the recipe decides', never as fixed-w4 at 7/36.
+                self.assertNotIn("--speculative", line)
+                self.assertNotIn("requests", line)
+                self.assertNotIn("slots", line)
+                self.assertNotIn("adaptive-next", line)
 
     def test_a_saved_image_pin_survives_regeneration(self):
         # An operator who pinned a release keeps it: re-saving preserves the
@@ -3862,6 +4203,95 @@ class ContainerLaunchGenerationTests(FixtureMixin):
             self.generated(blank_other)[self.base / "launch out" / "run.sh"],
         )
 
+    def test_an_existing_folder_is_inspected_as_it_was_generated(self):
+        # A generated folder publishes what its own run.sh forwards, so --check on
+        # an existing folder reads those two lines and nothing else: a folder made
+        # with Live off stays off however the shell looks today, and a folder made
+        # with the pair stays configured even after the export is gone.
+        url = "wss://grafana.example.org/api/live/push/pennyroyal"
+        # The shlex form is the one the launcher writes, not a shell word.
+        token_file = "/run/secrets/grafana-live token"
+        values = self.base_values()
+        off = self.regenerate(values)
+        reloaded = self.container_plan(values, environ={pc.GRAFANA_LIVE_URL_KEY: url})
+        self.assertEqual(reloaded.env[pc.GRAFANA_LIVE_URL_KEY], "")
+        self.assertIn("Grafana Live: off", "\n".join(reloaded.summary))
+        shutil.rmtree(off.launch_dir, ignore_errors=True)
+
+        with_pair = self.regenerate(
+            {
+                **values,
+                pc.GRAFANA_LIVE_URL_KEY: url,
+                pc.GRAFANA_LIVE_TOKEN_FILE_KEY: token_file,
+            }
+        )
+        run_sh = dict(pc.container_launch_files(with_pair))[
+            with_pair.launch_dir / "run.sh"
+        ]
+        self.assertIn("  -e PENNY_GRAFANA_LIVE_URL=" + url, run_sh)
+        self.assertIn(
+            "  -e 'PENNY_GRAFANA_LIVE_TOKEN_FILE=/run/secrets/grafana-live token'",
+            run_sh,
+        )
+        again = self.container_plan(values)
+        self.assertEqual(again.env[pc.GRAFANA_LIVE_URL_KEY], url)
+        self.assertEqual(again.env[pc.GRAFANA_LIVE_TOKEN_FILE_KEY], token_file)
+        self.assertEqual(
+            again.origins[pc.GRAFANA_LIVE_URL_KEY], "generated launch files"
+        )
+        self.assertIn("Grafana Live: configured", "\n".join(again.summary))
+        # A new save is still judged on its own answers, not on the folder it is
+        # about to leave behind: the same settings name no destination here, while
+        # the check of the folder that exists above reports the pair frozen in it.
+        proposal = self.container_plan(values, adopt_generated=False)
+        self.assertNotIn(pc.GRAFANA_LIVE_URL_KEY, proposal.env)
+        self.assertIn("Grafana Live: off", "\n".join(proposal.summary))
+        shutil.rmtree(with_pair.launch_dir, ignore_errors=True)
+
+    def test_the_live_pair_reaches_the_generated_launch_and_compose_too(self):
+        # The container route is the same pass-through with one more hop: run.sh
+        # has to name both values, because nothing reads the settings file when
+        # the container starts. The secret is not one of them -- the file is
+        # mounted by the operator's own override, so this file grows no mount,
+        # no service and no port for it.
+        pair = {
+            pc.GRAFANA_LIVE_URL_KEY: (
+                "wss://grafana.example.org/api/live/push/pennyroyal"
+            ),
+            pc.GRAFANA_LIVE_TOKEN_FILE_KEY: "/run/secrets/grafana-live.token",
+        }
+        files = self.generated(self.container_plan({**self.base_values(), **pair}))
+        run_sh = files[self.base / "launch out" / "run.sh"]
+        self.assertIn(
+            f"  -e {pc.GRAFANA_LIVE_URL_KEY}={pair[pc.GRAFANA_LIVE_URL_KEY]}", run_sh
+        )
+        self.assertIn(
+            "  -e PENNY_GRAFANA_LIVE_TOKEN_FILE=/run/secrets/grafana-live.token", run_sh
+        )
+        # The mounted startup script never names the pair (the frontend reads it
+        # out of the container environment), so the file an operator edits is the
+        # file that shipped.
+        startup = files[
+            self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
+        ]
+        self.assertNotIn("GRAFANA_LIVE", startup)
+        # An ordinary save writes no Grafana-shaped argument at all.
+        plain = self.generated(self.container_plan(self.base_values()))[
+            self.base / "launch out" / "run.sh"
+        ]
+        self.assertNotIn("GRAFANA_LIVE", plain)
+        # The manual Compose route forwards both names, empty by default, and the
+        # native example file documents the pair commented out.
+        compose = (ROOT / pc.COMPOSE_RELPATH).read_text()
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertIn(f"{name}: ${{{name}:-}}", compose)
+        example = (
+            ROOT / "configs" / "pennyroyal" / "pennyroyal.env.example"
+        ).read_text()
+        self.assertIn("#PENNY_GRAFANA_LIVE_URL=wss://", example)
+        self.assertIn("#PENNY_GRAFANA_LIVE_TOKEN_FILE=/etc/", example)
+        self.assertIn("configs/pennyroyal/GRAFANA-LIVE.md", example)
+
     def test_a_saved_key_nothing_reads_is_named_not_promise(self):
         # plan.env carries unknown keys for the native launcher; in the
         # container they cannot silently become part of the launch.
@@ -4210,6 +4640,126 @@ class BuildEnvTests(unittest.TestCase):
         )
         values = dict(line.split("=", 1) for line in run.stdout.splitlines())
         self.assertEqual(values["TORCH_CUDA_ARCH_LIST"], "12.0")
+
+
+class GrafanaLiveValidationTests(unittest.TestCase):
+    """The two contract names, the rules the Rust publisher applies, and no echo."""
+
+    def check(self, name: str, value: str) -> str:
+        return pc.validate_value(pc.specs_for("native")[name], value, "test")
+
+    def refused(self, name: str, value: str) -> str:
+        with self.assertRaises(pc.ConfigError) as caught:
+            self.check(name, value)
+        return str(caught.exception)
+
+    def test_blank_means_off_and_is_not_a_refusal(self):
+        # Every one of these settings is optional: the empty value is the switch,
+        # not a mistake, and it normalizes to nothing at all.
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertEqual(self.check(name, ""), "")
+
+    def test_a_push_destination_is_a_plain_live_url(self):
+        for good in (
+            "wss://grafana.example.org/api/live/push/pennyroyal",
+            "ws://localhost:3000/api/live/push/pennyroyal",
+            # A reverse-proxy prefix in front of the fixed route is the operator's.
+            "wss://host.example:8443/grafana/api/live/push/pennyroyal",
+            "wss://[::1]:3000/api/live/push/stream-1",
+            # A link-local address with a percent-encoded zone id is a local one.
+            "ws://[fe80::1%25eth0]/api/live/push/a_b-C9",
+        ):
+            with self.subTest(value=good):
+                self.assertEqual(self.check(pc.GRAFANA_LIVE_URL_KEY, good), good)
+
+    def test_a_push_destination_carries_no_credential_and_no_junk(self):
+        for junk in (
+            # The two schemes a copy-paste from an address bar produces.
+            "https://grafana.example.org/api/live/push/pennyroyal",
+            "wss:/grafana.example.org/api/live/push/pennyroyal",
+            # The route, with an id and without one.
+            "wss://grafana.example.org/api/live/push",
+            "wss://grafana.example.org/api/live/push/",
+            # A credential in each of the three places it tends to land.
+            "wss://token:secret@host/api/live/push/pennyroyal",
+            "wss://host/api/live/push/pennyroyal?token=abc",
+            "wss://host/api/live/push/pennyroyal#abc",
+            # A stream id of letters, digits, '-' and '_' only: a dotted id and a
+            # second segment both die at the publisher, so they die here.
+            "wss://host/api/live/push/pennyroyal.prod",
+            "wss://host/api/live/push/a/b",
+            "wss://host/api/live/push/café",
+            # A port that is not a port: words, zero, a leading zero, too many digits.
+            "wss://host:port/api/live/push/pennyroyal",
+            "wss://host:0/api/live/push/pennyroyal",
+            "wss://host:08443/api/live/push/pennyroyal",
+            "wss://host:999999/api/live/push/pennyroyal",
+            # Not one address, the wrong route, an upper-cased scheme, padding.
+            "wss://host/api/live/push/a b",
+            "wss://host/other/path",
+            "http://[::1]",
+            "WSS://host/api/live/push/pennyroyal",
+            " wss://host/api/live/push/pennyroyal",
+            "   ",
+        ):
+            with self.subTest(value=junk):
+                self.assertRaises(
+                    pc.ConfigError, self.check, pc.GRAFANA_LIVE_URL_KEY, junk
+                )
+
+    def test_the_token_setting_names_a_file_and_not_the_token(self):
+        for good in (
+            "/run/secrets/grafana-live.token",
+            "/var/lib/pennyroyal/live token",
+        ):
+            with self.subTest(value=good):
+                self.assertEqual(self.check(pc.GRAFANA_LIVE_TOKEN_FILE_KEY, good), good)
+        for junk in (
+            # The value pasted where the path belongs, in both shapes it ships in.
+            "gglc_1abcdef2345678",
+            "1:abcdef1234567890",
+            # A path the runtime would resolve against whatever directory it
+            # starts in, and a '~' no shell is going to expand for it.
+            "grafana-live.token",
+            "run/secrets/grafana-live.token",
+            "~/grafana-live.token",
+            # Padding is a different file than the one that was typed.
+            " /run/secrets/grafana-live.token ",
+            "two\nlines",
+        ):
+            with self.subTest(value=junk):
+                self.assertRaises(
+                    pc.ConfigError, self.check, pc.GRAFANA_LIVE_TOKEN_FILE_KEY, junk
+                )
+
+    def test_a_refusal_never_shows_the_value_it_refused(self):
+        # A refused Live value is likely to BE the secret, and the same words are
+        # printed to a terminal, written to a log and pasted into an issue.
+        secret = "SENTINELcredential"
+        for name, junk in (
+            (pc.GRAFANA_LIVE_URL_KEY, f"wss://user:{secret}@host/api/live/push/x"),
+            (pc.GRAFANA_LIVE_URL_KEY, f"wss://host/api/live/push/x?token={secret}"),
+            (pc.GRAFANA_LIVE_URL_KEY, f" wss://host/api/live/push/x {secret}"),
+            (pc.GRAFANA_LIVE_TOKEN_FILE_KEY, secret),
+            (pc.GRAFANA_LIVE_TOKEN_FILE_KEY, f"1:{secret}"),
+            (pc.GRAFANA_LIVE_TOKEN_FILE_KEY, f"/run/secrets/{secret} "),
+        ):
+            with self.subTest(name=name, value=junk):
+                self.assertNotIn(secret, self.refused(name, junk))
+
+    def test_both_names_are_named_in_their_own_refusal_without_a_default(self):
+        # Off by default is not a default this utility writes: nothing saved is
+        # nothing exported, and neither question belongs in a first run.
+        import penny_setup as ps
+
+        for name in pc.GRAFANA_LIVE_KEYS:
+            self.assertIn(name, self.refused(name, "nonsense"))
+            for mode in ("native", "container"):
+                spec = pc.specs_for(mode)[name]
+                self.assertTrue(spec.advanced, name)
+                self.assertEqual(spec.default, "", name)
+            self.assertNotIn(name, ps.ordered_names("native"))
+            self.assertNotIn(name, ps.ordered_names("container"))
 
 
 if __name__ == "__main__":

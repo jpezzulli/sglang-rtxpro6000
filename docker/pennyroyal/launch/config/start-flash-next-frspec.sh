@@ -60,20 +60,27 @@ PENNY_MM_PREPROCESS_CACHE_SIZE_MB=
 # storage-backend argument, and no data removal. run.sh decides separately
 # whether /nixl is mounted; the two choices have to agree.
 NIXL=on
-# Flash-Next request/state capacity; the qualified pair is 4 requests/24 slots.
-# No KV cap is requested here: the pool is sized from the memory the engine
-# profiles. To cap it, give MAX_TOTAL_TOKENS a positive, page-64-aligned value
-# either below or as '-e MAX_TOTAL_TOKENS=...' in run.sh; a setting in this file
+# Flash-Next request/state capacity. Blank leaves the pair to the image's
+# topology resolution: the FR-Spec single-GPU default is 7 requests and 36
+# slots, every other topology stays 4/24, and an image predating the
+# resolution reads the blanks as 4/24, the pair this file always shipped.
+# Fill the lines in to choose your own. No KV cap is requested here: the pool
+# is sized from the memory the engine profiles. To cap it, give
+# MAX_TOTAL_TOKENS a positive, page-64-aligned value either below or as
+# '-e MAX_TOTAL_TOKENS=...' in run.sh; a setting in this file
 # wins over that argument.
-MAX_RUNNING_REQUESTS=4
-MAX_MAMBA_CACHE_SIZE=24
+MAX_RUNNING_REQUESTS=
+MAX_MAMBA_CACHE_SIZE=
 # Native-MTP width policy: tiered (block 8 at one running request, block 4 at
 # two or more), adaptive (the v3.0.2 policy: block 4 or 8 at one request under
 # the existing hold, block 4 at two or more) or fixed-w4 (block 4 at every
-# concurrency). This line decides the policy, the same way the lines around it
-# decide capacity: change it here (or save it with ./configure-penny --container,
+# concurrency). Blank leaves the choice to the same image resolution: the
+# single-GPU FR-Spec launch is selected at fixed-w4, every other launch stays
+# tiered, and an image predating the resolution reads the blank as tiered.
+# This line decides the policy, the same way the lines around it decide
+# capacity: change it here (or save it with ./configure-penny --container,
 # which writes your choice into this file) and restart.
-PENNY_MTP_POLICY=tiered
+PENNY_MTP_POLICY=
 # ----------------------------------------------------------------------------
 
 export NUMPY_MADVISE_HUGEPAGE=0
@@ -146,6 +153,20 @@ if [[ "$NIXL" == on ]]; then
   writable_dirs+=("$NIXL_STORAGE_BASE")
 fi
 
+# The image resolves the blank capacity and width settings above, before the
+# shared capacity file and the policy selector read them: single-GPU FR-Spec
+# takes its own pair and width, every other call keeps the fallbacks those
+# files state, an image predating the helper falls back from blank to 4/24
+# tiered, and values stated in this file are honored as by anything else. The
+# topology is validated here, ahead of every file whose answer it decides.
+if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+  echo "TP_SIZE must be a positive integer" >&2
+  exit 1
+fi
+source "$IMAGE_CONFIGS/qfn-execution.sh"
+if declare -F pennyroyal_frspec_tp1_defaults > /dev/null; then
+  pennyroyal_frspec_tp1_defaults "$TP_SIZE"
+fi
 source "$IMAGE_CONFIGS/chat-template.sh"
 source "$IMAGE_CONFIGS/request-capacity.sh"
 source "$IMAGE_CONFIGS/reasoning-effort.sh"
@@ -171,10 +192,11 @@ pennyroyal_version_banner
 # proposals and must never silently reuse this representation's cache namespace.
 TOKEN_MAP="$IMAGE_CONFIGS/frspec/flash-next-64k.pt"
 # The approved Next width policy ships as an ordinary --speculative-adaptive-config
-# file. PENNY_MTP_POLICY names it in the settings block above — tiered (the
-# qualified default: W8 = steps 7 at C1, W4 = steps 3 at every batch of two or
-# more), adaptive (the v3.0.2 policy, whose C1 candidates move under the existing
-# hold and backoff) or fixed-w4 (steps 3 everywhere) — and the same setting
+# file. PENNY_MTP_POLICY names it in the settings block above — tiered (W8 =
+# steps 7 at C1, W4 = steps 3 at every batch of two or more, the selector's own
+# fallback), adaptive (the v3.0.2 policy, whose C1 candidates move under the
+# existing hold and backoff) or fixed-w4 (steps 3 everywhere, the image's
+# single-GPU FR-Spec default for a blank line) — and the same setting
 # selects the launch maximum that can carry it, because a candidate wider than
 # the launch width is refused, not resized, under captured graphs. The wider
 # launch states keep the BS1 decode bucket, which the default spec-decode
@@ -184,16 +206,12 @@ source "$IMAGE_CONFIGS/mtp-policy.sh"
 
 CONTEXT_LENGTH=524288
 PAGE_SIZE=64
-if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
-  echo "TP_SIZE must be a positive integer" >&2
-  exit 1
-fi
 # Select the qualified Flash-Next execution paths (TP-aware; see the helper). This
 # call site is the one the two-card report measured, so it names its profile: that
 # is what claims the TP2 SM12x runner, the four wide levers and the 0.94 fraction as
 # one set, and the plain NEXTN startup file beside it passes nothing and keeps the
-# policy it always had.
-source "$IMAGE_CONFIGS/qfn-execution.sh"
+# policy it always had. The file itself was read above, where the blank settings
+# needed answering first.
 pennyroyal_select_wide_verify "$TP_SIZE" frspec
 # An image only carries the launch code it was built with, and the helper here is the
 # image's. An image published before the expert-scale selector resolves that selection
@@ -223,6 +241,14 @@ if declare -F pennyroyal_frspec_mem_fraction > /dev/null; then
   pennyroyal_frspec_mem_fraction "$TP_SIZE"
 else
   export PENNY_MEM_FRACTION_STATIC=0.97
+fi
+# The tested internal group and its two extra arguments belong to the one
+# eligible launch -- TP1 with the packed runner and the fixed W4 width, as just
+# resolved -- and to nothing else. An image predating the helper exports
+# nothing and appends nothing, and values exported ahead of this file survive.
+PENNY_FRSPEC_TESTED_ARGS=()
+if declare -F pennyroyal_frspec_tested_settings > /dev/null; then
+  pennyroyal_frspec_tested_settings "$TP_SIZE"
 fi
 COMPUTE_DTYPE=bfloat16
 KV_DTYPE=fp8_e4m3
@@ -452,7 +478,8 @@ launch_args=(serve \
   # way the qualified configs/pennyroyal/serve-flash-next-frspec.sh recipe does: the
   # SM12x NVFP4 CuTe-DSL kernel at TP1 and at TP2, the incumbent CUTLASS kernel
   # above TP2 or when explicitly selected at TP2. The static fraction comes
-  # from the same helper: 0.94 on the two-rank launch, 0.97 everywhere else. The
+  # from the same helper: 0.94 on the two-rank launch, 0.97 as the candidate
+  # default on the single device and 0.97 on every wider topology. The
   # unquantized NEXTN draft keeps flashinfer_cutlass through the runtime's own
   # default.
   --moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND" \
@@ -464,6 +491,8 @@ launch_args=(serve \
   --chat-template "$CHAT_TEMPLATE" --image-processor-backend "$IMAGE_PROCESSOR_BACKEND" \
   "${PENNY_MM_PREPROCESS_CACHE_ARGS[@]}" \
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+  # The thinking-filter and cache-report arguments of the tested selection only.
+  "${PENNY_FRSPEC_TESTED_ARGS[@]}" \
   --enable-request-time-stats-logging --enable-metrics \
   --default-chat-template-kwargs "$DEFAULT_CHAT_TEMPLATE_KWARGS" \
   --speculative-algorithm NEXTN --speculative-num-steps "$PENNY_MTP_SPEC_STEPS" \
