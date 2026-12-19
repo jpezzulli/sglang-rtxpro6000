@@ -1060,6 +1060,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 and processed_messages.prompt_ids
             ):
                 prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
+            elif processed_messages.prompt_ids_reusable:
+                # Text-only prompt on a multimodal-capable model: the ids are
+                # already encoded, don't send the prompt back for a second one.
+                prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
             else:
                 prompt_kwargs = {"text": processed_messages.prompt}
         else:
@@ -1264,6 +1268,7 @@ class OpenAIServingChat(OpenAIServingBase):
         """Apply Jinja chat template"""
         prompt = ""
         prompt_ids = []
+        prompt_ids_reusable = False
         openai_compatible_messages = []
         image_data = []
         video_data = []
@@ -1480,7 +1485,24 @@ class OpenAIServingChat(OpenAIServingBase):
                     prompt_ids, assistant_prefix
                 )
 
-            if is_multimodal:
+            # TokenizerManager would encode the decoded prompt into exactly
+            # these ids when the chat template's own tokenizer adds no specials
+            # (it already emits them) and nothing was appended after the
+            # template output, so a plain-text Flash-Next prompt goes through as
+            # ids and skips the decode plus the second encode. Real media, the
+            # custom encoders, other models, a swapped tokenizer and
+            # continue_final_message (whose prefix is encoded on its own and
+            # re-joins the prompt text) keep the decoded-text route.
+            prompt_ids_reusable = bool(
+                is_multimodal
+                and prompt_ids
+                and self.chat_encoding_spec is None
+                and not request.continue_final_message
+                and not (image_data or video_data or audio_data or modalities)
+                and not self._tokenizer_auto_adds_specials
+                and self._qualifies_flash_next_prompt_reuse()
+            )
+            if is_multimodal and not prompt_ids_reusable:
                 prompt = self.tokenizer_manager.tokenizer.decode(prompt_ids)
 
         stop = request.stop
@@ -1496,7 +1518,19 @@ class OpenAIServingChat(OpenAIServingBase):
             audio_data=audio_data,
             modalities=modalities,
             stop=stop,
+            prompt_ids_reusable=prompt_ids_reusable,
         )
+
+    def _qualifies_flash_next_prompt_reuse(self) -> bool:
+        """Only the qualified ModelOpt Flash-Next profile: this arch, serving a
+        multimodal model, with its own checkpoint tokenizer."""
+        if "Qwen4ExpForConditionalGeneration" not in (
+            self.tokenizer_manager.model_config.hf_config.architectures
+        ):
+            return False
+        config = self.tokenizer_manager.config_value
+        tokenizer_path = config("tokenizer_path")
+        return not tokenizer_path or tokenizer_path == config("model_path")
 
     def _apply_conversation_template(
         self,

@@ -655,7 +655,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             ),
         )
 
-        if is_multimodal:
+        if is_multimodal and not processed_messages.prompt_ids_reusable:
             request_prompts = [processed_messages.prompt]
             engine_prompts = [processed_messages.prompt]
         else:
