@@ -79,12 +79,28 @@ RUN uv python install 3.12.13 \
 # hour of nvcc, and the parity check compares every installed version, naming NIXL
 # as the single entry this build still owes because its own step installs it.
 RUN export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG="0.5.19+g${SOURCE_REVISION:0:12}" \
-    && CARGO_TARGET_DIR=/tmp/penny-cargo uv pip install \
+    && SGLANG_BUILD_RUST_EXTS=_server CARGO_TARGET_DIR=/tmp/penny-cargo uv pip install \
       --python .venv/bin/python --no-deps --no-build-isolation-package sglang -e python \
     && rm -rf /tmp/penny-cargo \
     && .venv/bin/python scripts/pennyroyal/flashinfer/check_dependencies.py \
     && .venv/bin/python scripts/pennyroyal/dependency_parity.py check \
          --pending-source-build
+# The Rust tree core is the second half of the Rust runtime, and the editable
+# install above cannot build it: rust/mem-cache is its own cargo workspace, on a
+# different PyO3 and tch pin than the root workspace, so setup.py's workspace
+# discovery never sees it. This step compiles it against the torch already in this
+# venv, with the crate's own lock and its bundled 2.13 compatibility header, and
+# installs the shared object where
+# python/sglang/srt/mem_cache/rust_tree_core/extension.py looks for it, so the
+# serving image needs no Cargo at runtime and no source-tree build cache. The
+# install above is scoped with SGLANG_BUILD_RUST_EXTS=_server: the recipes never
+# select the gRPC encoder or the inkling multimodal bindings, so those two PyO3
+# modules stay out of the layer, and cargo still compiles sglang-mm, which _server
+# links as an rlib. Running this here, before the compile below, keeps a missing
+# crate or header from being discovered an hour into nvcc.
+RUN CARGO_TARGET_DIR=/tmp/penny-rust-tree .venv/bin/python \
+      scripts/pennyroyal/rust_tree/install.py \
+    && rm -rf /tmp/penny-rust-tree
 # Package the accepted FlashInfer SM120 source into the image's own FlashInfer
 # package and compile the fused-MoE module from those patched headers, exactly
 # as the native sequences do. The step hands nvcc the CUDAHOSTCXX above (g++-15)

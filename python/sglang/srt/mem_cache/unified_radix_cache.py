@@ -191,8 +191,11 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.
+        # Snapshot the resolved selection: it is fixed at construction, and
+        # init_hicache reads this instead of re-reading the mutable env.
+        self._tree_core_backend = envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.get()
         self.tree_core = create_tree_core(
-            name=envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.get(),
+            name=self._tree_core_backend,
             params=params,
             components=self.components,
         )
@@ -385,6 +388,19 @@ class UnifiedRadixCache(BasePrefixCache):
                     "--hicache-host-memory-mode buffer_only supports only "
                     "FULL/SWA unified trees; got components "
                     f"{sorted(ct.name for ct in self.tree_components)}."
+                )
+            if self._tree_core_backend == "rust":
+                # The buffer pipeline reads tree nodes through node_by_id,
+                # which the Rust TreeCore has not ported: refuse the pair
+                # here instead of throwing at the first buffer backup, after
+                # host pools and the storage backend are already mounted.
+                raise ValueError(
+                    "--hicache-host-memory-mode buffer_only is not supported "
+                    "with SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=rust: the "
+                    "buffer pipeline is not ported to the Rust TreeCore. "
+                    "Use the ordinary cache mode (the default "
+                    "--hicache-host-memory-mode cache) or the python tree "
+                    "core backend."
                 )
         from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
             attach_hybrid_pool_to_unified_cache,
@@ -1325,7 +1341,7 @@ class UnifiedRadixCache(BasePrefixCache):
         written = 0
         for node_id in action.node_ids:
             if not write_back and (
-                self.tree_core.node_by_id(node_id).write_through_pending_id is not None
+                self.tree_core.write_through_pending_id(node_id) is not None
             ):
                 # A backup for this node is already in flight (overlapping
                 # chain actions reach it again); its ack publishes the host
