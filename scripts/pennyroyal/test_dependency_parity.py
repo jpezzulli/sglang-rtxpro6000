@@ -444,7 +444,7 @@ class DependencyParityTests(unittest.TestCase):
         self.assertEqual(MANIFEST["qualified"]["interpreter"], ".venv/bin/python")
         self.assertEqual(
             MANIFEST["qualified"]["sglang_source"],
-            "d382c2f0ba6fac32e8fd5482de5ed35e000e2d80",
+            "50338b41558e54983a5a6aaf5753d603c460a5c0",
         )
         additions = sum(
             1
@@ -602,7 +602,7 @@ class DependencyParityTests(unittest.TestCase):
         )
         self.assertEqual(
             QUALIFIED["sglang_source"],
-            "d382c2f0ba6fac32e8fd5482de5ed35e000e2d80",
+            "50338b41558e54983a5a6aaf5753d603c460a5c0",
         )
         self.assertEqual(MODULE.ACCEPTED_HUMMING_INSTALLED, "0.1.10")
         self.assertEqual(

@@ -6,7 +6,7 @@
   "inspected": "2026-12-18",
   "python": "3.12.13",
   "platform": "linux-x86_64",
-  "sglang_source": "d382c2f0ba6fac32e8fd5482de5ed35e000e2d80",
+  "sglang_source": "50338b41558e54983a5a6aaf5753d603c460a5c0",
   "distributions": 232,
   "package_list_sha256": "b24f8b6f3d8b98953ea9478042b1ac03bf9751f1184f759b79780524130ebf22",
   "note": "Paths are relative to the native install root. The 3.3 qualification imported the checkout named by sglang_source. The SHA-256 covers the native pip list capture. All shared dependency pins match 3.2.2."
