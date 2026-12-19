@@ -1,8 +1,11 @@
 """Focused GHCR download archive tests; no network calls."""
+import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 scripts = Path(__file__).parent
 spec = importlib.util.spec_from_file_location('package_archive', scripts / 'archive_package_downloads.py')
@@ -160,6 +163,28 @@ class PackageArchiveTests(unittest.TestCase):
         self.assertIn('Package total downloads', summary)
         self.assertIn('not unique users', summary)
         self.assertNotIn('unique downloaders', summary)
+
+    def test_pre_rename_history_appends_under_new_slug_and_unrelated_is_rejected(self):
+        collected = p.collect(index(), fetch=lambda url: version())
+        history, _ = p.merge(None, collected, index(), '2026-09-16T12:21:06Z')
+        self.assertEqual(history['repository'], 'jpezzulli/sglang-rtxpro6000')
+        try:
+            with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'jpezzulli/pennyroyal'}):
+                self.assertEqual(p.resolve_repository(), 'jpezzulli/pennyroyal')
+            p.validate_history(history)  # immutable old metadata stays readable
+            revised = p.collect(index(200, 82), history, fetch=lambda url: version(82))
+            history, _ = p.merge(history, revised, index(200, 82), '2026-09-17T00:17:00Z')
+            self.assertEqual(history['repository'], 'jpezzulli/pennyroyal')
+            self.assertEqual(history['days']['2026-09-16']['total_downloads'], 189)
+            self.assertEqual(history['first_collected_at'], '2026-09-16T12:21:06Z')
+            for bad in ('mallory/sglang-rtxpro6000', 'jpezzulli/unrelated'):
+                unrelated = copy.deepcopy(history)
+                unrelated['repository'] = bad
+                with self.subTest(repository=bad), self.assertRaises(p.ArchiveError):
+                    p.validate_history(unrelated)
+        finally:
+            os.environ['GITHUB_REPOSITORY'] = 'jpezzulli/sglang-rtxpro6000'
+            p.resolve_repository()
 
 
 if __name__ == '__main__':

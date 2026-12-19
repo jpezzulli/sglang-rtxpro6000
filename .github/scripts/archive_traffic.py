@@ -14,7 +14,13 @@ import sys
 import urllib.error
 import urllib.request
 
-REPOSITORY = 'jpezzulli/sglang-rtxpro6000'
+# The one authorized repository (GitHub id 1345516815, owned by jpezzulli) under
+# its pre-rename and planned post-rename slugs. Old archive files keep whichever
+# slug they were written with; both are the same repository and readable forever.
+REPOSITORY_ID = 1345516815
+REPOSITORY_OWNER = 'jpezzulli'
+AUTHORIZED_REPOSITORIES = ('jpezzulli/sglang-rtxpro6000', 'jpezzulli/pennyroyal')
+REPOSITORY = AUTHORIZED_REPOSITORIES[0]
 BRANCH = 'traffic-history'
 LAUNCH = '2026-08-24'
 API_VERSION = '2022-11-28'
@@ -70,6 +76,19 @@ class API:
 def require(condition, message):
     if not condition:
         raise ArchiveError(message)
+
+
+def resolve_repository():
+    """Bind this process to the authorized repository's actual slug, renamed or not."""
+    global REPOSITORY
+    REPOSITORY = os.environ.get('GITHUB_REPOSITORY', '')
+    require(REPOSITORY in AUTHORIZED_REPOSITORIES, 'Unexpected repository')
+    return REPOSITORY
+
+
+def repository():
+    """The slug bound to this process; dependent collectors import this call-time."""
+    return REPOSITORY
 
 
 def dates(start, end):
@@ -137,7 +156,11 @@ def metadata(stamp):
 
 def validate_history(history):
     for key, expected in metadata(history.get('collected_at')).items():
+        if key == 'repository':
+            continue
         require(history.get(key) == expected, f'History metadata mismatch: {key}')
+    require(history.get('repository') in AUTHORIZED_REPOSITORIES,
+            'History metadata mismatch: repository')
     require(isinstance(history.get('collected_at'), str) and
             re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', history['collected_at']),
             'Invalid history collection timestamp')
@@ -163,6 +186,9 @@ def normalized_repository_metrics(raw):
 def repository_metrics(raw):
     """Keep the public adoption counters separate from traffic measurements."""
     require(isinstance(raw, dict), 'Malformed repository metrics response')
+    require(raw.get('id') == REPOSITORY_ID and isinstance(raw.get('owner'), dict)
+            and raw['owner'].get('login') == REPOSITORY_OWNER,
+            'Repository identity mismatch')
     return normalized_repository_metrics({'stars': raw.get('stargazers_count'),
                                           'forks': raw.get('forks_count')})
 
@@ -181,7 +207,8 @@ def metric_timestamp(value, label):
 def validate_repository_metrics_history(history):
     require(isinstance(history, dict), 'Malformed repository metrics history')
     require(history.get('schema_version') == SCHEMA_VERSION, 'Repository metrics schema mismatch')
-    require(history.get('repository') == REPOSITORY, 'Repository metrics repository mismatch')
+    require(history.get('repository') in AUTHORIZED_REPOSITORIES,
+            'Repository metrics repository mismatch')
     require(history.get('launch_date') == LAUNCH, 'Repository metrics launch date mismatch')
     require(history.get('api_version') == API_VERSION, 'Repository metrics API version mismatch')
     for field in ('first_collected_at', 'collected_at'):
@@ -427,8 +454,11 @@ def main():
         archive(api, raw, bodies, stamp, 'operator gh OAuth (initial seed only)',
                 seed=True, original_metadata=meta)
         return
-    require(os.environ.get('GITHUB_REPOSITORY') == REPOSITORY, 'Unexpected repository')
+    resolve_repository()
     api = API(os.environ.get('GITHUB_TOKEN'))
+    # One request to the repository root proves the resolved slug is the authorized
+    # repository (stable id and owner) before any traffic read or archive write.
+    current_metrics = collect_repository_metrics(api)
     auth = 'GITHUB_TOKEN'
     # Exercise the built-in token against all four actual endpoints. A separate
     # operator-authorized token is used only for traffic reads after a permission rejection.
@@ -454,7 +484,7 @@ def main():
         raw = {kind: json.loads(body) for kind, body in bodies.items()}
         validate(raw)
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-    archive(api, raw, bodies, stamp, auth, collect_repository_metrics(api))
+    archive(api, raw, bodies, stamp, auth, current_metrics)
 
 
 if __name__ == '__main__':

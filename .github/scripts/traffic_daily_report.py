@@ -9,7 +9,8 @@ import sys
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from traffic_watchdog import GitHub, now, required_cutoff, timestamp
+from traffic_watchdog import (AUTHORIZED_REPOSITORIES, GitHub, now, required_cutoff,
+                              timestamp)
 
 
 def require(condition, message):
@@ -91,9 +92,11 @@ def read_documents(github, tree_sha, required_paths):
     return documents
 
 
-def validate_document(value, repository, label):
+def validate_document(value, label):
     require(isinstance(value, dict), f'Invalid {label} document')
-    require(value.get('repository') == repository and value.get('schema_version') == 1,
+    # Both slugs of the one authorized repository are valid; the pre-rename
+    # slug names immutable files written before GitHub redirected the name.
+    require(value.get('repository') in AUTHORIZED_REPOSITORIES and value.get('schema_version') == 1,
             f'Invalid {label} archive identity/schema')
     require(isinstance(value.get('days'), dict) and value['days'], f'Empty {label} archive')
     timestamp(value.get('collected_at'))
@@ -158,7 +161,7 @@ def read_snapshot(github, head, traffic, today):
                          and entry['path'].startswith(prefix)), key=lambda entry: entry['path'])
     require(candidates, f'No traffic snapshot matches collection {collected_at}')
     snapshot = decode_blob(github, candidates[-1]['sha'], 'traffic snapshot')
-    require(isinstance(snapshot, dict) and snapshot.get('repository') == github.repository
+    require(isinstance(snapshot, dict) and snapshot.get('repository') in AUTHORIZED_REPOSITORIES
             and snapshot.get('schema_version') == 1, 'Invalid traffic snapshot identity/schema')
     require(snapshot.get('collected_at') == collected_at,
             'Traffic snapshot does not match the current collection')
@@ -192,7 +195,7 @@ def read_current(github, branch):
     hf = documents['huggingface-downloads.json']
     for name, value in [('traffic', traffic), ('package', package), ('repository metrics', metrics),
                         ('Hugging Face', hf)]:
-        validate_document(value, github.repository, name)
+        validate_document(value, name)
     coverage = traffic.get('coverage')
     require(isinstance(coverage, dict) and coverage.get('complete_through_latest_exposed') is True and
             coverage.get('missing_dates_through_latest_exposed') == [],
@@ -225,7 +228,7 @@ def read_baseline(github, head, collected_at, launch, days):
         'daily.json': True, 'package-downloads.json': False, 'repository-metrics.json': False,
         'huggingface-downloads.json': False})
     daily = documents['daily.json']
-    validate_document(daily, github.repository, 'baseline traffic')
+    validate_document(daily, 'baseline traffic')
     require(timestamp(daily['collected_at']) < timestamp(collected_at),
             'Baseline collection is not older than the current collection')
     coverage = daily.get('coverage')
@@ -240,7 +243,7 @@ def read_baseline(github, head, collected_at, launch, days):
             'Current archive dropped dates retained by the baseline commit')
     for name in ('package-downloads.json', 'repository-metrics.json', 'huggingface-downloads.json'):
         if documents[name] is not None:
-            validate_document(documents[name], github.repository, f'baseline {name}')
+            validate_document(documents[name], f'baseline {name}')
     return {'collected_at': daily['collected_at'], 'daily': daily,
             'package': documents['package-downloads.json'],
             'metrics': documents['repository-metrics.json'],
@@ -256,6 +259,8 @@ def span(days):
 
 
 def report(github, branch):
+    require(github.repository in AUTHORIZED_REPOSITORIES,
+            'Report target is not the authorized repository')
     head, traffic, package, metrics, hf, snapshot = read_current(github, branch)
     today = now().date()
     through = traffic['coverage']['through_date']

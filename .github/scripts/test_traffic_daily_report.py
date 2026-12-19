@@ -226,6 +226,25 @@ class DailyReportTests(unittest.TestCase):
         for noise in ('WARNING', 'stale', 'frozen', 'Archive commit', 'schema', 'API'):
             self.assertNotIn(noise, body)
 
+    def test_pre_rename_documents_report_under_new_slug(self):
+        # After the rename the runtime slug is new while every older immutable
+        # file still carries the pre-rename slug; the report must read them all.
+        github = standard_github()
+        github.repository = 'jpezzulli/pennyroyal'
+        body, values, _ = r.report(github, 'traffic-history')
+        self.assertEqual(values['views'], 9179)
+        self.assertIn('https://github.com/jpezzulli/pennyroyal/tree/traffic-history', body)
+
+    def test_unrelated_report_target_or_document_is_rejected(self):
+        github = standard_github()
+        github.repository = 'mallory/pennyroyal'
+        with self.assertRaises(RuntimeError):
+            r.report(github, 'traffic-history')
+        github = standard_github()
+        github.blobs['head/daily.json']['repository'] = 'mallory/sglang-rtxpro6000'
+        with self.assertRaises(RuntimeError):
+            r.report(github, 'traffic-history')
+
     def test_snapshot_prelaunch_rows_stay_outside_lifetime_totals(self):
         daily = head_documents()['daily.json']
         snapshots = {SNAPSHOT_PATH: snapshot_document(

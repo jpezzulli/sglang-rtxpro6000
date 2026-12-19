@@ -228,7 +228,7 @@ class WatchdogTests(unittest.TestCase):
 
     def test_api_distinguishes_not_found_from_auth_errors(self):
         from types import SimpleNamespace
-        g = w.GitHub('test/repo', 'archive-traffic.yml')
+        g = w.GitHub('jpezzulli/pennyroyal', 'archive-traffic.yml')
         for status, error in [('404', w.MissingRunResource), ('403', RuntimeError), ('401', RuntimeError)]:
             result = SimpleNamespace(returncode=1, stdout='HTTP/2.0 ' + status + ' Error\n\n{}')
             with patch.object(g, 'command', return_value=result), self.assertRaises(error):
@@ -261,7 +261,7 @@ class WatchdogTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     g.command(['workflow', 'run', 'x'])
                 run.assert_not_called()
-        g = w.GitHub('test/repo', 'archive-traffic.yml')
+        g = w.GitHub('jpezzulli/pennyroyal', 'archive-traffic.yml')
         with patch.object(w.subprocess, 'run', return_value=ok) as run:
             g.command(['api', 'repos/test/repo'])
         self.assertEqual(run.call_args.kwargs['timeout'], 60)
@@ -517,9 +517,9 @@ class DispatchPropagationTests(unittest.TestCase):
         self.assertEqual(g.dispatch_count, 0)
 
 
-def _traffic_blob():
+def _traffic_blob(repository='jpezzulli/pennyroyal'):
     import base64
-    doc = {'repository': 'test/repo', 'schema_version': 1,
+    doc = {'repository': repository, 'schema_version': 1,
            'collected_at': T.isoformat(),
            'coverage': {'through_date': '2026-09-05'},
            'days': {'2026-09-05': {'views': {'count': 1, 'uniques': 1},
@@ -527,19 +527,19 @@ def _traffic_blob():
     return {'encoding': 'base64', 'content': base64.b64encode(json.dumps(doc).encode()).decode()}
 
 
-def _package_blob():
+def _package_blob(repository='jpezzulli/pennyroyal'):
     import base64
-    doc = {'repository': 'test/repo', 'schema_version': 1,
+    doc = {'repository': repository, 'schema_version': 1,
            'collected_at': T.isoformat(),
            'days': {'2026-09-05': {'total_downloads': 1}}}
     return {'encoding': 'base64', 'content': base64.b64encode(json.dumps(doc).encode()).decode()}
 
 
-def _hf_blob(stamp=None, day=None):
+def _hf_blob(stamp=None, day=None, repository='jpezzulli/pennyroyal'):
     import base64
     moment = stamp or T.isoformat()
     day = day or moment[:10]
-    doc = {'repository': 'test/repo', 'schema_version': 1,
+    doc = {'repository': repository, 'schema_version': 1,
            'first_collected_at': moment, 'collected_at': moment,
            'days': {day: {'downloads_all_time': 100, 'downloads_last_30_days': 90,
                           'likes': 5, 'collected_at': moment}}}
@@ -555,7 +555,7 @@ class RealArchivePathTests(unittest.TestCase):
         self.state = Path(self.tmp.name)
 
     def gh(self, tree_entries, blobs):
-        g = w.GitHub('test/repo', 'archive-traffic.yml')
+        g = w.GitHub('jpezzulli/pennyroyal', 'archive-traffic.yml')
         def api(path):
             if path.startswith('git/ref/heads/'):
                 return {'object': {'sha': 'head'}}
@@ -682,6 +682,23 @@ class RealArchivePathTests(unittest.TestCase):
                  'hf': _hf_blob(day='2099-01-01')}
         with self.assertRaises(RuntimeError):
             self.gh(entries, blobs).archive('traffic-history')
+
+    def test_legacy_slug_documents_read_after_rename(self):
+        # History written under the pre-rename slug stays readable and current.
+        entries = [
+            {'path': 'daily.json', 'type': 'blob', 'sha': 'daily'},
+            {'path': 'package-downloads.json', 'type': 'blob', 'sha': 'pkg'},
+        ]
+        blobs = {'daily': _traffic_blob('jpezzulli/sglang-rtxpro6000'),
+                 'pkg': _package_blob('jpezzulli/sglang-rtxpro6000')}
+        result = self.gh(entries, blobs).archive('traffic-history')
+        self.assertEqual(result['through_date'], '2026-09-05')
+
+    def test_unrelated_repository_target_is_rejected_without_api_calls(self):
+        g = w.GitHub('mallory/pennyroyal', 'archive-traffic.yml')
+        g.api = lambda path: (_ for _ in ()).throw(AssertionError('no API call expected'))
+        with self.assertRaises(RuntimeError):
+            g.archive('traffic-history')
 
     def test_hf_missing_first_collected_at_cannot_be_marked_current(self):
         import base64

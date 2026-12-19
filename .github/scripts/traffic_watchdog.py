@@ -48,6 +48,10 @@ def required_cutoff(current):
 
 _EPOCH = '1970-01-01T00:00:00+00:00'
 
+# The one authorized repository (GitHub id 1345516815, owned by jpezzulli) under
+# its pre-rename and planned post-rename slugs; archive metadata may carry either.
+AUTHORIZED_REPOSITORIES = ('jpezzulli/sglang-rtxpro6000', 'jpezzulli/pennyroyal')
+
 # How long GitHub may take to surface a freshly dispatched run on both the
 # run-detail and Actions-listing endpoints before we treat it as truly absent.
 REGISTRATION_GRACE = dt.timedelta(minutes=15)
@@ -103,6 +107,8 @@ class GitHub:
         return json.loads(body)
 
     def archive(self, branch):
+        if self.repository not in AUTHORIZED_REPOSITORIES:
+            raise RuntimeError('Watchdog target is not the authorized repository')
         head = self.api('git/ref/heads/' + quote(branch, safe=''))['object']['sha']
         # Use Git blobs so a growing lifetime archive does not hit the Contents
         # API's one-megabyte inline-content limit. Pin all reads to one commit.
@@ -122,10 +128,10 @@ class GitHub:
             decoded[path] = json.loads(base64.b64decode(response['content']))
         traffic = decoded['daily.json']
         package = decoded['package-downloads.json']
-        if (traffic.get('repository') != self.repository or traffic.get('schema_version') != 1
+        if (traffic.get('repository') not in AUTHORIZED_REPOSITORIES or traffic.get('schema_version') != 1
                 or not isinstance(traffic.get('days'), dict) or not traffic['days']):
             raise RuntimeError('Canonical traffic archive identity/schema/days invalid')
-        if (package.get('repository') != self.repository or package.get('schema_version') != 1
+        if (package.get('repository') not in AUTHORIZED_REPOSITORIES or package.get('schema_version') != 1
                 or not isinstance(package.get('days'), dict) or not package['days']):
             raise RuntimeError('Canonical package archive identity/schema/days invalid')
         traffic_collected = timestamp(traffic['collected_at'])
@@ -139,7 +145,7 @@ class GitHub:
             if response.get('encoding') != 'base64' or not response.get('content'):
                 raise RuntimeError('Missing or malformed canonical archive: huggingface-downloads.json')
             hf = json.loads(base64.b64decode(response['content']))
-            if (hf.get('repository') != self.repository or hf.get('schema_version') != 1
+            if (hf.get('repository') not in AUTHORIZED_REPOSITORIES or hf.get('schema_version') != 1
                     or not isinstance(hf.get('days'), dict) or not hf['days']):
                 raise RuntimeError('Canonical Hugging Face archive identity/schema/days invalid')
             # A corrupt/timestamp-inconsistent HF document must not be marked
