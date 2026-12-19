@@ -42,9 +42,12 @@
 // AirTopPRenormApplyKernel<float> on the same counters for comparison, on all
 // rows including those identity rows.
 //
-// Build (no framework, no new dependency):
+// Build (no framework, no new dependency): the tested binary uses
+// --use_fast_math (its rcp.approx.ftz.f32 and add.ftz.f32 are what the
+// qualification compares);
 //   nvcc -O3 -arch=sm_120a --expt-relaxed-constexpr --extended-lambda -shared
-//        -Xcompiler -fPIC -I<flashinfer/data/include> compact_air.cu
+//        -Xcompiler -fPIC --use_fast_math -I<flashinfer/data/include>
+//        compact_air.cu
 //
 // Fixed problem size: V = 248320, rows = 4 * batch, one row per AIR "batch"
 // item.
