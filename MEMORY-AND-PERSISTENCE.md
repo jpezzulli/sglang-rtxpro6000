@@ -159,7 +159,7 @@ and [known limitations](LIMITATIONS.md#hicachenixl).
 
 ## Earlier measurements and implementation history
 
-The [3.2.2 archive](https://github.com/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-v3.2.2/MEMORY-AND-PERSISTENCE.md)
+The [3.2.2 archive](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.2.2/MEMORY-AND-PERSISTENCE.md)
 preserves the original allocation tables, commit references and test conditions.
 
 The local FILE backend gives overlapping path registrations distinct device

@@ -3,7 +3,7 @@
 `./configure-penny` helps prepare ordinary launch and configuration files.
 It is **optional and open for testing**. The manual
 [native instructions](RUN.md) and [container instructions](docker/pennyroyal/README.md)
-work without it. Please [report problems](https://github.com/jpezzulli/sglang-rtxpro6000/issues)
+work without it. Please [report problems](https://github.com/jpezzulli/pennyroyal/issues)
 if you try it.
 
 The assistant asks about your model, GPU, paths and cache settings, shows your
@@ -136,7 +136,7 @@ optimization flags.
 
 ## Updating the setup files
 
-The [standalone 3.2.1 configurator update](https://github.com/jpezzulli/sglang-rtxpro6000/tree/a7ba2e33bace9b2426781a744eb59a25637ebf3e) adds the two-GPU preflight and works with the 3.2.1 runtime and image. For other runtime versions, use their matching setup files.
+The [standalone 3.2.1 configurator update](https://github.com/jpezzulli/pennyroyal/tree/a7ba2e33bace9b2426781a744eb59a25637ebf3e) adds the two-GPU preflight and works with the 3.2.1 runtime and image. For other runtime versions, use their matching setup files.
 Keep the configuration you currently use, generate a new one with the new
 checkout, and use its printed command when you are ready to switch.
 
