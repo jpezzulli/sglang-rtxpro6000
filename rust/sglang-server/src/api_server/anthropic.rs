@@ -1097,6 +1097,9 @@ impl Turn {
             self.parallel_tool_calls,
             None,
             self.report_prompt_cache,
+            // No token-id echo on the Anthropic route: chat's response fields.
+            false,
+            Vec::new(),
         )
         .await;
         if !response.status().is_success() {

@@ -2,7 +2,7 @@
 //! ([`GenerateBody`] → [`GenerateRequest`]s).
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use bytes::Bytes;
 use itertools::izip;
@@ -402,6 +402,9 @@ impl GenerateBody {
                 rid,
                 text,
                 input_ids,
+                // Native `/generate` has no prompt-id echo; only the chat route
+                // hands out a cell.
+                prompt_token_ids: None,
                 // Native text prompts keep the post-processor specials; the
                 // chat flow sets this explicitly.
                 skip_special_tokens: false,
@@ -537,6 +540,8 @@ pub struct MmWorkItem {
     pub prefetched: Vec<Bytes>,
     /// See [`GenerateBody::mm_hashes`].
     pub mm_hashes: Vec<String>,
+    /// See [`MmData::image_slots`].
+    pub image_slots: Option<Vec<bool>>,
 }
 
 /// Whether an optional mm field counts as multimodal input, via the same
@@ -620,6 +625,18 @@ pub struct GenerateRequest {
     pub text: Option<String>,
     /// Client-supplied token ids, or filled by the Tokenizer stage.
     pub input_ids: Option<TokenIds>,
+    /// Chat's opt-in holder for this request's FINAL prompt token ids — the
+    /// `return_token_ids` / `return_prompt_token_ids` echo of Python's
+    /// `serving_chat`. `None` everywhere else (and for every ordinary chat
+    /// request) costs nothing: no allocation, no write, nothing added to the
+    /// scheduler wire. The intake stage fills it exactly once, in
+    /// `to_scheduler::push_to_ring`, with the ids the request actually went out
+    /// with — after tokenization, MM expansion, prefix reuse and the pre-send
+    /// length checks — by MOVING [`Self::input_ids`] (the wire copy is already
+    /// serialized by then), so the prompt is never tokenized twice and no
+    /// in-flight prompt table is needed. `Arc` because the chat route keeps a
+    /// handle after the request moves into the intake stage.
+    pub prompt_token_ids: Option<Arc<OnceLock<TokenIds>>>,
     /// Template-rendered prompts (chat) already contain their role/special
     /// tokens, so the tokenizer pool strips the auto-added BOS/EOS prefix —
     /// the Rust analogue of Python's `add_special_tokens=False` at the
@@ -688,6 +705,12 @@ pub struct MmData {
     pub prefetched: Vec<bytes::Bytes>,
     /// See [`GenerateBody::mm_hashes`]; applied by the MM worker.
     pub mm_hashes: Vec<String>,
+    /// Per-occurrence mask of which image-placeholder tokens in `input_ids`
+    /// are real image slots (true) versus literal text tokens that merely
+    /// share the placeholder id (false); see
+    /// `sglang_mm::common::token_layout::layout_by_placeholder`. Internal:
+    /// set by chat/render, never a wire field.
+    pub image_slots: Option<Vec<bool>>,
 }
 
 impl GenerateRequest {
@@ -721,6 +744,7 @@ impl GenerateRequest {
             work.audio_data = m.audio_data.take();
             work.prefetched = std::mem::take(&mut m.prefetched);
             work.mm_hashes = std::mem::take(&mut m.mm_hashes);
+            work.image_slots = m.image_slots.take();
         }
         work
     }
