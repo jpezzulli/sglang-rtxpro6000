@@ -101,11 +101,13 @@ fn process(
     mut work: crate::message::request::MmWorkItem,
 ) -> Result<Vec<i32>, String> {
     let caller_hashes = std::mem::take(&mut work.mm_hashes);
+    let image_slots = work.image_slots.take();
     let input = super::payload::to_mm_input(work)?;
-    let output = sglang_mm::driver::process_cached(
+    let output = sglang_mm::driver::process_cached_with_slots(
         ctx.family.as_ref(),
         input,
         ctx.cache.as_ref(),
+        image_slots.as_deref(),
         |text| {
             let tokenizer = ctx.tokenizer.as_ref().ok_or_else(|| {
                 "skip_tokenizer_init is set: multimodal text prompts require input_ids".to_string()
