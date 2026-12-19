@@ -3,7 +3,7 @@ services:
     # The published default is the release this file was qualified against, and an image
     # only carries the launch code it was built with: the expert-scale selector below is
     # read by the launch code of this source (docker build here), not by an older tag.
-    image: ${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.2}
+    image: ${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.3.0}
     # The marker is how that difference can be raised at all on this route: a bare
     # `docker compose up` runs the image's own startup code, so nothing newer is in a
     # position to object. Naming a selector asks the image to prove it reads one, an
