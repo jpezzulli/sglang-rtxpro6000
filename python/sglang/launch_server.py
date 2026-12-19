@@ -6,6 +6,7 @@ import sys
 import warnings
 
 from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.environ import envs
 from sglang.srt.plugins import load_plugins
 from sglang.srt.server_args import prepare_server_args
 from sglang.srt.utils import kill_process_tree
@@ -52,6 +53,14 @@ def run_server(server_args):
             )
 
         launch_server(server_args)
+    elif envs.SGLANG_RUST_SERVER.get():
+        # Embedded Rust frontend for the normal HTTP recipe. Dispatch before
+        # importing srt.entrypoints.http_server so this path never constructs
+        # the Python FastAPI app; the Rust server serves api-server,
+        # tokenizer, and detokenizer itself.
+        from sglang.srt.entrypoints.rust_launch import launch_rust_server
+
+        launch_rust_server(server_args)
     else:
         # Default mode: HTTP mode.
         from sglang.srt.entrypoints.http_server import launch_server

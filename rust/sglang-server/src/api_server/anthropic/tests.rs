@@ -10,9 +10,11 @@
 //!
 //! Covered: the prompt a turn submits and the count of that same prompt (same
 //! preparation, same tokenizer, same strip), the `thinking` switch as it reaches
-//! that shared preparation, one two-turn call/result exchange, a call parsed out
-//! of the reply, streamed argument fragments and the event order around them, the
-//! terminal events, and the Anthropic error envelope.
+//! that shared preparation and as the scheduler's own `require_reasoning`, one
+//! two-turn call/result exchange, a call parsed out of the reply, streamed
+//! argument fragments and the event order around them, the terminal events, the
+//! usage a turn reports (its prompt, its cached split, where each is stated), and
+//! the Anthropic error envelope.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1272,6 +1274,36 @@ async fn the_thinking_switch_changes_the_shared_render_and_the_count() {
     )
     .await;
     assert_ne!(on, off, "the thinking switch did not reach the render");
+}
+
+/// The thinking switch reaches the scheduler as the scheduler's own flag, decided
+/// from the rendered prompt rather than from the body: an opening suffix starts
+/// the turn inside reasoning, a closed one does not (the exact suffix the template
+/// renders is the chat route's test's subject, not this one's). This is
+/// `reasoning_for_prompt`, the rule the chat route applies to its own renders
+/// — the adapter reads it back off the prompt it submitted, so a body that asked
+/// for thinking but a render that closed it hands the scheduler `false`.
+#[tokio::test]
+async fn the_thinking_switch_reaches_the_scheduler_as_require_reasoning() {
+    for (thinking, required) in [
+        (json!({"type": "enabled"}), true),
+        (json!({"type": "adaptive"}), true),
+        (json!({"type": "disabled"}), false),
+    ] {
+        let (senders, mock) = mock_scheduler();
+        let served = post(
+            app(senders, None, None, Some("qwen3")),
+            turn(&[("thinking", thinking.clone())]),
+        )
+        .await;
+        let (rid, sink, generate) = take_generate(&mock).await;
+        assert_eq!(
+            generate.require_reasoning, required,
+            "{thinking} must reach the scheduler as the state the render asks for"
+        );
+        sink.try_send(chunk(rid.as_str(), "a", true)).unwrap();
+        body_json(served.await.unwrap()).await;
+    }
 }
 
 /// The `thinking` shape rules the Python protocol layer enforces, each answered
