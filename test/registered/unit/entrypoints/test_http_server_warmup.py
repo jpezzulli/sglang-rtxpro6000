@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
-from sglang.srt.entrypoints.http_server import (
+from sglang.srt.entrypoints.rust_launch import (
     _send_disaggregation_warmup_requests,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -55,7 +55,7 @@ class TestDisaggregationServerWarmup(unittest.IsolatedAsyncioTestCase):
                 calls.append((args, kwargs))
                 return Response()
 
-        with patch("sglang.srt.entrypoints.http_server.aiohttp.ClientSession", Session):
+        with patch("sglang.srt.entrypoints.rust_launch.aiohttp.ClientSession", Session):
             status_codes = await _send_disaggregation_warmup_requests(
                 url="http://localhost:30000",
                 headers={"Authorization": "Bearer token"},

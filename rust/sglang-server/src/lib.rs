@@ -24,7 +24,7 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use crate::message::config::{
-    DefaultSamplingParams, DisaggregationMode, MmFamily, MmResample, MmSpec, ModelConfig,
+    ApiKey, DefaultSamplingParams, DisaggregationMode, MmFamily, MmResample, MmSpec, ModelConfig,
     RuntimeConfig, RustServerServerArgs, ServerArgs,
 };
 use crate::utils::{logging, runtime};
@@ -77,9 +77,33 @@ struct RequestBatch {
 
 /// Handle owned by the Python scheduler process. Construct once via
 /// [`Server::start`], then poll it from the scheduler event loop.
+///
 #[pyclass]
 struct Server {
     rt: runtime::Runtime,
+}
+
+impl Server {
+    /// Stop the runtime, handing the GIL back for the whole join: an api worker
+    /// still finishing a `/metrics` scrape no longer needs the interpreter at
+    /// all, but the worker join is bounded, not instant, and holding the lock
+    /// across it would park every other Python thread for that long.
+    fn stop(&self, py: Python<'_>) {
+        py.detach(|| self.rt.request_shutdown());
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // The teardown the scheduler actually takes: the pyclass is released by a
+        // thread state that already holds the GIL, so the same `stop` runs here.
+        // On an interpreter that is already finalizing the token is unavailable
+        // and the plain join is enough — nothing a scrape does reaches Python
+        // anymore, so there is nothing left to drain.
+        if Python::try_attach(|py| self.stop(py)).is_none() {
+            self.rt.request_shutdown();
+        }
+    }
 }
 
 #[pymethods]
@@ -95,23 +119,45 @@ impl Server {
         from_scheduler_cap = 8192,
         channel_cap = 8192,
         cores = None,
+        metrics_dir = None,
+        api_key = None,
     ))]
     // pyo3 `#[new]` constructor: the wide arg list is the Python-facing boot
     // surface (all optional overrides), not a call-site ergonomics problem.
     #[allow(clippy::too_many_arguments)]
     fn start(
+        _py: Python<'_>,
         server_args: ServerArgs,
         http_addr: Option<String>,
         to_scheduler_cap: usize,
         from_scheduler_cap: usize,
         channel_cap: usize,
         cores: Option<Vec<usize>>,
+        // `--enable-metrics` only: the configured `PROMETHEUS_MULTIPROC_DIR`,
+        // already set (and already fed by the scheduler's writers) when metrics
+        // are on. The api server reads those files itself for `/metrics` — no
+        // callback, no interpreter on the scrape path — and nothing about a
+        // scrape reaches request handling. A dir that cannot be read fails
+        // scrapes, not boot: the Python mount raised per request too.
+        metrics_dir: Option<String>,
+        // `--api-key` only: the bearer token the listener enforces. A boot-time
+        // argument rather than a `ServerArgs` field on purpose — that pyclass is
+        // readable from Python and is the dump `/server_info` is shaped out of,
+        // so a key there would be a key on the wire (see `api_server::auth`).
+        api_key: Option<String>,
     ) -> PyResult<Self> {
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
         // mistyped field when Python constructed it); only value checks remain.
         server_args
             .validate()
             .map_err(|e| value_error("server_args", e))?;
+        // The key becomes a boot decision, not a runtime surprise: a PD prefill
+        // node's KV bootstrap registry shares this listener and its KV peers carry
+        // no token, so that pair is refused here — before the port is bound.
+        let api_key = ApiKey::new(api_key);
+        server_args
+            .validate_api_key(&api_key)
+            .map_err(|e| value_error("api_key", e))?;
         // The HTTP listen address, tokenizer source/threads/shards all live in
         // `server_args`; resolve them from there so the scheduler doesn't re-pass
         // them. The explicit params stay as optional overrides (per-DP-rank port,
@@ -129,11 +175,21 @@ impl Server {
                 from_scheduler_cap,
                 channel_cap,
                 cores,
+                api_key,
             },
             server_args: std::sync::Arc::new(server_args),
         };
-        let rt = runtime::start(cfg).map_err(|e| value_error("runtime start failed", e))?;
-        Ok(Server { rt })
+        // The same `--enable-metrics` decision that names the dir also makes
+        // the request series this process has to contribute (see
+        // `api_server::metrics`): no dir, no route, no accountant, no
+        // per-request tracking anywhere.
+        let metrics = metrics_dir.map(|dir| {
+            api_server::metrics::Provider::new(dir)
+                .with_accountant(api_server::metrics::Accountant::new(&cfg.server_args))
+        });
+        let rt =
+            runtime::start(cfg, metrics).map_err(|e| value_error("runtime start failed", e))?;
+        Ok(Self { rt })
     }
 
     /// Non-blocking drain of the to_scheduler channel, returned **columnar** as an
@@ -250,9 +306,14 @@ impl Server {
         })
     }
 
-    /// Signal all threads to stop (best effort).
-    fn shutdown(&self) {
-        self.rt.request_shutdown();
+    /// Signal all threads to stop (best effort). Idempotent, and safe to call
+    /// from a teardown hook: a second call finds nothing left to do.
+    ///
+    /// The join runs with the GIL released. A `/metrics` scrape in flight is
+    /// plain Rust file IO and cannot wait on the interpreter, so the join
+    /// timeout alone bounds it.
+    fn shutdown(&self, py: Python<'_>) {
+        self.stop(py);
     }
 }
 

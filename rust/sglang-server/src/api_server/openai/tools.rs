@@ -54,7 +54,7 @@ pub(super) fn dynamo_parser_name(parser: &str) -> &str {
 
 /// Map the OpenAI wire `tool_choice` onto the Dynamo choice. A missing/auto
 /// choice reads as `Auto`.
-pub(super) fn dynamo_tool_choice(
+pub(in crate::api_server) fn dynamo_tool_choice(
     choice: &Option<ChatCompletionToolChoiceOption>,
 ) -> DynamoToolChoice {
     match choice {
