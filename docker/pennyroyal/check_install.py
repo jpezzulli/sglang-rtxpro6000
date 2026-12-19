@@ -1,5 +1,6 @@
 """CPU-only image check; this does not claim model/GPU qualification."""
 
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -89,6 +90,52 @@ def check_baseline_parity(root: Path, source: str) -> dict:
     }
 
 
+# The two compiled Rust modules of this checkout: the frontend of the Rust
+# server, and the tree core of the Rust radix tree. They are named here rather
+# than discovered, and imported directly rather than through
+# sglang.srt.rust_extensions.loader, whose source-tree fallback would spend a
+# Cargo build inside a check that is meant to report what the image carries.
+RUST_EXTENSIONS = {
+    "frontend": "sglang.srt.rust_extensions._server",
+    "tree_core": "sglang.srt.mem_cache.rust_tree_core.mem_cache",
+}
+
+
+def check_rust_extensions(root: Path) -> dict:
+    """Require both Rust extensions to be the compiled modules of this checkout.
+
+    The tree core lives in a cargo workspace of its own, which setup.py does not
+    discover, so an image built without the separate packaging step simply lacks
+    it: that is a missing artifact, not something to compile at first use, and it
+    is reported as one. Torch must already be imported by the caller so that its
+    LibTorch libraries are resident before the tree core is loaded. No GPU and no
+    Cargo are involved.
+    """
+    source = (root / "python").resolve()
+    installed = {}
+    for label, name in RUST_EXTENSIONS.items():
+        try:
+            module = importlib.import_module(name)
+        except ImportError as exc:
+            raise RuntimeError(
+                f"the {label.replace('_', ' ')} extension {name} is not importable "
+                "from this image environment; the build installs it as a compiled "
+                f"module of the checkout at {source}, and nothing here can build it"
+            ) from exc
+        origin = Path(getattr(module, "__file__", "")).resolve()
+        compiled = any(
+            origin.name.endswith(suffix)
+            for suffix in importlib.machinery.EXTENSION_SUFFIXES
+        )
+        if not compiled or not origin.is_relative_to(source):
+            raise RuntimeError(
+                f"{name} loaded {origin}, which is not a compiled extension of this "
+                f"image source under {source}"
+            )
+        installed[label] = str(origin)
+    return installed
+
+
 def main():
     import nixl
     import torch
@@ -96,6 +143,7 @@ def main():
     root = Path("/opt/pennyroyal")
     source = check_source(root, os.environ.get("PENNY_EXPECTED_SOURCE_REVISION", ""))
     dependencies = check_baseline_parity(root, source)
+    rust_extensions = check_rust_extensions(root)
     if torch.version.cuda != "13.0":
         raise RuntimeError(f"Unexpected CUDA runtime: {torch.version.cuda}")
     import flashinfer_jit_cache
@@ -146,6 +194,7 @@ def main():
             {
                 "source": source,
                 "dependencies": dependencies,
+                "rust_extensions": rust_extensions,
                 "flashinfer_sm120": sm120,
                 "posix_plugin": "available",
                 "gpu_tested": False,
